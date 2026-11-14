@@ -36,7 +36,22 @@ async fn capabilities(
     actor: CurrentUser,
 ) -> Result<Json<Value>, AppError> {
     let proof = crate::authorization::require_employee_context(&state.pool, &actor).await?;
-    state.require(&actor, "system:user").await?;
+    let permissions = state.context_permissions(&actor).await?;
+    if ![
+        "system:user",
+        "system:user:write",
+        "system:customer",
+        "system:customer:write",
+        "system:role:assign",
+        "system:account:write",
+        "system:account:reset-password",
+    ]
+    .iter()
+    .any(|permission| permissions.contains(*permission))
+    {
+        return Err(AppError::forbidden("无成员或账号管理权限"));
+    }
+    let platform = state.is_platform_context(&actor).await?;
     if crate::authorization::require_employee_context(&state.pool, &actor).await? != proof {
         return Err(AppError::unauthorized("成员身份已在能力读取期间变更"));
     }
@@ -44,6 +59,17 @@ async fn capabilities(
         "lifecycleEnabled": state.config.membership_lifecycle_enabled,
         "customerMembershipsEnabled": state.config.customer_memberships_enabled,
         "dualMembershipsEnabled": state.config.dual_memberships_enabled,
+        "employee": {
+            "canRead": permissions.contains("system:user"),
+            "canWrite": state.config.membership_lifecycle_enabled && permissions.contains("system:user:write"),
+        },
+        "customer": {
+            "canRead": permissions.contains("system:customer"),
+            "canWrite": state.config.membership_lifecycle_enabled && state.config.customer_memberships_enabled && permissions.contains("system:customer:write"),
+        },
+        "canAssignRoles": permissions.contains("system:role:assign"),
+        "canManageAccount": platform && permissions.contains("system:account:write"),
+        "canResetPassword": platform && permissions.contains("system:account:reset-password"),
     })))
 }
 

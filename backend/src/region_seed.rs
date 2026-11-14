@@ -28,12 +28,12 @@ pub async fn initialize(pool: &PgPool) -> anyhow::Result<()> {
             sqlx::query_scalar("INSERT INTO menus(application_id,parent_id,type,title,path,component,icon,permission,sort_order,visible, id) VALUES($1,$2,'MENU','地区管理','/system/regions','','MapPinned','system:region',3,true, $3) RETURNING id")
                 .bind(app_id).bind(parent).bind(crate::util::uuid7::new_uuid()).fetch_one(&mut *tx).await?
         };
-        // Existing platform grants and built-in administrator roles receive the new menu.
+        // The region catalog is platform-wide; only the platform root receives it.
         sqlx::query("INSERT INTO tenant_menus(tenant_id,menu_id) SELECT id,$1 FROM tenants WHERE is_platform=true ON CONFLICT DO NOTHING")
             .bind(menu_id).execute(&mut *tx).await?;
-        sqlx::query("INSERT INTO organization_menus(organization_id,menu_id) SELECT o.id,$1 FROM organizations o JOIN tenants t ON t.id=o.tenant_id WHERE t.is_platform=true ON CONFLICT DO NOTHING")
+        sqlx::query("INSERT INTO organization_menus(organization_id,menu_id) SELECT o.id,$1 FROM organizations o JOIN tenants t ON t.id=o.tenant_id WHERE t.is_platform=true AND o.parent_id IS NULL ON CONFLICT DO NOTHING")
             .bind(menu_id).execute(&mut *tx).await?;
-        sqlx::query("INSERT INTO role_menus(role_id,menu_id) SELECT r.id,$1 FROM roles r JOIN tenants t ON t.id=r.tenant_id WHERE t.is_platform=true AND r.built_in=true ON CONFLICT DO NOTHING")
+        sqlx::query("INSERT INTO role_menus(role_id,menu_id) SELECT r.id,$1 FROM roles r JOIN tenants t ON t.id=r.tenant_id JOIN organizations o ON o.id=r.organization_id WHERE t.is_platform=true AND o.parent_id IS NULL AND r.built_in=true ON CONFLICT DO NOTHING")
             .bind(menu_id).execute(&mut *tx).await?;
     }
     tx.commit().await?;

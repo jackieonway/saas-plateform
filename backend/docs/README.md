@@ -13,6 +13,7 @@
 ## 身份、授权与业务
 
 - [成员与访问控制](identity-and-access.md)
+- [组织层级与授权委派](organization-and-delegation.md)
 - [SSO 登录保护](login-protection.md)、[统一 OAuth/OIDC 与客户端管理](oauth-issuance.md)
 - [应用授权合同](application-authorization-contract.md)
 - [组织目录](application-organization-directory.md)

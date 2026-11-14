@@ -6,6 +6,7 @@ use sqlx::{Connection, Error, PgConnection, PgPool};
 use std::str::FromStr;
 pub mod bootstrap;
 mod imported;
+pub mod menu_catalog;
 mod migrate_only;
 pub mod regions;
 pub use imported::{ImportedDatabase, ImportedDatabaseError};

@@ -3,6 +3,7 @@
 //! Writes stay disabled outside isolated test environments until the complete
 //! isolation baseline passes. Credentials revoke by exact membership generation.
 
+pub(crate) mod access;
 mod routes;
 mod service;
 

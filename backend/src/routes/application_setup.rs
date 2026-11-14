@@ -329,12 +329,14 @@ async fn access_evidence(
     target: Target,
 ) -> Result<Value, AppError> {
     validate_target(tx, target, false).await?;
+    let effective_menu = crate::grant_policy::menu_guard("$3", "e.id");
     let (tenant_authorized, organization_authorized, role_authorized): (bool, bool, bool) = sqlx::query_as(&format!(
         "WITH entries AS (SELECT m.id FROM menus m WHERE m.application_id=$1 AND {ENTRY_MENU}), \
          tenant_entries AS (SELECT e.id FROM entries e JOIN tenant_menus tm ON tm.menu_id=e.id AND tm.tenant_id=$2 \
            WHERE EXISTS(SELECT 1 FROM tenant_applications WHERE tenant_id=$2 AND application_id=$1)), \
          organization_entries AS (SELECT e.id FROM tenant_entries e JOIN organization_menus om ON om.menu_id=e.id AND om.organization_id=$3 \
-           WHERE EXISTS(SELECT 1 FROM organization_applications WHERE organization_id=$3 AND application_id=$1)) \
+           WHERE EXISTS(SELECT 1 FROM organization_applications WHERE organization_id=$3 AND application_id=$1) \
+             AND ({effective_menu})) \
          SELECT EXISTS(SELECT 1 FROM tenant_entries),EXISTS(SELECT 1 FROM organization_entries), \
            EXISTS(SELECT 1 FROM organization_entries e JOIN role_menus rm ON rm.menu_id=e.id AND rm.role_id=$4)"
     )).bind(app_id).bind(target.tenant_id).bind(target.organization_id).bind(target.role_id)
@@ -448,6 +450,46 @@ fn normalize_menu_ids(ids: Vec<Uuid>) -> Result<Vec<Uuid>, AppError> {
     Ok(ids)
 }
 
+/// The tenant grant is part of this command, so validate its planned expansion
+/// before it exists. Parent organization grants must already be effective.
+async fn validate_access_grants_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    actor: &CurrentUser,
+    target: Target,
+    menus: &[Uuid],
+) -> Result<HashSet<Uuid>, AppError> {
+    let delegated = crate::grant_policy::delegable_menu_ids_in_tx(tx, actor).await?;
+    if menus.iter().any(|id| !delegated.contains(id)) {
+        return Err(AppError::forbidden("不能授予超出本人可委派范围的菜单"));
+    }
+    crate::grant_policy::validate_tenant_grants_in_tx(tx, actor, target.tenant_id, menus).await?;
+    crate::grant_policy::require_organization_manager_in_tx(tx, actor, target.organization_id)
+        .await?;
+    let parent: Option<Uuid> =
+        sqlx::query_scalar("SELECT parent_id FROM organizations WHERE id=$1 AND tenant_id=$2")
+            .bind(target.organization_id)
+            .bind(target.tenant_id)
+            .fetch_one(&mut **tx)
+            .await?;
+    let capability = crate::grant_policy::menu_capability_guard("$2", "m.id");
+    let parent_ceiling = crate::grant_policy::menu_guard("$3", "m.id");
+    let valid: i64 = sqlx::query_scalar(&format!(
+        "SELECT count(*) FROM menus m WHERE m.id=ANY($1) AND {capability} \
+         AND ($3::uuid IS NULL OR ({parent_ceiling}))"
+    ))
+    .bind(menus)
+    .bind(target.organization_id)
+    .bind(parent)
+    .fetch_one(&mut **tx)
+    .await?;
+    if valid != menus.len() as i64 {
+        return Err(AppError::forbidden(
+            "授权超出目标组织类型或上级授权范围，请先由上级配置",
+        ));
+    }
+    Ok(delegated)
+}
+
 async fn configure_access(
     State(state): State<AppState>,
     actor: CurrentUser,
@@ -509,10 +551,22 @@ async fn configure_access(
     if valid != menus.len() as i64 {
         return Err(AppError::bad_request("存在不属于本应用或已停用的菜单"));
     }
+    // Capture delegation after every parent/user/role lock wait and before any
+    // grant is inserted. A command targeting the actor's own role cannot use
+    // its newly inserted tenant or organization grants to bootstrap authority.
+    let delegated_before = validate_access_grants_in_tx(&mut tx, &actor, target, &menus).await?;
     let mut added = sqlx::query("INSERT INTO tenant_applications(tenant_id,application_id) VALUES($1,$2) ON CONFLICT DO NOTHING")
         .bind(target.tenant_id).bind(id).execute(&mut *tx).await?.rows_affected();
     added += sqlx::query("INSERT INTO tenant_menus(tenant_id,menu_id) SELECT $1,unnest($2::uuid[]) ON CONFLICT DO NOTHING")
         .bind(target.tenant_id).bind(&menus).execute(&mut *tx).await?.rows_affected();
+    crate::grant_policy::validate_organization_grants_in_tx(
+        &mut tx,
+        &actor,
+        target.organization_id,
+        &[id],
+        &menus,
+    )
+    .await?;
     added += sqlx::query("INSERT INTO organization_applications(organization_id,application_id) VALUES($1,$2) ON CONFLICT DO NOTHING")
         .bind(target.organization_id).bind(id).execute(&mut *tx).await?.rows_affected();
     added += sqlx::query("INSERT INTO organization_menus(organization_id,menu_id) SELECT $1,unnest($2::uuid[]) ON CONFLICT DO NOTHING")
@@ -544,6 +598,21 @@ async fn configure_access(
     if !can_configure(&actor_permissions(&mut tx, &actor).await?) {
         return Err(AppError::forbidden("访问范围配置权限已撤销"));
     }
+    let delegated_now = crate::grant_policy::delegable_menu_ids_in_tx(&mut tx, &actor).await?;
+    if menus
+        .iter()
+        .any(|id| !delegated_before.contains(id) || !delegated_now.contains(id))
+    {
+        return Err(AppError::forbidden("应用菜单的可委派权限已变化"));
+    }
+    crate::grant_policy::validate_organization_grants_in_tx(
+        &mut tx,
+        &actor,
+        target.organization_id,
+        &[id],
+        &menus,
+    )
+    .await?;
     validate_target(&mut tx, target, false).await?;
     tx.commit().await?;
     state.invalidate_perm_cache();

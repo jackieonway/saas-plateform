@@ -6,7 +6,11 @@ import * as uuid from '../src/lib/uuid.ts'
 const model = componentFixture('src/pages/system/users/membership-model.ts', [], { '@/lib/uuid': uuid }).exports
 
 const id = n => `019c0000-0000-7000-8000-${String(n).padStart(12,'0')}`
-const capabilities = {lifecycleEnabled:true,customerMembershipsEnabled:true,dualMembershipsEnabled:true}
+const capabilities = {lifecycleEnabled:true,customerMembershipsEnabled:true,dualMembershipsEnabled:true,
+  employee:{canRead:true,canWrite:true},customer:{canRead:true,canWrite:true},
+  canAssignRoles:true,canManageAccount:true,canResetPassword:true}
+// Operation recovery has dedicated hook regressions; these tests isolate directory and dialog callbacks.
+const operationRecovery = { useAccountOperationRecovery: () => ({ blocked:false,state:{phase:'idle'},run:(_action,_target,send)=>send() }) }
 const member = type => ({id:id(type==='EMPLOYEE'?3:4),userId:id(1),organizationId:id(2),memberType:type,status:'ENABLED',identityVersion:1,departmentId:null,position:'',updatedAt:'2026-10-27T00:00:00Z'})
 
 test('users page has one employee management directory without customer or global-account tabs', () => {
@@ -14,10 +18,12 @@ test('users page has one employee management directory without customer or globa
     '@/stores/auth':{useAuthStore:selector=>selector({contextKey:'scope'})},
     './UserManagementActions': { UserManagementActions: 'UserManagementActions' },
     './MembershipActionDialog':{MembershipActionDialog:'MembershipActionDialog'},
+    './MembershipDirectory':{MembershipDirectory:'MembershipDirectory'},
+    './useAccountOperationRecovery':operationRecovery,
     './membership-model':model,
   })
   const tree=f.render('UsersPage')
-  assert.equal(tree.type.name,'UserDirectory')
+  assert.equal(tree.type.name,'MemberManagementPage')
   assert.equal(tree.props.memberType,'EMPLOYEE')
 })
 
@@ -37,6 +43,8 @@ function directoryFixture() {
     '@/api/users': { usersApi: { update: async (...args) => writes.push(args) } },
     './UserManagementActions': { UserManagementActions: 'UserManagementActions' },
     './MembershipActionDialog': { MembershipActionDialog: 'MembershipActionDialog' },
+    './MembershipDirectory': { MembershipDirectory: 'MembershipDirectory' },
+    './useAccountOperationRecovery': operationRecovery,
     './membership-model': model,
     sonner: { toast: { success: value => messages.push(value), error: value => messages.push(value) } },
   })
@@ -46,29 +54,27 @@ function directoryFixture() {
   return { ...f, writes, messages }
 }
 
-for (const memberType of ['EMPLOYEE', 'CUSTOMER']) test(`${memberType} profiles are editable by default and cleared contacts are sent explicitly`, async () => {
+for (const memberType of ['EMPLOYEE', 'CUSTOMER']) test(`${memberType} account profiles require management permission and send cleared contacts explicitly`, async () => {
   const f = directoryFixture()
-  let tree = f.render('UserDirectory', { memberType })
-  const edit = elements(tree, n => n.type === 'Button' && n.props['aria-label'] === '编辑')[0]
+  const props = {memberType,canManageAccount:true,canResetPassword:false}
+  let tree = f.render('UserDirectory', props)
+  const edit = elements(tree, n => n.type === 'Button' && n.props['aria-label'] === '编辑账号')[0]
   assert(edit, 'The default production directory must expose profile editing')
   const employeeActions = elements(tree, n => n.type === 'Button' && ['员工成员批量维护', '分配角色'].includes(n.props['aria-label']))
-  assert.equal(employeeActions.length, memberType === 'EMPLOYEE' ? 2 : 0)
+  assert.equal(employeeActions.length, 0)
   edit.props.onClick()
-  tree = f.render('UserDirectory', { memberType })
+  tree = f.render('UserDirectory', props)
   elements(tree, n => n.type === 'form' && n.props.id === 'user-form')[0].props.onSubmit({ realName: 'After', email: '', phone: '', gender: 'FEMALE' })
   await f.mutations[0].promise
   assert.deepEqual(f.writes, [[id(1), { realName: 'After', email: '', phone: '', gender: 'FEMALE' }]])
   assert.equal(f.messages.at(-1), '用户已更新')
-  const header = elements(tree, n => n.type === 'PageHeader')[0]
-  header.props.actions.props.onAddMembership()
-  tree = f.render('UserDirectory', { memberType })
-  assert.equal(elements(tree, n => n.type === 'MembershipActionDialog')[0].props.action.memberType, memberType)
+  assert.equal(elements(tree, n => n.type === 'MembershipActionDialog').length, 0)
 })
 
 test('an explicitly read-only directory still hides account mutations', () => {
   const f = directoryFixture()
   const tree = f.render('UserDirectory', { memberType: 'EMPLOYEE', informationOnly: true })
-  assert.equal(elements(tree, n => n.type === 'Button' && n.props['aria-label'] === '编辑').length, 0)
+  assert.equal(elements(tree, n => n.type === 'Button' && n.props['aria-label'] === '编辑账号').length, 0)
   assert.equal(elements(tree, n => n.type === 'Switch').length, 0)
 })
 
@@ -81,6 +87,7 @@ function creationFixture(api={}) {
     '@/stores/auth':{useAuthStore:selector=>selector({identity:{membershipId:id(9)}})},
     '@/api/users':{usersApi:{create:async value=>{writes.push(value);return api.create?api.create(value):{id:id(1),username:'existing',accountReused:true}},recoverAccountOperation:async value=>{writes.push({recovery:value});return {ok:true}}}},
     './new-member-policy':creationPolicy,'./membership-model':model,
+    './useAccountOperationRecovery':operationRecovery,
   })
   return {...f,writes,saved,storage}
 }

@@ -22,6 +22,7 @@ import { asPage } from "@/lib/api"
 import { captureAuthSession } from "@/lib/auth-queries"
 import type { AuthQuerySession } from "@/lib/auth-queries"
 import { grantKey } from "@/lib/data-grants"
+import { canMaintainDataGrants } from "@/lib/authorization-editor-policy"
 import { useAuthStore } from "@/stores/auth"
 import { readInView, snapshotKey, targetKey, useGrantEditor, useViewFence } from "./useGrantEditor"
 import type { SaveReceipt } from "./useGrantEditor"
@@ -42,10 +43,11 @@ export default function DataGrantsPage() {
   const destinations = useAuthorizedPaths()
   const ready = permissions.isSuccess && !switching && !!profile
   const allowed = new Set(ready ? permissions.data?.permissions ?? [] : [])
+  const canWrite = canMaintainDataGrants(profile?.platformContext, allowed)
   const session = captureAuthSession()
   const key = JSON.stringify([epoch, sessionId, session.identity, profile?.platformContext === true, [...allowed].sort()])
   return <div className="space-y-5">
-    <PageHeader title="数据授权" description="为明确的直接成员维护应用数据范围，每次变更先预览再保存" icon={<ShieldCheck className="size-5" />} />
+    <PageHeader title="数据授权" description={canWrite ? "为具体成员维护应用数据范围，每次变更先预览再保存" : "查看具体成员的实际数据范围；授权由平台管理员维护"} icon={<ShieldCheck className="size-5" />} />
     <Alert><Info /><AlertTitle>功能权限与数据范围分别校验</AlertTitle><AlertDescription>
       <p>菜单与按钮决定能做什么，数据授权决定可操作哪些数据；角色继承不会传递直接成员的数据授权。</p>
       <p>没有对应授权即默认拒绝。所有范围仍受目标组织硬边界限制，不自动授予租户范围。</p>
@@ -53,7 +55,7 @@ export default function DataGrantsPage() {
     {!ready ? (permissions.isError ? <ErrorState message="无法确认当前管理权限，请重新加载权限" onRetry={() => { void permissions.refetch() }} />
       : <Loading text="正在确认当前会话与管理权限" />)
       : !allowed.has("system:data-grant:read") ? <ErrorState message="需要独立的数据授权查询权限" />
-      : <GrantWorkspace key={key} session={session} canWrite={allowed.has("system:data-grant:write") && profile?.platformContext === true} canAudit={allowed.has("system:audit")} canUsers={destinations.allowedPaths.has("/system/users")} canAuthorizations={destinations.allowedPaths.has("/system/authorizations")} />}
+      : <GrantWorkspace key={key} session={session} canWrite={canWrite} canAudit={allowed.has("system:audit")} canUsers={destinations.allowedPaths.has("/system/users")} canAuthorizations={destinations.allowedPaths.has("/system/authorizations")} />}
   </div>
 }
 

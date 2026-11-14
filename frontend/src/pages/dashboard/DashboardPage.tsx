@@ -27,7 +27,6 @@ import {
   Shield,
   ShieldCheck,
   Sparkles,
-  TrendingDown,
   TrendingUp,
   User,
   Users,
@@ -47,14 +46,6 @@ import { useRecentVisits, type RecentVisit } from "@/hooks/use-recent-visits"
 import { useApplicationNavigation } from "@/hooks/use-application-navigation"
 import { formatNumber, formatRelative, greeting } from "@/lib/format"
 import { cn } from "@/lib/utils"
-
-/** mock 微趋势(仅展示行,标注为估算) */
-const MOCK_TREND: Record<string, number> = {
-  tenant: 2,
-  user: 12,
-  app: 0,
-  role: 3,
-}
 
 function ChartTip({ active, payload, label }: { active?: boolean; payload?: { value: number }[]; label?: string }) {
   if (!active || !payload?.length) return null
@@ -269,10 +260,7 @@ export default function DashboardPage() {
         <StatSkeleton />
       ) : (
         <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
-          {stats.map((s) => {
-            const trend = MOCK_TREND[s.key] ?? 0
-            const up = trend >= 0
-            return (
+          {stats.map((s) => (
               <Card key={s.key} className="relative overflow-hidden transition-shadow hover:shadow-md">
                 <div
                   aria-hidden
@@ -287,17 +275,7 @@ export default function DashboardPage() {
                   </CardTitle>
                 </CardHeader>
                 <CardContent>
-                  <div className="flex items-center justify-between">
-                    <span
-                      className={cn(
-                        "flex items-center gap-1 text-xs",
-                        up ? "text-primary" : "text-destructive"
-                      )}
-                    >
-                      {up ? <TrendingUp className="size-3.5" /> : <TrendingDown className="size-3.5" />}
-                      较昨日 {up ? "+" : ""}
-                      {trend}
-                    </span>
+                  <div className="flex min-h-7 items-center justify-end">
                     {access(s.to).status === "allowed" && <Button asChild variant="ghost" size="sm" className="h-7 gap-1 px-2 text-xs text-muted-foreground">
                       <Link to={s.to} onClick={(event) => { event.preventDefault(); navigateTo(s.to) }}>
                         明细
@@ -307,8 +285,7 @@ export default function DashboardPage() {
                   </div>
                 </CardContent>
               </Card>
-            )
-          })}
+          ))}
         </div>
       )}
 

@@ -15,6 +15,7 @@ const ApplicationsPage = lazy(() => import("@/pages/system/applications/Applicat
 const MenusPage = lazy(() => import("@/pages/system/menus/MenusPage"))
 const OrganizationsPage = lazy(() => import("@/pages/system/organizations/OrganizationsPage"))
 const DepartmentsPage = lazy(() => import("@/pages/system/departments/DepartmentsPage"))
+const PositionsPage = lazy(() => import("@/pages/system/positions/PositionsPage"))
 const AuthorizationsPage = lazy(() => import("@/pages/system/authorizations/AuthorizationsPage"))
 const DataGrantsPage = lazy(() => import("@/pages/system/data-grants/DataGrantsPage"))
 const UsersPage = lazy(() => import("@/pages/system/users/UsersPage"))
@@ -76,6 +77,7 @@ export default function App() {
           <Route path="/system/menus" element={<MenusPage />} />
           <Route path="/system/organizations" element={<OrganizationsPage />} />
           <Route path="/system/departments" element={<DepartmentsPage />} />
+          <Route path="/system/positions" element={<PositionsPage />} />
           <Route path="/system/authorizations" element={<AuthorizationsPage />} />
           <Route path="/system/data-grants" element={<DataGrantsPage />} />
           <Route path="/system/users" element={<UsersPage />} />

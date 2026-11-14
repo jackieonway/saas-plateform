@@ -22,6 +22,7 @@ use crate::util::{jwt, uuid7::new_uuid};
 
 const SECRET: &str = "identity-phase01-isolated-fixture-only";
 const MEMBERSHIP_REASON: &str = "Owned Phase 1 membership contract mutation";
+static PHONE_SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 struct Database {
     pool: PgPool,
@@ -236,8 +237,12 @@ fn successful(reply: &Reply) -> Result<Uuid> {
 
 async fn user(pool: &PgPool, label: &str, admin: bool) -> Result<Uuid> {
     let id = new_uuid();
-    sqlx::query("INSERT INTO users(id,username,password_hash,is_super_admin) VALUES($1,$2,'owned-fixture-not-a-real-password',$3)")
-        .bind(id).bind(label).bind(admin).execute(pool).await?;
+    let phone = format!(
+        "188{:010}",
+        PHONE_SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    );
+    sqlx::query("INSERT INTO users(id,username,password_hash,is_super_admin,phone) VALUES($1,$2,'owned-fixture-not-a-real-password',$3,$4)")
+        .bind(id).bind(label).bind(admin).bind(phone).execute(pool).await?;
     Ok(id)
 }
 
@@ -340,6 +345,19 @@ impl Harness {
     async fn create(pool: &PgPool) -> Result<Self> {
         let (tenant, root) = tenant(pool, "identity-scope-a").await?;
         let child = organization(pool, tenant, Some(root), "Identity child").await?;
+        for (org, name, code) in [
+            (root, "retained disabled employee", "retained"),
+            (child, "Employee profile only", "employee"),
+            (root, "New employee relationship", "new"),
+        ] {
+            sqlx::query("INSERT INTO positions(id,organization_id,name,code) VALUES($1,$2,$3,$4)")
+                .bind(new_uuid())
+                .bind(org)
+                .bind(name)
+                .bind(code)
+                .execute(pool)
+                .await?;
+        }
         let sibling = organization(pool, tenant, Some(root), "Identity sibling").await?;
         let (_, foreign) = self::tenant(pool, "identity-scope-b").await?;
         let actor = user(pool, "identity-manager", true).await?;
@@ -371,6 +389,36 @@ impl Harness {
                 .bind(menu)
                 .execute(pool)
                 .await?;
+        }
+        for permission in [
+            "system:user:write",
+            "system:customer",
+            "system:customer:write",
+            "system:role:assign",
+        ] {
+            let id = new_uuid();
+            sqlx::query(
+                "INSERT INTO menus(id,application_id,title,permission) VALUES($1,$2,$3,$3)",
+            )
+            .bind(id)
+            .bind(application)
+            .bind(permission)
+            .execute(pool)
+            .await?;
+            sqlx::query("INSERT INTO tenant_menus(tenant_id,menu_id) VALUES($1,$2)")
+                .bind(tenant)
+                .bind(id)
+                .execute(pool)
+                .await?;
+            for org in [root, child] {
+                sqlx::query(
+                    "INSERT INTO organization_menus(organization_id,menu_id) VALUES($1,$2)",
+                )
+                .bind(org)
+                .bind(id)
+                .execute(pool)
+                .await?;
+            }
         }
         sqlx::raw_sql(
             "CREATE TABLE identity_phase01_audit_fault(enabled boolean NOT NULL); \
@@ -1364,6 +1412,134 @@ async fn membership_lifecycle_phase01_contract_matrix() -> Result<()> {
     database.finish(result).await
 }
 
+/// 对同一真实员工会话逐步授予不同能力，验证目录过滤和危险动作不会随菜单读取权限开启。
+#[tokio::test]
+#[ignore = "creates and drops identity_phase01_* databases via explicit IDENTITY_PHASE01_TEST_DATABASE_URL"]
+async fn member_management_permissions_are_separated_by_identity_and_action() -> Result<()> {
+    let database = Database::create(i64::MAX).await?;
+    let result = async {
+        let h = Harness::create(&database.pool).await?;
+        let application: Uuid = sqlx::query_scalar("SELECT id FROM applications WHERE code='system'")
+            .fetch_one(&h.pool).await?;
+        let menu: Uuid = sqlx::query_scalar("SELECT id FROM menus WHERE permission='system:user'")
+            .fetch_one(&h.pool).await?;
+        sqlx::query("DELETE FROM organization_menus WHERE organization_id=$1 AND menu_id<>$2")
+            .bind(h.root).bind(menu).execute(&h.pool).await?;
+        sqlx::query("UPDATE menus SET permission='system:customer',path='/system/customers' WHERE id=$1")
+            .bind(menu).execute(&h.pool).await?;
+        let customer = user(&h.pool, "isolated-customer", false).await?;
+        let employee = user(&h.pool, "isolated-employee", false).await?;
+        let customer_member = member(&h.pool, customer, h.root, "CUSTOMER").await?;
+        let employee_member = member(&h.pool, employee, h.root, "EMPLOYEE").await?;
+        let capabilities = h.call(Method::GET, "/api/memberships/capabilities", json!(null)).await?;
+        ensure!(capabilities.status == StatusCode::OK, "capability query failed: {}", capabilities.body);
+        ensure!(capabilities.body["customer"]["canRead"] == true && capabilities.body["employee"]["canRead"] == false);
+        ensure!(capabilities.body["customer"]["canWrite"] == false && capabilities.body["canAssignRoles"] == false);
+        for path in ["/api/users?memberType=EMPLOYEE", "/api/memberships?memberType=EMPLOYEE"] {
+            let reply = h.call(Method::GET, path, json!(null)).await?;
+            ensure!(reply.status == StatusCode::FORBIDDEN, "customer reader crossed employee directory: {path}");
+        }
+        let members = h.call(Method::GET, "/api/memberships", json!(null)).await?;
+        ensure!(members.status == StatusCode::OK && members.body["total"] == 1);
+        ensure!(members.body["records"][0]["id"] == customer_member.to_string());
+        for field in ["username", "realName", "phone", "email"] {
+            ensure!(members.body["records"][0][field].is_string(), "member display field missing: {field}");
+        }
+        let directory = h.call(Method::GET, "/api/users", json!(null)).await?;
+        ensure!(directory.status == StatusCode::OK && directory.body["total"] == 1);
+        ensure!(directory.body["records"][0]["id"] == customer.to_string());
+        let empty = h.call(Method::GET, &format!("/api/users?userId={employee}"), json!(null)).await?;
+        ensure!(empty.status == StatusCode::OK && empty.body["total"] == 0);
+        let detail = h.call(Method::GET, &format!("/api/memberships/{customer_member}"), json!(null)).await?;
+        ensure!(detail.status == StatusCode::OK);
+        let denied_detail = h.call(Method::GET, &format!("/api/memberships/{employee_member}"), json!(null)).await?;
+        ensure!(denied_detail.status == StatusCode::FORBIDDEN);
+
+        let target = user(&h.pool, "member-permission-create-target", false).await?;
+        sqlx::query("UPDATE users SET phone='13800000123' WHERE id=$1").bind(target).execute(&h.pool).await?;
+        let denied = h.create_member(target, h.root, "CUSTOMER").await?;
+        ensure!(denied.status == StatusCode::FORBIDDEN, "customer read implicitly granted write");
+        let write_menu = new_uuid();
+        sqlx::query("INSERT INTO menus(id,application_id,title,permission,type,parent_id) VALUES($1,$2,'维护客户','system:customer:write','BUTTON',$3)")
+            .bind(write_menu).bind(application).bind(menu).execute(&h.pool).await?;
+        sqlx::query("INSERT INTO tenant_menus(tenant_id,menu_id) VALUES($1,$2)")
+            .bind(h.tenant).bind(write_menu).execute(&h.pool).await?;
+        sqlx::query("INSERT INTO organization_menus(organization_id,menu_id) VALUES($1,$2)")
+            .bind(h.root).bind(write_menu).execute(&h.pool).await?;
+        let denied = h.create_member(target, h.root, "EMPLOYEE").await?;
+        ensure!(denied.status == StatusCode::FORBIDDEN, "customer write crossed employee identity");
+        let denied_status = h.call(Method::PUT, &format!("/api/memberships/{employee_member}/status"),
+            json!({"expectedIdentityVersion":1,"status":"DISABLED"})).await?;
+        ensure!(denied_status.status == StatusCode::FORBIDDEN, "customer writer mutated an employee by ID");
+        let created = h.create_member(target, h.root, "CUSTOMER").await?;
+        successful(&created)?;
+        ensure!(created.body["phone"] == "13800000123");
+        let audit: Value = sqlx::query_scalar("SELECT detail::jsonb FROM audit_logs WHERE request_id=$1")
+            .bind(created.request_id).fetch_one(&h.pool).await?;
+        ensure!(!audit.to_string().contains("13800000123"), "display contacts leaked into durable membership audit");
+        let keyword = h.call(Method::GET, "/api/memberships?keyword=13800000123", json!(null)).await?;
+        ensure!(keyword.status == StatusCode::OK && keyword.body["total"] == 1);
+
+        // Switch to employee read only: neither global account writes nor role assignment follow it.
+        sqlx::query("UPDATE menus SET permission='system:user',path='/system/users' WHERE id=$1")
+            .bind(menu).execute(&h.pool).await?;
+        sqlx::query("DELETE FROM organization_menus WHERE organization_id=$1 AND menu_id=$2")
+            .bind(h.root).bind(write_menu).execute(&h.pool).await?;
+        for (method, path, body) in [
+            (Method::PUT, format!("/api/users/{employee}"), json!({"realName":"unauthorized"})),
+            (Method::PUT, format!("/api/users/{employee}/status"), json!({"status":"DISABLED"})),
+            (Method::PUT, format!("/api/users/{employee}/roles"), json!({"items":[]})),
+            (Method::POST, format!("/api/users/{employee}/reset-password"), json!({"newPassword":"Safe-test-password-123!"})),
+        ] {
+            let denied = h.call(method, &path, body).await?;
+            ensure!(denied.status == StatusCode::FORBIDDEN, "employee read enabled privileged action {path}: {}", denied.body);
+        }
+        let denied = h.create_member(target, h.root, "EMPLOYEE").await?;
+        ensure!(denied.status == StatusCode::FORBIDDEN);
+        let unchanged: String = sqlx::query_scalar("SELECT status FROM users WHERE id=$1")
+            .bind(employee).fetch_one(&h.pool).await?;
+        ensure!(unchanged == "ENABLED");
+
+        let assign_menu = new_uuid();
+        sqlx::query("INSERT INTO menus(id,application_id,title,permission) VALUES($1,$2,'分配员工角色','system:role:assign')")
+            .bind(assign_menu).bind(application).execute(&h.pool).await?;
+        sqlx::query("INSERT INTO tenant_menus(tenant_id,menu_id) VALUES($1,$2)")
+            .bind(h.tenant).bind(assign_menu).execute(&h.pool).await?;
+        sqlx::query("INSERT INTO organization_menus(organization_id,menu_id) VALUES($1,$2)")
+            .bind(h.root).bind(assign_menu).execute(&h.pool).await?;
+        let ordinary_role = new_uuid();
+        let built_in_role = new_uuid();
+        let excessive_role = new_uuid();
+        for (id, name, builtin) in [
+            (ordinary_role, "可委派普通角色", false),
+            (built_in_role, "内置管理角色", true),
+            (excessive_role, "含未获授客户写入权限", false),
+        ] {
+            sqlx::query("INSERT INTO roles(id,name,code,organization_id,tenant_id,built_in) VALUES($1,$2,$3,$4,$5,$6)")
+                .bind(id).bind(name).bind(id.to_string()).bind(h.root).bind(h.tenant).bind(builtin)
+                .execute(&h.pool).await?;
+        }
+        sqlx::query("INSERT INTO role_menus(role_id,menu_id) VALUES($1,$2)")
+            .bind(excessive_role).bind(write_menu).execute(&h.pool).await?;
+        let allowed = h.call(Method::PUT, &format!("/api/users/{employee}/roles"),
+            json!({"items":[{"roleId":ordinary_role,"organizationId":h.root}]})).await?;
+        ensure!(allowed.status == StatusCode::OK, "authorized delegation failed: {}", allowed.body);
+        let self_escalation = h.call(Method::PUT, &format!("/api/users/{}/roles", h.actor),
+            json!({"items":[{"roleId":ordinary_role,"organizationId":h.root}]})).await?;
+        ensure!(self_escalation.status == StatusCode::FORBIDDEN, "non-platform actor assigned a new role to self");
+        for role in [built_in_role, excessive_role] {
+            let denied = h.call(Method::PUT, &format!("/api/users/{employee}/roles"),
+                json!({"items":[{"roleId":ordinary_role,"organizationId":h.root},{"roleId":role,"organizationId":h.root}]})).await?;
+            ensure!(denied.status == StatusCode::FORBIDDEN, "existing role masked an excessive newly assigned role: {}", denied.body);
+        }
+        let retained: Vec<Uuid> = sqlx::query_scalar("SELECT role_id FROM user_roles WHERE user_id=$1 ORDER BY role_id")
+            .bind(employee).fetch_all(&h.pool).await?;
+        ensure!(retained == vec![ordinary_role], "rejected delegation changed existing assignments");
+        Ok(())
+    }.await;
+    database.finish(result).await
+}
+
 #[tokio::test]
 #[ignore = "fresh full migration plus real seed and UUID checks on an owned identity_phase01_* database"]
 async fn membership_lifecycle_phase01_fresh_install_seed_v7() -> Result<()> {
@@ -1456,7 +1632,7 @@ async fn membership_lifecycle_phase01_authority_rechecked_after_lock_wait() -> R
                         .bind(session_id).execute(&h.pool).await?;
                 }
                 "permission" => {
-                    sqlx::query("DELETE FROM organization_menus WHERE organization_id=$1 AND menu_id IN(SELECT id FROM menus WHERE permission='system:user')")
+                    sqlx::query("DELETE FROM organization_menus WHERE organization_id=$1 AND menu_id IN(SELECT id FROM menus WHERE permission='system:user:write')")
                         .bind(h.root).execute(&h.pool).await?;
                 }
                 "organization_status" => {
@@ -1496,7 +1672,7 @@ async fn membership_lifecycle_phase01_authority_rechecked_after_lock_wait() -> R
                 .bind(h.child).execute(&h.pool).await?;
             sqlx::query("UPDATE tenants SET status='ENABLED',expires_at=NULL WHERE id=$1")
                 .bind(h.tenant).execute(&h.pool).await?;
-            sqlx::query("INSERT INTO organization_menus(organization_id,menu_id) SELECT $1,id FROM menus WHERE permission='system:user' ON CONFLICT DO NOTHING")
+            sqlx::query("INSERT INTO organization_menus(organization_id,menu_id) SELECT $1,id FROM menus WHERE permission='system:user:write' ON CONFLICT DO NOTHING")
                 .bind(h.root).execute(&h.pool).await?;
             eprintln!("identity_phase01 authority_after_user_lock_wait={scenario} result=PASS");
         }

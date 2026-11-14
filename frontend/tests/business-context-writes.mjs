@@ -111,13 +111,14 @@ function organizationFixture(api = {}, configuration = {}) {
     '@/lib/form': { zResolver: () => undefined },
     '@/lib/contact': { contactFields: {}, requireContact() {} },
     '@/lib/entity-types': { organizationTypes: ['COMPANY'], organizationTypeLabels: { COMPANY: 'Company' } },
+    '@/lib/organization-rules': componentFixture('src/lib/organization-rules.ts', []).exports,
     '@/lib/location': { coordinateField: () => z.string(), hasCoordinatePair: () => true, coordinateOrNull: () => null, coordinatePoint: () => null, locationText: () => '' },
     '@/lib/expiry': { expiryBadge: () => null, isoToLocalInput: value => value ?? '' },
     '@/api/organizations': { organizationsApi: api.organizations ?? {} },
     '@/api/departments': { departmentsApi: api.departments ?? {} },
     sonner: { toast: { success: value => messages.push(value), error: value => messages.push(value) } },
   })
-  const root = tenant => ({ id: `org-${tenant.at(-1)}`, tenantId: tenant, parentId: null, name: `Organization ${tenant}`, code: 'root', expiresAt: '2024-01-01T00:00:00Z', children: configuration.child ? [{ id: 'child', tenantId: tenant, parentId: `org-${tenant.at(-1)}`, name: 'Child', code: 'child', children: [] }] : [], status: 'ENABLED' })
+  const root = tenant => ({ id: `org-${tenant.at(-1)}`, tenantId: tenant, parentId: null, organizationType: 'COMPANY', name: `Organization ${tenant}`, code: 'root', expiresAt: '2024-01-01T00:00:00Z', children: configuration.child ? [{ id: 'child', tenantId: tenant, parentId: `org-${tenant.at(-1)}`, organizationType: 'BRANCH', name: 'Child', code: 'child', children: [] }] : [], status: 'ENABLED' })
   f.queries.set('tenants', success([{ id: 'tenant-a', name: 'Tenant A', isPlatform: configuration.platform === true }, { id: 'tenant-b', name: 'Tenant B' }]))
   f.queries.set('org-tree', success([root('tenant-a')]))
   f.queries.set('dept-tree', success([]))
@@ -196,7 +197,10 @@ for (const scenario of [
     assert.equal(node.platformRoot, scenario.protected)
     editor.props.onDelete(node)
     tree = f.render('OrganizationsPage')
-    assert.equal(elements(tree, item => item.type === 'ConfirmDialog')[0].props.open, !scenario.protected)
+    const deleteDialog = elements(tree, item => item.type === 'Dialog' &&
+      elements(item, child => child.type === 'DialogTitle' && JSON.stringify(child.props.children).includes('删除组织')).length > 0)[0]
+    assert.equal(deleteDialog.props.open, !scenario.protected)
+    assert.equal(button(deleteDialog, '确认删除').props.disabled, true)
     editor.props.onEdit(node)
     tree = f.render('OrganizationsPage')
     const expiry = elements(tree, item => item.type === 'FormField' && item.props.name === 'expiresAt')[0]

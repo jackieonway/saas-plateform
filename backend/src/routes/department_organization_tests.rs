@@ -19,7 +19,7 @@ use crate::config::Config;
 use crate::routes;
 use crate::util::jwt;
 
-const SECRET: &str = "department-organizations-isolated-tests-only";
+pub(crate) const SECRET: &str = "department-organizations-isolated-tests-only";
 
 fn database_options() -> Result<PgConnectOptions> {
     let url = match std::env::var("TEST_DATABASE_URL") {
@@ -43,14 +43,14 @@ fn database_options() -> Result<PgConnectOptions> {
         .map_err(|_| anyhow!("invalid test database connection configuration"))
 }
 
-struct Database {
-    pool: PgPool,
+pub(crate) struct Database {
+    pub(crate) pool: PgPool,
     admin: PgPool,
     name: String,
 }
 
 impl Database {
-    async fn create() -> Result<Self> {
+    pub(crate) async fn create() -> Result<Self> {
         let options = database_options()?;
         let admin = PgPoolOptions::new()
             .max_connections(1)
@@ -99,7 +99,7 @@ impl Database {
         Ok(database)
     }
 
-    async fn finish(self, result: Result<()>) -> Result<()> {
+    pub(crate) async fn finish(self, result: Result<()>) -> Result<()> {
         ensure!(
             self.name.starts_with("department_organizations_test_")
                 && self
@@ -135,7 +135,7 @@ impl Database {
     }
 }
 
-async fn organization(
+pub(crate) async fn organization(
     pool: &PgPool,
     tenant: Uuid,
     parent: Option<Uuid>,
@@ -151,7 +151,7 @@ async fn organization(
     .await?)
 }
 
-async fn user(pool: &PgPool, name: &str, org: Uuid, super_admin: bool) -> Result<Uuid> {
+pub(crate) async fn user(pool: &PgPool, name: &str, org: Uuid, super_admin: bool) -> Result<Uuid> {
     let user: Uuid = sqlx::query_scalar(
         "INSERT INTO users(username,password_hash,is_super_admin,id) VALUES($1,'test-only',$2,$3) RETURNING id",
     )
@@ -168,7 +168,7 @@ async fn user(pool: &PgPool, name: &str, org: Uuid, super_admin: bool) -> Result
     Ok(user)
 }
 
-async fn session(pool: &PgPool, user: Uuid, tenant: Uuid, org: Uuid) -> Result<String> {
+pub(crate) async fn session(pool: &PgPool, user: Uuid, tenant: Uuid, org: Uuid) -> Result<String> {
     crate::sso_test_fixture::token(pool, user, tenant, org, SECRET).await
 }
 
@@ -180,11 +180,16 @@ fn signed_session_id(token: &str) -> Result<Uuid> {
         .ok_or_else(|| anyhow!("fixture session is missing its bound session ID"))
 }
 
-async fn get(app: &Router, token: &str, path: &str, expected: StatusCode) -> Result<Value> {
+pub(crate) async fn get(
+    app: &Router,
+    token: &str,
+    path: &str,
+    expected: StatusCode,
+) -> Result<Value> {
     call(app, token, Method::GET, path, None, expected).await
 }
 
-async fn call(
+pub(crate) async fn call(
     app: &Router,
     token: &str,
     method: Method,
@@ -258,7 +263,7 @@ async fn department_organization_choices() -> Result<()> {
             .bind(tenant).bind(menu).execute(pool).await?;
         sqlx::query("INSERT INTO tenant_menus(tenant_id,menu_id) VALUES($1,$2)")
             .bind(tenant).bind(org_menu).execute(pool).await?;
-        for org in [current, leaf] {
+        for org in [root, current, child, leaf] {
             sqlx::query("INSERT INTO organization_applications(organization_id,application_id) VALUES($1,$2)")
                 .bind(org).bind(app_id).execute(pool).await?;
             sqlx::query("INSERT INTO organization_menus(organization_id,menu_id) VALUES($1,$2)")
@@ -284,7 +289,9 @@ async fn department_organization_choices() -> Result<()> {
 
         get(&app, "", "/api/departments/organizations", StatusCode::UNAUTHORIZED).await?;
         get(&app, &denied_token, "/api/departments/organizations", StatusCode::FORBIDDEN).await?;
-        get(&app, &manager_token, &format!("/api/organizations/tree?tenantId={tenant}"), StatusCode::FORBIDDEN).await?;
+        let organization_directory = get(&app, &manager_token, &format!("/api/organizations/tree?tenantId={tenant}"), StatusCode::OK).await?;
+        ensure!(organization_directory[0].get("contactPhone").is_none()
+            && organization_directory[0].get("userCount").is_none(), "department selector received organization management details");
         let choices = get(&app, &manager_token, "/api/departments/organizations", StatusCode::OK).await?;
         ensure!(choices.as_array().is_some_and(|nodes| nodes.len() == 1), "expected current organization as the only root");
         ensure!(choices[0]["id"] == json!(current) && choices[0]["parentId"].is_null(), "nested current organization was not rooted");
@@ -341,10 +348,10 @@ async fn department_organization_choices() -> Result<()> {
         }
         sqlx::query("INSERT INTO memberships(user_id,organization_id,id) VALUES($1,$2,$3)")
             .bind(super_admin).bind(root).bind(crate::util::uuid7::new_uuid()).execute(pool).await?;
-        sqlx::query("INSERT INTO organization_applications(organization_id,application_id) VALUES($1,$2)")
+        sqlx::query("INSERT INTO organization_applications(organization_id,application_id) VALUES($1,$2) ON CONFLICT DO NOTHING")
             .bind(root).bind(app_id).execute(pool).await?;
         for granted in [menu,org_menu] {
-            sqlx::query("INSERT INTO organization_menus(organization_id,menu_id) VALUES($1,$2)")
+            sqlx::query("INSERT INTO organization_menus(organization_id,menu_id) VALUES($1,$2) ON CONFLICT DO NOTHING")
                 .bind(root).bind(granted).execute(pool).await?;
         }
         let root_token = session(pool, super_admin, tenant, root).await?;
@@ -418,6 +425,81 @@ async fn department_organization_choices() -> Result<()> {
         let child_view = get(&app, &selected_child, "/api/auth/profile", StatusCode::OK).await?;
         ensure!(child_view["platformContext"]==false && child_view["tenant"]["isPlatform"]==true,
             "newly selected platform child retained root management context");
+        Ok(())
+    }.await;
+    database.finish(result).await
+}
+
+#[tokio::test]
+#[ignore = "creates and drops an isolated PostgreSQL database using TEST_DATABASE_URL"]
+async fn department_member_assignment_directory_is_scoped_and_read_only() -> Result<()> {
+    let database = Database::create().await?;
+    let result = async {
+        let pool = &database.pool;
+        let tenant: Uuid = sqlx::query_scalar("INSERT INTO tenants(name,code,id) VALUES('员工部门选择','member-department',$1) RETURNING id")
+            .bind(crate::util::uuid7::new_uuid()).fetch_one(pool).await?;
+        let foreign_tenant: Uuid = sqlx::query_scalar("INSERT INTO tenants(name,code,id) VALUES('外部租户','foreign-member-department',$1) RETURNING id")
+            .bind(crate::util::uuid7::new_uuid()).fetch_one(pool).await?;
+        let root = organization(pool, tenant, None, "root").await?;
+        let current = organization(pool, tenant, Some(root), "current").await?;
+        let child = organization(pool, tenant, Some(current), "child").await?;
+        let sibling = organization(pool, tenant, Some(root), "sibling").await?;
+        let foreign = organization(pool, foreign_tenant, None, "foreign").await?;
+        let manager = user(pool, "member-maintainer", current, false).await?;
+        let denied = user(pool, "member-no-permission", current, false).await?;
+        let app_id: Uuid = sqlx::query_scalar("INSERT INTO applications(name,code,id) VALUES('系统管理','system',$1) RETURNING id")
+            .bind(crate::util::uuid7::new_uuid()).fetch_one(pool).await?;
+        let menu: Uuid = sqlx::query_scalar("INSERT INTO menus(application_id,title,permission,type,id) VALUES($1,'维护员工','system:user:write','BUTTON',$2) RETURNING id")
+            .bind(app_id).bind(crate::util::uuid7::new_uuid()).fetch_one(pool).await?;
+        sqlx::query("INSERT INTO tenant_applications(tenant_id,application_id) VALUES($1,$2)")
+            .bind(tenant).bind(app_id).execute(pool).await?;
+        sqlx::query("INSERT INTO tenant_menus(tenant_id,menu_id) VALUES($1,$2)")
+            .bind(tenant).bind(menu).execute(pool).await?;
+        for org in [root, current, child] {
+            sqlx::query("INSERT INTO organization_applications(organization_id,application_id) VALUES($1,$2)")
+                .bind(org).bind(app_id).execute(pool).await?;
+            sqlx::query("INSERT INTO organization_menus(organization_id,menu_id) VALUES($1,$2)")
+                .bind(org).bind(menu).execute(pool).await?;
+        }
+        let role: Uuid = sqlx::query_scalar("INSERT INTO roles(tenant_id,organization_id,name,id) VALUES($1,$2,'员工维护者',$3) RETURNING id")
+            .bind(tenant).bind(current).bind(crate::util::uuid7::new_uuid()).fetch_one(pool).await?;
+        sqlx::query("INSERT INTO role_menus(role_id,menu_id) VALUES($1,$2)")
+            .bind(role).bind(menu).execute(pool).await?;
+        sqlx::query("INSERT INTO user_roles(user_id,role_id,organization_id) VALUES($1,$2,$3)")
+            .bind(manager).bind(role).bind(current).execute(pool).await?;
+        let department: Uuid = sqlx::query_scalar("INSERT INTO departments(organization_id,name,code,description,id) VALUES($1,'可分配部门','assignable','仅管理者可见说明',$2) RETURNING id")
+            .bind(child).bind(crate::util::uuid7::new_uuid()).fetch_one(pool).await?;
+        let nested: Uuid = sqlx::query_scalar("INSERT INTO departments(organization_id,parent_id,name,id) VALUES($1,$2,'下级部门',$3) RETURNING id")
+            .bind(child).bind(department).bind(crate::util::uuid7::new_uuid()).fetch_one(pool).await?;
+        let config = Config::from_values(&HashMap::from([
+            ("APPLICATION_ENVIRONMENT".into(), "development".into()),
+            ("DATABASE_URL".into(), "postgres://unused/member-department-test".into()),
+            ("JWT_SECRET".into(), SECRET.into()),
+        ]))?;
+        let app = routes::api_router().with_state(crate::sso_test_fixture::state(pool.clone(), Arc::new(config)));
+        let token = session(pool, manager, tenant, current).await?;
+        let denied_token = session(pool, denied, tenant, current).await?;
+        let directory_path = format!("/api/departments/tree?organizationId={child}&purpose=member-assignment");
+        get(&app, &denied_token, &directory_path, StatusCode::FORBIDDEN).await?;
+        get(&app, &token, &format!("/api/departments/tree?organizationId={child}"), StatusCode::FORBIDDEN).await?;
+        get(&app, &token, "/api/departments/organizations", StatusCode::FORBIDDEN).await?;
+        let directory = get(&app, &token, &directory_path, StatusCode::OK).await?;
+        ensure!(directory.as_array().is_some_and(|nodes| nodes.len()==1)
+            && directory[0]["id"] == json!(department) && directory[0]["organizationId"] == json!(child)
+            && directory[0]["children"][0]["id"] == json!(nested), "member assignment tree shape or scope differs");
+        ensure!(directory[0].get("description").is_none() && directory[0].get("sortOrder").is_none(),
+            "assignment directory exposed department management fields");
+        for excluded in [root, sibling, foreign, crate::util::uuid7::new_uuid()] {
+            get(&app, &token, &format!("/api/departments/tree?organizationId={excluded}&purpose=member-assignment"), StatusCode::NOT_FOUND).await?;
+        }
+        call(&app, &token, Method::POST, "/api/departments?purpose=member-assignment",
+            Some(json!({"organizationId":child,"name":"无权创建"})), StatusCode::FORBIDDEN).await?;
+        call(&app, &token, Method::PUT, &format!("/api/departments/{department}?purpose=member-assignment"),
+            Some(json!({"name":"无权更新"})), StatusCode::FORBIDDEN).await?;
+        call(&app, &token, Method::DELETE, &format!("/api/departments/{department}?purpose=member-assignment"), None, StatusCode::FORBIDDEN).await?;
+        let unchanged: (i64, String) = sqlx::query_as("SELECT (SELECT count(*) FROM departments WHERE organization_id=$1),name FROM departments WHERE id=$2")
+            .bind(child).bind(department).fetch_one(pool).await?;
+        ensure!(unchanged == (2, "可分配部门".into()), "assignment directory permission permitted department mutations");
         Ok(())
     }.await;
     database.finish(result).await

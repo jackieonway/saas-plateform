@@ -6,6 +6,7 @@ import { assertPreviewMatches, buildGrantChange, changeFingerprint, createGrantD
 import { ApiError } from "@/lib/api"
 import { isCurrentAuthSession } from "@/lib/auth-queries"
 import type { AuthQuerySession } from "@/lib/auth-queries"
+import { refreshAuthorizationViews } from "@/lib/authorization-editor-policy"
 
 export function targetKey(target: DataGrantTarget) {
   return [target.tenantId, target.organizationId, target.userId, target.membershipId, target.applicationId]
@@ -82,7 +83,7 @@ export function useGrantEditor(initial: DataGrantSnapshot, session: AuthQuerySes
       setReadUnavailable(true)
       setPhase("denied")
       setMessage("写入权限或目标范围已变化，当前仅可查看")
-      void queryClient.invalidateQueries({ queryKey: ["permissions", session.epoch] })
+      void queryClient.invalidateQueries({ queryKey: ["permissions"] })
     } else if (!(error instanceof ApiError) || error.status === 0 || error.status >= 500) {
       setPhase("unknown")
       setMessage(saving ? "保存结果待确认，请重新读取授权" : "预览未完成，请重新读取授权")
@@ -145,6 +146,7 @@ export function useGrantEditor(initial: DataGrantSnapshot, session: AuthQuerySes
       setReceipt(result)
       setPhase("ready")
       queryClient.setQueryData(snapshotKey(session.epoch, snapshot.target), result.snapshot)
+      void refreshAuthorizationViews(queryClient)
     } catch (error) {
       if (captured.valid()) failure(error, true)
     } finally {
@@ -182,7 +184,7 @@ export function useGrantEditor(initial: DataGrantSnapshot, session: AuthQuerySes
       setPhase(error instanceof ApiError && error.status === 403 ? "denied" : "unknown")
       if (error instanceof ApiError && error.status === 403) {
         setWriteDenied(true)
-        void queryClient.invalidateQueries({ queryKey: ["permissions", session.epoch] })
+        void queryClient.invalidateQueries({ queryKey: ["permissions"] })
       }
       setMessage("当前授权读取失败，编辑已暂停，请重新读取授权")
     } finally {

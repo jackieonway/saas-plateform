@@ -259,6 +259,8 @@ export interface AuthorizationMenu {
 export interface AuthorizationResp {
   applications: AuthorizationApp[]
   menus: Record<string, AuthorizationMenu[]>
+  canManage: boolean
+  readOnlyReason?: string | null
 }
 
 export interface AuthorizationPayload {
@@ -413,6 +415,11 @@ export interface OrgNode {
   name: string
   code: string
   organizationType?: OrganizationType
+  isRoot?: boolean
+  parentOrganizationType?: OrganizationType | null
+  effectiveStatus?: Status
+  effectiveExpiresAt?: string | null
+  blockedReason?: string | null
   contactName?: string
   contactPhone?: string
   contactEmail?: string

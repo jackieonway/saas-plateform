@@ -14,6 +14,8 @@ use uuid::Uuid;
 use crate::authorization;
 use crate::error::AppError;
 use crate::extractors::{ApiJson, CurrentUser, RequirePermission};
+use crate::identity_policy::MemberType;
+use crate::membership_lifecycle::access;
 use crate::notifications::system_in_tx;
 use crate::routes::{page_json, paging};
 use crate::state::AppState;
@@ -381,17 +383,17 @@ async fn list(
     user: CurrentUser,
     Query(params): Query<HashMap<String, String>>,
 ) -> Result<Json<Value>, AppError> {
-    RequirePermission("system:user")
-        .check(&state, &user)
-        .await?;
     let (page, size, offset) = paging(&params);
     let kw = params.get("keyword").cloned().unwrap_or_default();
     let member_type = match params.get("memberType").map(String::as_str) {
         None => None,
-        Some("EMPLOYEE") => Some("EMPLOYEE"),
-        Some("CUSTOMER") => Some("CUSTOMER"),
+        Some("EMPLOYEE") => Some(MemberType::Employee),
+        Some("CUSTOMER") => Some(MemberType::Customer),
         _ => return Err(AppError::bad_request("成员类型仅支持 EMPLOYEE / CUSTOMER")),
     };
+    let readable_types =
+        access::readable_types(&state.context_permissions(&user).await?, member_type)?;
+    let user_filter = crate::util::uuid7::optional_query(params.get("userId"))?;
     let org_filter = crate::util::uuid7::optional_query(params.get("organizationId"))?;
     let scoped_orgs = state.scoped_org_ids(&user).await?;
     if let Some(org) = org_filter {
@@ -409,11 +411,11 @@ async fn list(
      AND ($2::uuid IS NULL OR u.id IN (SELECT user_id FROM memberships WHERE organization_id = $2)) \
      AND ($3::uuid IS NULL OR u.id IN (SELECT m.user_id FROM memberships m JOIN organizations o ON o.id = m.organization_id WHERE o.tenant_id = $3)) \
      AND ($4::uuid[] IS NULL OR EXISTS(SELECT 1 FROM memberships m WHERE m.user_id = u.id AND m.organization_id = ANY($4))) \
-     AND ($5::text IS NULL OR EXISTS(SELECT 1 FROM memberships typed_m JOIN organizations typed_o ON typed_o.id=typed_m.organization_id \
-       WHERE typed_m.user_id=u.id AND typed_m.member_type=$5 \
+     AND EXISTS(SELECT 1 FROM memberships typed_m JOIN organizations typed_o ON typed_o.id=typed_m.organization_id \
+       WHERE typed_m.user_id=u.id AND typed_m.member_type=ANY($5::text[]) \
        AND ($2::uuid IS NULL OR typed_m.organization_id=$2) \
        AND ($3::uuid IS NULL OR typed_o.tenant_id=$3) \
-       AND ($4::uuid[] IS NULL OR typed_m.organization_id=ANY($4))))";
+       AND ($4::uuid[] IS NULL OR typed_m.organization_id=ANY($4))) AND ($6::uuid IS NULL OR u.id=$6)";
 
     let employee_support = role_employee_support_sql(
         "ur.user_id",
@@ -427,13 +429,14 @@ async fn list(
           WHERE ur.user_id = u.id AND ur.organization_id=r.organization_id AND {employee_support} \
           AND ($3::uuid IS NULL OR r.tenant_id = $3) \
           AND ($4::uuid[] IS NULL OR (r.organization_id = ANY($4) AND ur.organization_id = ANY($4)))) AS role_count \
-         FROM users u WHERE {where_clause} ORDER BY u.created_at, u.id LIMIT $6 OFFSET $7"
+         FROM users u WHERE {where_clause} ORDER BY u.created_at, u.id LIMIT $7 OFFSET $8"
     ))
     .bind(&kw)
     .bind(org_filter)
     .bind(tenant_filter)
     .bind(&scoped_orgs)
-    .bind(member_type)
+    .bind(&readable_types)
+    .bind(user_filter)
     .bind(size)
     .bind(offset)
     .fetch_all(&state.pool)
@@ -445,7 +448,8 @@ async fn list(
     .bind(org_filter)
     .bind(tenant_filter)
     .bind(&scoped_orgs)
-    .bind(member_type)
+    .bind(&readable_types)
+    .bind(user_filter)
     .fetch_one(&state.pool)
     .await?;
 
@@ -459,12 +463,12 @@ async fn list(
              LEFT JOIN departments d ON d.id = m.department_id \
              WHERE m.user_id = ANY($1) AND ($2::uuid IS NULL OR o.tenant_id = $2) \
              AND ($3::uuid[] IS NULL OR m.organization_id = ANY($3)) \
-             AND ($4::text IS NULL OR m.member_type=$4)",
+             AND m.member_type=ANY($4::text[])",
         )
         .bind(&user_ids)
         .bind(tenant_filter)
         .bind(&scoped_orgs)
-        .bind(member_type)
+        .bind(&readable_types)
         .fetch_all(&state.pool)
         .await?;
         for (
@@ -528,6 +532,21 @@ fn parse_gender(g: &str) -> Result<String, AppError> {
     }
 }
 
+async fn creation_permission(
+    state: &AppState,
+    user: &CurrentUser,
+    body: &UserBody,
+) -> Result<&'static str, AppError> {
+    if let Some(membership) = &body.membership {
+        return Ok(access::permission(membership.member_type, true));
+    }
+    if state.is_platform_context(user).await? {
+        Ok(access::ACCOUNT_WRITE)
+    } else {
+        Ok(access::permission(MemberType::Employee, true))
+    }
+}
+
 /// POST /api/users — 租户管理员创建的账号直接加入当前组织
 async fn create(
     State(state): State<AppState>,
@@ -535,9 +554,8 @@ async fn create(
     user: CurrentUser,
     ApiJson(body): ApiJson<UserBody>,
 ) -> Result<Json<Value>, AppError> {
-    RequirePermission("system:user")
-        .check(&state, &user)
-        .await?;
+    let permission = creation_permission(&state, &user, &body).await?;
+    state.require(&user, permission).await?;
     if let Some(result) = member_creation::try_bind_existing(&state, &user, &headers, &body).await?
     {
         return Ok(Json(result));
@@ -561,6 +579,14 @@ async fn create(
     }
     let password = state.accounts.prepare_password(&body.password).await?;
     let platform = state.scoped_org_ids(&user).await?.is_none();
+    let implicit_membership = (!platform && body.membership.is_none()).then(|| {
+        crate::membership_lifecycle::NewAccountMembership {
+            organization_id: user.org_id,
+            member_type: MemberType::Employee,
+            position: String::new(),
+            reason: "管理员创建员工账号".into(),
+        }
+    });
     let welcome_title = if platform || body.membership.is_some() {
         None
     } else {
@@ -568,7 +594,11 @@ async fn create(
         Some(format!("欢迎加入 {}", branding.platform_name))
     };
     let mut tx = state.pool.begin().await?;
-    if let Some(input) = &body.membership {
+    access::require_in_tx(&mut tx, &user, permission).await?;
+    if permission == access::ACCOUNT_WRITE {
+        access::require_account_in_tx(&mut tx, &user, permission).await?;
+    }
+    if let Some(input) = body.membership.as_ref().or(implicit_membership.as_ref()) {
         crate::membership_lifecycle::validate_new_account_membership(&state, &user, &mut tx, input)
             .await?;
     }
@@ -633,6 +663,14 @@ async fn create(
         },
     )
     .await?;
+    if let Some(input) = body.membership.as_ref().or(implicit_membership.as_ref()) {
+        crate::membership_lifecycle::validate_new_account_membership(&state, &user, &mut tx, input)
+            .await?;
+    }
+    access::require_in_tx(&mut tx, &user, permission).await?;
+    if permission == access::ACCOUNT_WRITE {
+        access::require_account_in_tx(&mut tx, &user, permission).await?;
+    }
     tx.commit().await?;
     Ok(Json(json!({"id": row.0, "username": row.1})))
 }
@@ -658,9 +696,8 @@ async fn update(
     Path(id): Path<String>,
     ApiJson(body): ApiJson<UserUpdate>,
 ) -> Result<Json<Value>, AppError> {
-    RequirePermission("system:user")
-        .check(&state, &user)
-        .await?;
+    state.require_platform(&user).await?;
+    state.require(&user, access::ACCOUNT_WRITE).await?;
     let id: Uuid = id
         .parse_uuid7()
         .map_err(|_| AppError::bad_request("ID 格式错误"))?;
@@ -671,6 +708,7 @@ async fn update(
         return remote::mutate(&state,&headers,&user,id,"UPDATE_PROFILE",json!({"realName":body.real_name,"email":body.email,"phone":body.phone,"gender":body.gender}),None).await.map(Json);
     }
     let mut tx = state.pool.begin().await?;
+    access::require_account_in_tx(&mut tx, &user, access::ACCOUNT_WRITE).await?;
     let target_tenants = lock_global_user_mutation(&state, &user, id, &mut tx).await?;
     let before = user_summary_in_tx(&mut tx, id).await?;
     let (real_name, email, phone, gender): (
@@ -737,6 +775,7 @@ async fn update(
         )
         .await?;
     }
+    access::require_account_in_tx(&mut tx, &user, access::ACCOUNT_WRITE).await?;
     tx.commit().await?;
     Ok(Json(json!({"ok": true})))
 }
@@ -748,9 +787,8 @@ async fn delete(
     user: CurrentUser,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, AppError> {
-    RequirePermission("system:user")
-        .check(&state, &user)
-        .await?;
+    state.require_platform(&user).await?;
+    state.require(&user, access::ACCOUNT_WRITE).await?;
     let id: Uuid = id
         .parse_uuid7()
         .map_err(|_| AppError::bad_request("ID 格式错误"))?;
@@ -763,6 +801,7 @@ async fn delete(
             .map(Json);
     }
     let mut tx = state.pool.begin().await?;
+    access::require_account_in_tx(&mut tx, &user, access::ACCOUNT_WRITE).await?;
     let target_tenants = lock_global_user_mutation(&state, &user, id, &mut tx).await?;
     let before = user_summary_in_tx(&mut tx, id).await?;
     let _: (String,) = sqlx::query_as("DELETE FROM users WHERE id = $1 RETURNING username")
@@ -779,6 +818,7 @@ async fn delete(
         &audit::change_detail("user", id, before, Value::Null),
     )
     .await?;
+    access::require_account_in_tx(&mut tx, &user, access::ACCOUNT_WRITE).await?;
     tx.commit().await?;
     state.invalidate_perm_cache();
     Ok(Json(json!({"ok": true})))
@@ -797,9 +837,8 @@ async fn update_status(
     Path(id): Path<String>,
     ApiJson(body): ApiJson<StatusBody>,
 ) -> Result<Json<Value>, AppError> {
-    RequirePermission("system:user")
-        .check(&state, &user)
-        .await?;
+    state.require_platform(&user).await?;
+    state.require(&user, access::ACCOUNT_WRITE).await?;
     if !["ENABLED", "DISABLED"].contains(&body.status.as_str()) {
         return Err(AppError::bad_request("状态仅支持 ENABLED / DISABLED"));
     }
@@ -823,6 +862,7 @@ async fn update_status(
         .map(Json);
     }
     let mut tx = state.pool.begin().await?;
+    access::require_account_in_tx(&mut tx, &user, access::ACCOUNT_WRITE).await?;
     let target_tenants = lock_global_user_mutation(&state, &user, id, &mut tx).await?;
     let before = user_summary_in_tx(&mut tx, id).await?;
     let changed = {
@@ -847,6 +887,7 @@ async fn update_status(
         )
         .await?;
     }
+    access::require_account_in_tx(&mut tx, &user, access::ACCOUNT_WRITE).await?;
     tx.commit().await?;
     Ok(Json(json!({"ok": true})))
 }
@@ -876,9 +917,8 @@ async fn batch_status(
     user: CurrentUser,
     ApiJson(body): ApiJson<BatchStatusBody>,
 ) -> Result<Json<Value>, AppError> {
-    RequirePermission("system:user")
-        .check(&state, &user)
-        .await?;
+    state.require_platform(&user).await?;
+    state.require(&user, access::ACCOUNT_WRITE).await?;
     if !["ENABLED", "DISABLED"].contains(&body.status.as_str()) {
         return Err(AppError::bad_request("状态仅支持 ENABLED / DISABLED"));
     }
@@ -921,6 +961,7 @@ async fn batch_status(
             continue;
         }
         let mut tx = state.pool.begin().await?;
+        access::require_account_in_tx(&mut tx, &user, access::ACCOUNT_WRITE).await?;
         let target_tenants = match lock_global_user_mutation(&state, &user, *id, &mut tx).await {
             Ok(tenants) => tenants,
             Err(AppError::NotFound(_)) | Err(AppError::Forbidden(_)) => {
@@ -950,6 +991,7 @@ async fn batch_status(
                 )
                 .await?;
             }
+            access::require_account_in_tx(&mut tx, &user, access::ACCOUNT_WRITE).await?;
             tx.commit().await?;
             succeeded.push(*id);
         } else {
@@ -975,13 +1017,15 @@ async fn reset_password(
     Path(id): Path<String>,
     ApiJson(body): ApiJson<ResetPasswordBody>,
 ) -> Result<Json<Value>, AppError> {
-    RequirePermission("system:user")
-        .check(&state, &user)
-        .await?;
+    state.require_platform(&user).await?;
+    state.require(&user, access::PASSWORD_RESET).await?;
     state.accounts.validate_password(&body.new_password)?;
     let id: Uuid = id
         .parse_uuid7()
         .map_err(|_| AppError::bad_request("ID 格式错误"))?;
+    if id == user.user_id {
+        return Err(AppError::bad_request("修改本人密码请使用个人中心"));
+    }
     if state.remote_accounts.is_some() {
         return remote::mutate(
             &state,
@@ -997,6 +1041,7 @@ async fn reset_password(
     }
     let password = state.accounts.prepare_password(&body.new_password).await?;
     let mut tx = state.pool.begin().await?;
+    access::require_account_in_tx(&mut tx, &user, access::PASSWORD_RESET).await?;
     let target_tenants = lock_global_user_mutation(&state, &user, id, &mut tx).await?;
     let before = user_summary_in_tx(&mut tx, id).await?;
     let change = {
@@ -1031,6 +1076,7 @@ async fn reset_password(
         &audit::change_detail("user", id, before, after),
     )
     .await?;
+    access::require_account_in_tx(&mut tx, &user, access::PASSWORD_RESET).await?;
     tx.commit().await?;
     Ok(Json(json!({"ok": true})))
 }
@@ -1120,7 +1166,7 @@ async fn put_memberships(
     Path(id): Path<String>,
     ApiJson(body): ApiJson<MembershipsBody>,
 ) -> Result<Json<Value>, AppError> {
-    RequirePermission("system:user")
+    RequirePermission("system:user:write")
         .check(&state, &user)
         .await?;
     let uid: Uuid = id
@@ -1153,7 +1199,7 @@ async fn put_memberships(
             _ => None,
         };
         dept_ids.push(dept);
-        positions.push(item.position.clone());
+        positions.push(item.position.trim().to_owned());
     }
     if !org_ids.is_empty() {
         let unique_count = org_ids
@@ -1212,7 +1258,7 @@ async fn put_memberships(
     let mut seen = std::collections::HashSet::new();
     let mut tx = state.pool.begin().await?;
     lock_scoped_member(&mut tx, &user, uid, scoped_orgs.as_deref()).await?;
-    require_employee_permission_in_tx(&mut tx, &user, "system:user").await?;
+    require_employee_permission_in_tx(&mut tx, &user, "system:user:write").await?;
     require_scope_unchanged_in_tx(&mut tx, &user, scoped_orgs.as_deref()).await?;
     let deferred_self_departure = if uid == user.user_id && !org_ids.contains(&user.org_id) {
         let proof = authorization::require_employee_context_in_tx(&mut tx, &user).await?;
@@ -1269,6 +1315,11 @@ async fn put_memberships(
         if !seen.insert(*org) {
             continue;
         }
+        let retained = before_items
+            .iter()
+            .find(|(existing, _, _)| existing == org)
+            .map(|(_, _, position)| position.as_str());
+        super::positions::validate_assignment(&mut tx, *org, &positions[i], retained).await?;
         crate::membership_lifecycle::ensure_employee_creation_allowed_in_tx(
             &mut tx,
             uid,
@@ -1366,7 +1417,7 @@ async fn put_memberships(
         lock_self_departure_children_in_tx(&mut tx, uid, deferred).await?;
     }
     require_scope_unchanged_in_tx(&mut tx, &user, scoped_orgs.as_deref()).await?;
-    require_employee_permission_in_tx(&mut tx, &user, "system:user").await?;
+    require_employee_permission_in_tx(&mut tx, &user, "system:user:write").await?;
     if let Some(deferred) = deferred_self_departure {
         let removed = sqlx::query(
             "DELETE FROM memberships WHERE id=$1 AND user_id=$2 AND member_type='EMPLOYEE'",
@@ -1479,7 +1530,7 @@ async fn get_roles(
     user: CurrentUser,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, AppError> {
-    RequirePermission("system:user")
+    RequirePermission("system:role:assign")
         .check(&state, &user)
         .await?;
     let id: Uuid = id
@@ -1559,7 +1610,7 @@ async fn put_roles(
     Path(id): Path<String>,
     ApiJson(body): ApiJson<RolesBody>,
 ) -> Result<Json<Value>, AppError> {
-    RequirePermission("system:user")
+    RequirePermission("system:role:assign")
         .check(&state, &user)
         .await?;
     let uid: Uuid = id
@@ -1598,7 +1649,7 @@ async fn put_roles(
     }
     let mut tx = state.pool.begin().await?;
     lock_scoped_member(&mut tx, &user, uid, scoped_orgs.as_deref()).await?;
-    require_employee_permission_in_tx(&mut tx, &user, "system:user").await?;
+    require_employee_permission_in_tx(&mut tx, &user, "system:role:assign").await?;
     require_scope_unchanged_in_tx(&mut tx, &user, scoped_orgs.as_deref()).await?;
     if !parsed.is_empty() {
         let mut role_ids: Vec<Uuid> = parsed.iter().map(|(r, _)| *r).collect();
@@ -1619,7 +1670,7 @@ async fn put_roles(
         if locked_roles.len() != role_ids.len() {
             return Err(AppError::bad_request("存在无效的角色"));
         }
-        require_employee_permission_in_tx(&mut tx, &user, "system:user").await?;
+        require_employee_permission_in_tx(&mut tx, &user, "system:role:assign").await?;
         require_scope_unchanged_in_tx(&mut tx, &user, scoped_orgs.as_deref()).await?;
         let locked_roles: HashMap<Uuid, Uuid> = locked_roles.into_iter().collect();
         // 校验角色组织 ∈ (membership 组织 ∪ 其祖先)
@@ -1647,9 +1698,15 @@ async fn put_roles(
     let mut requested = parsed.clone();
     requested.sort_unstable();
     requested.dedup();
+    let added_roles: Vec<Uuid> = requested
+        .iter()
+        .filter(|entry| !current.contains(entry))
+        .map(|(role, _)| *role)
+        .collect();
+    access::require_role_assignment_in_tx(&mut tx, &user, uid, &added_roles).await?;
     if current == requested {
         require_scope_unchanged_in_tx(&mut tx, &user, scoped_orgs.as_deref()).await?;
-        require_employee_permission_in_tx(&mut tx, &user, "system:user").await?;
+        require_employee_permission_in_tx(&mut tx, &user, "system:role:assign").await?;
         tx.commit().await?;
         return Ok(Json(json!({"ok": true})));
     }
@@ -1725,7 +1782,8 @@ async fn put_roles(
         ensure_role_membership_in_tx(&mut tx, uid, *org).await?;
     }
     require_scope_unchanged_in_tx(&mut tx, &user, scoped_orgs.as_deref()).await?;
-    require_employee_permission_in_tx(&mut tx, &user, "system:user").await?;
+    require_employee_permission_in_tx(&mut tx, &user, "system:role:assign").await?;
+    access::require_role_assignment_in_tx(&mut tx, &user, uid, &added_roles).await?;
     tx.commit().await?;
     state.invalidate_perm_cache();
     Ok(Json(json!({"ok": true})))

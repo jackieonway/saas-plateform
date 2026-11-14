@@ -22,6 +22,7 @@ pub mod notifications;
 mod onboarding;
 pub mod organizations;
 mod platform_settings;
+pub mod positions;
 pub mod regions;
 mod resource_directories;
 mod retention;
@@ -79,6 +80,7 @@ pub fn api_router_for_deployment(identity_remote: bool) -> Router<AppState> {
         .merge(maps::routes())
         .merge(organizations::routes())
         .merge(departments::routes())
+        .merge(positions::routes())
         .merge(users::routes())
         .merge(crate::membership_lifecycle::routes())
         .merge(roles::routes())

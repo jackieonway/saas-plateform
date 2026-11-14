@@ -42,6 +42,13 @@ async fn organization_options(
     RequirePermission("system:department")
         .check(&state, &user)
         .await?;
+    scoped_organization_options(&state, &user).await.map(Json)
+}
+
+pub(crate) async fn scoped_organization_options(
+    state: &AppState,
+    user: &CurrentUser,
+) -> Result<Value, AppError> {
     let rows: Vec<DepartmentOrgRowTuple> = sqlx::query_as(
         "WITH RECURSIVE scoped_orgs AS ( \
          SELECT id, parent_id FROM organizations WHERE id = $1 AND tenant_id = $2 \
@@ -65,12 +72,12 @@ async fn organization_options(
             })
         })
         .collect();
-    Ok(Json(Value::Array(tree::build_tree(items))))
+    Ok(Value::Array(tree::build_tree(items)))
 }
 
 #[cfg(test)]
 #[path = "department_organization_tests.rs"]
-mod organization_tests;
+pub(crate) mod organization_tests;
 
 /// 部门必须归属当前组织或下级组织；越界与不存在统一返回 404。
 async fn ensure_dept_in_scope(
@@ -119,9 +126,18 @@ async fn tree_handler(
     user: CurrentUser,
     Query(params): Query<HashMap<String, String>>,
 ) -> Result<Json<Value>, AppError> {
-    RequirePermission("system:department")
-        .check(&state, &user)
-        .await?;
+    let for_member_assignment = match params.get("purpose").map(String::as_str) {
+        None => false,
+        Some("member-assignment") => true,
+        Some(_) => return Err(AppError::bad_request("不支持的部门目录用途")),
+    };
+    RequirePermission(if for_member_assignment {
+        "system:user:write"
+    } else {
+        "system:department"
+    })
+    .check(&state, &user)
+    .await?;
     let org_id: Uuid = params
         .get("organizationId")
         .and_then(|v| crate::util::uuid7::parse_uuid(v).ok())
@@ -135,7 +151,17 @@ async fn tree_handler(
     .bind(org_id)
     .fetch_all(&state.pool)
     .await?;
-    let items: Vec<Value> = rows.iter().map(dept_json).collect();
+    let items: Vec<Value> = rows
+        .iter()
+        .map(|row| {
+            if for_member_assignment {
+                json!({"id":row.0,"organizationId":row.1,"parentId":row.2,
+                "name":row.3,"code":row.4,"status":row.7})
+            } else {
+                dept_json(row)
+            }
+        })
+        .collect();
     Ok(Json(Value::Array(tree::build_tree(items))))
 }
 

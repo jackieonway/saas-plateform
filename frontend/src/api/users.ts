@@ -1,5 +1,5 @@
 import { api } from "@/lib/api"
-import type { UserMembershipItem, UserPayload, UserRecord, UserRoleItem } from "./types"
+import type { UserPayload, UserRoleItem } from "./types"
 
 export const usersApi = {
   list: (params: {
@@ -9,6 +9,7 @@ export const usersApi = {
     organizationId?: string
     tenantId?: string
     memberType?: "EMPLOYEE" | "CUSTOMER"
+    userId?: string
   }) => {
     const qs = new URLSearchParams()
     if (params.page) qs.set("page", String(params.page))
@@ -17,11 +18,13 @@ export const usersApi = {
     if (params.organizationId) qs.set("organizationId", params.organizationId)
     if (params.tenantId) qs.set("tenantId", params.tenantId)
     if (params.memberType) qs.set("memberType", params.memberType)
+    if (params.userId) qs.set("userId", params.userId)
     const q = qs.toString()
     return api.get<unknown>(`/api/users${q ? `?${q}` : ""}`)
   },
   create: (body: UserPayload) => api.post<{ id: string; username: string; accountReused?: boolean }>("/api/users", body),
   recoverAccountOperation: (id: string) => api.post(`/api/users/account-operations/${encodeURIComponent(id)}`),
+  accountOperation: (id: string) => api.get<{ operationId: string; state: string }>(`/api/users/account-operations/${encodeURIComponent(id)}`),
   update: (id: string, body: { realName: string; email?: string; phone?: string; gender?: string }) =>
     api.put(`/api/users/${id}`, body),
   remove: (id: string) => api.del(`/api/users/${id}`),

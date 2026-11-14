@@ -31,6 +31,11 @@ pub(super) type PasswordContext<'a> = (
     &'a dyn crate::platform_accounts::AccountAdministrationPort,
 );
 
+pub(super) struct AdministratorAuthority<'a> {
+    pub actor: &'a CurrentUser,
+    pub passwords: PasswordContext<'a>,
+}
+
 /// Provision a contact in the same transaction as the entity and managed role.
 /// The returned password is never persisted, logged, or returned by read APIs.
 pub(super) async fn provision_contact_administrator(
@@ -207,8 +212,12 @@ pub(super) async fn attach_contact_administrator(
         config.dual_memberships_enabled,
     )
     .await?;
+    sqlx::query("INSERT INTO positions(id,organization_id,name,code) VALUES($1,$2,$3,$4) ON CONFLICT DO NOTHING")
+        .bind(crate::util::uuid7::new_uuid()).bind(org_id).bind(&role_name).bind(format!("role-{role_code}")).execute(&mut **tx).await?;
+    let position: Option<String> = sqlx::query_scalar("SELECT name FROM positions WHERE organization_id=$1 AND name=$2 AND status='ENABLED' FOR SHARE")
+        .bind(org_id).bind(&role_name).fetch_optional(&mut **tx).await?;
     sqlx::query("INSERT INTO memberships(user_id,organization_id,position,member_type, id) VALUES($1,$2,$3,'EMPLOYEE', $4) ON CONFLICT(user_id,organization_id,member_type) DO NOTHING")
-        .bind(user_id).bind(org_id).bind(&role_name).bind(crate::util::uuid7::new_uuid()).execute(&mut **tx).await?;
+        .bind(user_id).bind(org_id).bind(position.unwrap_or_default()).bind(crate::util::uuid7::new_uuid()).execute(&mut **tx).await?;
     let employee_enabled: bool = sqlx::query_scalar(
         "SELECT status='ENABLED' FROM memberships \
          WHERE user_id=$1 AND organization_id=$2 AND member_type='EMPLOYEE'",
@@ -273,7 +282,8 @@ pub(super) async fn require_remote_authority_in_tx(
     let permissions = crate::authorization::permissions_of(&rows);
     let mut required = vec![requirements.permission];
     if requirements.initializing {
-        required.extend(["system:user", "system:role"]);
+        required.extend(["system:user:write", "system:role", "system:role:assign"]);
+        require_managed_administrator_authority(tx, actor).await?;
     }
     if required
         .iter()
@@ -393,9 +403,13 @@ pub(super) async fn prepare_remote_contact(
         });
     }
     contact.validate(true)?;
+    // Creating an entity with a contact assigns the same built-in administrator
+    // as explicit initialization; it must not bypass that operation's authority.
+    require_managed_administrator_authority(&mut tx, actor).await?;
     if let Some((id, username)) =
         existing_contact_account(&mut tx, contact, scope.as_deref()).await?
     {
+        require_managed_administrator_authority(&mut tx, actor).await?;
         tx.commit().await?;
         let snapshot = remote.snapshot(id).await?;
         if snapshot.status != "ENABLED" || snapshot.username != username {
@@ -433,6 +447,7 @@ pub(super) async fn prepare_remote_contact(
     )?;
     followup["account"] = json!({"id":id,"username":username});
     require_remote_authority_in_tx(&mut tx, actor, requirements).await?;
+    require_managed_administrator_authority(&mut tx, actor).await?;
     crate::authentication::commands::accept_in_tx(&mut tx, actor, headers, &command, followup)
         .await?;
     tx.commit().await?;
@@ -662,8 +677,10 @@ pub(super) async fn initialize_tenant(
     tx: &mut Transaction<'_, Postgres>,
     tenant_id: Uuid,
     root_id: Uuid,
+    actor: &CurrentUser,
 ) -> Result<(), AppError> {
-    create_administrator_role(tx, tenant_id, root_id, "超级管理员", "tenant_admin").await?;
+    let delegated = crate::grant_policy::delegable_menu_ids_in_tx(tx, actor).await?;
+    create_administrator_role(tx, tenant_id, root_id, "租户管理员", "tenant_admin").await?;
     let system: Uuid = sqlx::query_scalar(
         "SELECT id FROM applications WHERE code = 'system' AND status = 'ENABLED'",
     )
@@ -682,7 +699,7 @@ pub(super) async fn initialize_tenant(
     .bind(system)
     .execute(&mut **tx)
     .await?;
-    let menus: Vec<Uuid> = sqlx::query_scalar(
+    let mut menus: Vec<Uuid> = sqlx::query_scalar(
         "SELECT id FROM menus WHERE application_id = $1 AND status = 'ENABLED' \
          AND permission = ANY($2)",
     )
@@ -690,7 +707,11 @@ pub(super) async fn initialize_tenant(
     .bind(management_permissions())
     .fetch_all(&mut **tx)
     .await?;
+    menus.retain(|id| delegated.contains(id));
     grant_menus(tx, tenant_id, root_id, &menus, true).await?;
+    restrict_initial_grants(tx, root_id, &menus).await?;
+    sqlx::query("DELETE FROM tenant_applications ta WHERE ta.tenant_id=$1 AND NOT EXISTS(SELECT 1 FROM tenant_menus tm JOIN menus m ON m.id=tm.menu_id WHERE tm.tenant_id=$1 AND m.application_id=ta.application_id)")
+        .bind(tenant_id).execute(&mut **tx).await?;
     Ok(())
 }
 
@@ -699,20 +720,47 @@ pub(super) async fn initialize_organization(
     tenant_id: Uuid,
     org_id: Uuid,
     parent_id: Option<Uuid>,
+    actor: &CurrentUser,
 ) -> Result<(), AppError> {
+    let delegated: Vec<Uuid> = crate::grant_policy::delegable_menu_ids_in_tx(tx, actor)
+        .await?
+        .into_iter()
+        .collect();
     let Some(parent_id) = parent_id else {
-        create_administrator_role(tx, tenant_id, org_id, "超级管理员", "tenant_admin").await?;
-        return sync_tenant_admin(tx, tenant_id).await;
+        create_administrator_role(tx, tenant_id, org_id, "租户管理员", "tenant_admin").await?;
+        sync_tenant_admin(tx, tenant_id).await?;
+        return restrict_initial_grants(tx, org_id, &delegated).await;
     };
-    create_administrator_role(tx, tenant_id, org_id, "超级管理员", "org_admin").await?;
-    let menus: Vec<Uuid> = sqlx::query_scalar(
+    let kind: String =
+        sqlx::query_scalar("SELECT organization_type FROM organizations WHERE id=$1")
+            .bind(org_id)
+            .fetch_one(&mut **tx)
+            .await?;
+    create_administrator_role(
+        tx,
+        tenant_id,
+        org_id,
+        if kind == "STORE" {
+            "店长"
+        } else {
+            "组织管理员"
+        },
+        "org_admin",
+    )
+    .await?;
+    let management: Vec<&str> = management_permissions()
+        .into_iter()
+        .filter(|p| crate::grant_policy::permission_allowed(&kind, false, p))
+        .collect();
+    let parent_guard = crate::grant_policy::menu_guard("$2", "m.id");
+    let menus: Vec<Uuid> = sqlx::query_scalar(&format!(
         "SELECT m.id FROM menus m JOIN tenant_menus tm ON tm.menu_id = m.id AND tm.tenant_id = $1 \
          JOIN organization_menus om ON om.menu_id = m.id AND om.organization_id = $2 \
-         WHERE m.status = 'ENABLED' AND m.permission = ANY($3)",
-    )
+         WHERE m.status = 'ENABLED' AND m.permission = ANY($3) AND ({parent_guard})"
+    ))
     .bind(tenant_id)
     .bind(parent_id)
-    .bind(management_permissions())
+    .bind(management)
     .fetch_all(&mut **tx)
     .await?;
     sqlx::query(
@@ -723,6 +771,24 @@ pub(super) async fn initialize_organization(
          (SELECT DISTINCT application_id FROM menus WHERE id = ANY($4)) ON CONFLICT DO NOTHING",
     ).bind(org_id).bind(parent_id).bind(tenant_id).bind(&menus).execute(&mut **tx).await?;
     grant_menus(tx, tenant_id, org_id, &menus, false).await?;
+    restrict_initial_grants(tx, org_id, &delegated).await?;
+    Ok(())
+}
+
+async fn restrict_initial_grants(
+    tx: &mut Transaction<'_, Postgres>,
+    org: Uuid,
+    delegated: &[Uuid],
+) -> Result<(), AppError> {
+    sqlx::query("DELETE FROM organization_menus WHERE organization_id=$1 AND NOT(menu_id=ANY($2))")
+        .bind(org)
+        .bind(delegated)
+        .execute(&mut **tx)
+        .await?;
+    sqlx::query("DELETE FROM role_menus rm USING roles r WHERE r.id=rm.role_id AND r.organization_id=$1 AND NOT(rm.menu_id=ANY($2))")
+        .bind(org).bind(delegated).execute(&mut **tx).await?;
+    sqlx::query("DELETE FROM organization_applications oa WHERE oa.organization_id=$1 AND NOT EXISTS(SELECT 1 FROM organization_menus om JOIN menus m ON m.id=om.menu_id WHERE om.organization_id=$1 AND m.application_id=oa.application_id)")
+        .bind(org).execute(&mut **tx).await?;
     Ok(())
 }
 
@@ -733,7 +799,11 @@ fn management_permissions() -> Vec<&'static str> {
         "system:department",
         "system:authorization",
         "system:user",
+        "system:user:write",
+        "system:customer",
+        "system:customer:write",
         "system:role",
+        "system:role:assign",
     ]
 }
 
@@ -803,12 +873,13 @@ pub(super) async fn sync_tenant_admin(
         "INSERT INTO organization_applications (organization_id, application_id) \
          SELECT $1, application_id FROM tenant_applications WHERE tenant_id = $2 ON CONFLICT DO NOTHING",
     ).bind(root).bind(tenant_id).execute(&mut **tx).await?;
-    sqlx::query(
+    let capability = crate::grant_policy::menu_capability_guard("$1", "tm.menu_id");
+    sqlx::query(&format!(
         "INSERT INTO organization_menus (organization_id, menu_id) \
          SELECT $1, tm.menu_id FROM tenant_menus tm JOIN menus m ON m.id = tm.menu_id \
          JOIN tenant_applications ta ON ta.tenant_id = tm.tenant_id AND ta.application_id = m.application_id \
-         WHERE tm.tenant_id = $2 ON CONFLICT DO NOTHING",
-    ).bind(root).bind(tenant_id).execute(&mut **tx).await?;
+         WHERE tm.tenant_id = $2 AND ({capability}) ON CONFLICT DO NOTHING"
+    )).bind(root).bind(tenant_id).execute(&mut **tx).await?;
     sync_org_admin(tx, root).await
 }
 
@@ -816,16 +887,17 @@ pub(super) async fn sync_org_admin(
     tx: &mut Transaction<'_, Postgres>,
     org_id: Uuid,
 ) -> Result<(), AppError> {
-    sqlx::query(
+    let guard = crate::grant_policy::menu_guard("o.id", "m.id");
+    sqlx::query(&format!(
         "INSERT INTO role_menus (role_id, menu_id) \
          SELECT r.id, om.menu_id FROM roles r JOIN organization_menus om ON om.organization_id = r.organization_id \
          JOIN organizations o ON o.id = r.organization_id \
          JOIN tenant_menus tm ON tm.tenant_id = o.tenant_id AND tm.menu_id = om.menu_id \
          JOIN menus m ON m.id = om.menu_id \
          JOIN organization_applications oa ON oa.organization_id = o.id AND oa.application_id = m.application_id \
-         WHERE r.organization_id = $1 AND r.built_in = true AND r.code IN ('tenant_admin', 'org_admin') \
-         ON CONFLICT DO NOTHING",
-    ).bind(org_id).execute(&mut **tx).await?;
+         WHERE r.organization_id = $1 AND r.built_in = true AND r.code IN ('tenant_admin', 'org_admin') AND ({guard}) \
+         ON CONFLICT DO NOTHING"
+    )).bind(org_id).execute(&mut **tx).await?;
     Ok(())
 }
 
@@ -833,17 +905,32 @@ pub(super) async fn sync_org_admin(
 /// administrator or changes an existing account password/profile.
 pub(super) async fn initialize_existing_administrator(
     tx: &mut Transaction<'_, Postgres>,
-    passwords: PasswordContext<'_>,
+    authority: AdministratorAuthority<'_>,
     tenant_id: Uuid,
     org_id: Uuid,
     contact: &Contact,
     role_code: &str,
     existing_org_scope: Option<&[Uuid]>,
 ) -> Result<ContactAdministrator, AppError> {
+    let AdministratorAuthority { actor, passwords } = authority;
+    require_managed_administrator_authority(tx, actor).await?;
     if let Some(administrator) = existing_administrator(tx, org_id, role_code).await? {
         return Ok(administrator);
     }
     ensure_administrator_role(tx, tenant_id, org_id, contact, role_code).await?;
+    let role: Uuid =
+        sqlx::query_scalar("SELECT id FROM roles WHERE organization_id=$1 AND code=$2")
+            .bind(org_id)
+            .bind(role_code)
+            .fetch_one(&mut **tx)
+            .await?;
+    crate::membership_lifecycle::access::require_role_assignment_in_tx(
+        tx,
+        actor,
+        actor.user_id,
+        &[role],
+    )
+    .await?;
     provision_contact_administrator(
         tx,
         passwords,
@@ -855,6 +942,30 @@ pub(super) async fn initialize_existing_administrator(
     )
     .await?
     .ok_or_else(|| AppError::bad_request("联系人信息不完整"))
+}
+
+pub(super) async fn require_managed_administrator_authority(
+    tx: &mut Transaction<'_, Postgres>,
+    actor: &CurrentUser,
+) -> Result<(), AppError> {
+    let proof = crate::authorization::require_employee_context_in_tx(tx, actor).await?;
+    let platform: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM organizations o JOIN tenants t ON t.id=o.tenant_id WHERE o.id=$1 AND o.tenant_id=$2 AND o.parent_id IS NULL AND t.is_platform)")
+        .bind(actor.org_id).bind(actor.tenant_id).fetch_one(&mut **tx).await?;
+    if !proof.is_super_admin || !platform {
+        return Err(AppError::forbidden(
+            "内置管理员初始化仅平台超级管理员可执行",
+        ));
+    }
+    let permissions = crate::authorization::permissions_of(
+        &crate::authorization::context_menu_rows_in_tx(tx, actor, None).await?,
+    );
+    if ["system:user:write", "system:role", "system:role:assign"]
+        .iter()
+        .any(|permission| !permissions.contains(*permission))
+    {
+        return Err(AppError::forbidden("缺少员工维护、角色管理或角色分配权限"));
+    }
+    Ok(())
 }
 
 pub(super) async fn existing_administrator(
@@ -923,7 +1034,18 @@ pub(super) async fn ensure_administrator_role(
             ))
         }
         None => {
-            let name = "超级管理员";
+            let kind: String =
+                sqlx::query_scalar("SELECT organization_type FROM organizations WHERE id=$1")
+                    .bind(org_id)
+                    .fetch_one(&mut **tx)
+                    .await?;
+            let name = if role_code == "tenant_admin" {
+                "租户管理员"
+            } else if kind == "STORE" {
+                "店长"
+            } else {
+                "组织管理员"
+            };
             let occupied: bool = sqlx::query_scalar(
                 "SELECT EXISTS(SELECT 1 FROM roles WHERE organization_id=$1 AND name=$2)",
             )

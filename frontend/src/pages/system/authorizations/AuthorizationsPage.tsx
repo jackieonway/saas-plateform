@@ -30,6 +30,7 @@ import { useAuthStore } from "@/stores/auth"
 import { usePermissionsQuery } from "@/hooks/use-auth-data"
 import { useAuthorizedPaths } from "@/hooks/use-authorized-paths"
 import { hasPlatformContext } from "@/lib/platform-context"
+import { assertAuthorizationWritable, refreshAuthorizationViews } from "@/lib/authorization-editor-policy"
 import type { AuthorizationMenu, AuthorizationResp, OrgNode, TenantRecord } from "@/api/types"
 
 export default function AuthorizationsPage() {
@@ -106,12 +107,12 @@ export default function AuthorizationsPage() {
         description={
           canTenantAuthz
             ? "租户授权 ⊇ 组织授权 ⊇ 角色菜单,逐层收窄的应用与菜单授权"
-            : "组织授权 ⊇ 角色菜单,在租户授权范围内为组织分配应用与菜单"
+            : "在上级可转授范围内配置下属组织；本组织权限上限由上级维护"
         }
         icon={<ShieldCheck className="size-5" />}
         actions={canReadDataGrants ? (
           <Button asChild variant="outline">
-            <Link to="/system/data-grants">管理直接成员数据范围</Link>
+            <Link to="/system/data-grants">{isPlatformTenant && permissions.has("system:data-grant:write") ? "管理成员数据范围" : "查看成员数据范围"}</Link>
           </Button>
         ) : undefined}
       />
@@ -250,6 +251,7 @@ function AuthorizationEditor({
     retry: 1,
   })
   const data = query.data
+  const writable = query.isSuccess && data?.canManage === true
 
   const [selectedAppId, setSelectedAppId] = React.useState<string | null>(null)
   const [snapshot, setSnapshot] = React.useState<AuthSnapshot | null>(null)
@@ -307,6 +309,7 @@ function AuthorizationEditor({
   const saveMutation = useMutation({
     mutationFn: () => {
       if (!current || !data) throw new Error("数据未就绪")
+      assertAuthorizationWritable(data)
       const applications = data.applications.map((a) => ({
         applicationId: a.id,
         authorized: current.apps.get(a.id) ?? false,
@@ -321,17 +324,15 @@ function AuthorizationEditor({
       }
       return saver({ applications, menus })
     },
-    onSuccess: () => {
+    onSuccess: async () => {
       toast.success("授权已保存")
-      queryClient.invalidateQueries({ queryKey: ["authorizations", targetType, targetId] })
-      queryClient.invalidateQueries({ queryKey: ["menus-tree"] })
-      queryClient.invalidateQueries({ queryKey: ["auth-menus"] })
-      queryClient.invalidateQueries({ queryKey: ["tenants"] })
+      await refreshAuthorizationViews(queryClient)
     },
     onError: (e: Error) => toast.error(e.message || "保存失败"),
   })
 
   const toggleApp = (appId: string, v: boolean) => {
+    if (!writable || saveMutation.isPending) return
     setCurrent((c) => {
       if (!c) return c
       const apps = new Map(c.apps)
@@ -341,20 +342,13 @@ function AuthorizationEditor({
   }
 
   const toggleMenus = (ids: string[], checked: boolean) => {
+    if (!writable || saveMutation.isPending) return
     setCurrent((c) => {
       if (!c) return c
       const menus = new Map(c.menus)
       for (const id of ids) menus.set(id, checked)
       return { ...c, menus }
     })
-  }
-
-  const setAllForApp = (appId: string, checked: boolean) => {
-    const flat = data?.menus[appId] ?? []
-    toggleMenus(
-      flat.map((m) => m.id),
-      checked
-    )
   }
 
   const selectedApp = data?.applications.find((a) => a.id === selectedAppId) ?? null
@@ -394,7 +388,7 @@ function AuthorizationEditor({
           title="暂无可授权应用"
           description={
             targetType === "org"
-              ? "该组织所属租户尚未授权任何应用,请先在「租户授权」中开启"
+              ? "当前没有适用于该组织且可由上级授予的应用，请联系上级管理员"
               : "请先在「应用管理」中创建应用"
           }
         />
@@ -404,12 +398,17 @@ function AuthorizationEditor({
 
   return (
     <div className="space-y-4">
-      {targetType === "org" && (
+      {!writable && <Alert>
+        <Info className="size-4" />
+        <AlertTitle>只读授权范围</AlertTitle>
+        <AlertDescription>{data.readOnlyReason || "当前授权范围由上级管理员维护"}</AlertDescription>
+      </Alert>}
+      {targetType === "org" && writable && (
         <Alert>
           <Info className="size-4" />
-          <AlertTitle>可授权范围受租户授权约束</AlertTitle>
+          <AlertTitle>只展示当前可转授且适用于该组织的功能</AlertTitle>
           <AlertDescription>
-            下方仅展示该组织所属租户已授权的应用与菜单;关闭授权会级联清理该组织下角色的相应菜单。
+            候选范围同时受租户授权、上级组织授权和组织类型约束；撤销授权会收窄下属组织与角色的相应权限。
           </AlertDescription>
         </Alert>
       )}
@@ -460,6 +459,7 @@ function AuthorizationEditor({
                     </span>
                     <Switch
                       checked={on}
+                      disabled={!writable || saveMutation.isPending}
                       onCheckedChange={(v) => toggleApp(app.id, v)}
                       onClick={(e) => e.stopPropagation()}
                       aria-label={`${on ? "关闭" : "开启"}应用 ${app.name} 授权`}
@@ -492,6 +492,7 @@ function AuthorizationEditor({
                     .map((m) => m.id)
                 )}
                 onSet={(next) => {
+                  if (!writable || saveMutation.isPending) return
                   const flat = data.menus[selectedApp.id] ?? []
                   setCurrent((c) => {
                     if (!c) return c
@@ -500,7 +501,7 @@ function AuthorizationEditor({
                     return { ...c, menus }
                   })
                 }}
-                disabled={!appOn}
+                disabled={!appOn || !writable || saveMutation.isPending}
               />
             )}
           </div>
@@ -519,7 +520,7 @@ function AuthorizationEditor({
                       .map((m) => m.id)
                   )}
                   onToggle={toggleMenus}
-                  disabled={!appOn}
+                  disabled={!appOn || !writable || saveMutation.isPending}
                 />
               )}
             </div>
@@ -528,7 +529,7 @@ function AuthorizationEditor({
       </div>
 
       {/* 底部保存栏 */}
-      <div className="flex items-center justify-end gap-3 rounded-xl border bg-card px-4 py-3">
+      {writable && <div className="flex items-center justify-end gap-3 rounded-xl border bg-card px-4 py-3">
         {dirtyCount > 0 ? (
           <Badge variant="destructive" className="gap-1.5">
             {dirtyCount} 项未保存更改
@@ -549,7 +550,7 @@ function AuthorizationEditor({
           {saveMutation.isPending ? <Loader2 className="size-4 animate-spin" /> : <Save className="size-4" />}
           保存授权
         </Button>
-      </div>
+      </div>}
     </div>
   )
 }

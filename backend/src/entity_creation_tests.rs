@@ -20,13 +20,17 @@ use crate::config::Config;
 use crate::routes;
 
 const SECRET: &str = "entity-creation-isolated-tests-only";
-const MANAGEMENT_PERMISSIONS: [&str; 6] = [
+const MANAGEMENT_PERMISSIONS: [&str; 10] = [
     "dashboard:view",
     "system:organization",
     "system:department",
     "system:authorization",
     "system:user",
+    "system:user:write",
+    "system:customer",
+    "system:customer:write",
     "system:role",
+    "system:role:assign",
 ];
 
 fn database_options() -> Result<PgConnectOptions> {
@@ -226,7 +230,10 @@ impl Harness {
         .bind(crate::util::uuid7::new_uuid())
         .fetch_one(pool)
         .await?;
-        for permission in MANAGEMENT_PERMISSIONS.into_iter().chain(["system:tenant"]) {
+        for permission in MANAGEMENT_PERMISSIONS
+            .into_iter()
+            .chain(["system:tenant", "system:account:write"])
+        {
             sqlx::query(
                 "INSERT INTO menus(application_id,title,permission,type,id) VALUES($1,$2,$2,'BUTTON',$3)",
             )
@@ -383,7 +390,7 @@ async fn platform_control_plane_cannot_be_deleted_disabled_or_expired() -> Resul
                 Method::POST,
                 "/api/organizations",
                 Some(json!({
-                    "tenantId":platform,"parentId":root,"name":"Disposable platform department",
+                    "tenantId":platform,"parentId":root,"name":"Disposable platform department","organizationType":"SUBSIDIARY",
                 })),
             )
             .await?;
@@ -689,7 +696,7 @@ async fn verify_unassigned_grants(
     .fetch_one(pool)
     .await?;
     ensure!(
-        counts == (0, 0, 1, 6),
+        counts == (0, 0, 1, MANAGEMENT_PERMISSIONS.len() as i64),
         "administrator was assigned or management grants differ: {counts:?}"
     );
     let permissions: Vec<String> = sqlx::query_scalar(
@@ -703,7 +710,7 @@ async fn verify_unassigned_grants(
     .fetch_all(pool)
     .await?;
     ensure!(
-        permissions.len() == 6
+        permissions.len() == MANAGEMENT_PERMISSIONS.len()
             && MANAGEMENT_PERMISSIONS
                 .iter()
                 .all(|permission| permissions.iter().any(|actual| actual == permission)),
@@ -810,7 +817,7 @@ async fn entity_types_persist_update_and_reject_invalid_values_without_provision
     let result = async {
         let pool = &database.pool;
         let h = Harness::create(pool).await?;
-        let mut last = None;
+        let mut tenant_roots = HashMap::new();
         for (tenant_type, root_type) in [("PERSONAL", "OTHER"), ("COMPANY", "COMPANY"),
             ("PUBLIC_INSTITUTION", "PUBLIC_INSTITUTION"), ("GOVERNMENT", "GOVERNMENT"), ("OTHER", "OTHER")] {
             let tenant = h.ok(Method::POST, "/api/tenants", Some(json!({
@@ -825,16 +832,18 @@ async fn entity_types_persist_update_and_reject_invalid_values_without_provision
             ensure!(tenant["tenantType"] == tenant_type && persisted == tenant_type
                 && tree[0]["organizationType"] == root_type && tree[0]["name"] == tenant["name"],
                 "tenant type or automatic root mapping differs for {tenant_type}");
-            last = Some((tenant_id, id(&tree[0])?));
+            tenant_roots.insert(tenant_type, (tenant_id, id(&tree[0])?));
         }
         let default = h.ok(Method::POST, "/api/tenants", Some(json!({
             "name": "缺省类型租户", "code": "default-type",
         }))).await?;
         ensure!(default["tenantType"] == "COMPANY", "omitted tenant type must default to COMPANY");
-        let (tenant_id, root_id) = last.ok_or_else(|| anyhow!("type fixtures are missing"))?;
-        for organization_type in ["COMPANY", "SUBSIDIARY", "BRANCH", "PUBLIC_INSTITUTION", "GOVERNMENT", "OTHER"] {
+        let (tenant_id, root_id) = tenant_roots["COMPANY"];
+        for (organization_type, parent_tenant_type) in [("SUBSIDIARY", "COMPANY"), ("BRANCH", "COMPANY"),
+            ("STORE", "COMPANY"), ("PUBLIC_INSTITUTION", "GOVERNMENT"), ("GOVERNMENT", "GOVERNMENT")] {
+            let (target_tenant, target_root) = tenant_roots[parent_tenant_type];
             let org = h.ok(Method::POST, "/api/organizations", Some(json!({
-                "tenantId": tenant_id, "parentId": root_id, "name": format!("类型组织 {organization_type}"),
+                "tenantId": target_tenant, "parentId": target_root, "name": format!("类型组织 {organization_type}"),
                 "organizationType": organization_type,
                 "administrator": {"username": "ignored-org-admin", "password": "Ignored-Password-123!"},
             }))).await?;
@@ -843,11 +852,18 @@ async fn entity_types_persist_update_and_reject_invalid_values_without_provision
             ensure!(org["organizationType"] == organization_type && persisted == organization_type,
                 "organization type did not persist for {organization_type}");
         }
-        let default_org = h.ok(Method::POST, "/api/organizations", Some(json!({
+        h.invalid(Method::POST, "/api/organizations", json!({
             "tenantId": tenant_id, "parentId": root_id, "name": "缺省类型组织",
+        })).await?;
+        for forbidden_type in ["COMPANY", "OTHER", "GOVERNMENT"] {
+            h.invalid(Method::POST, "/api/organizations", json!({
+                "tenantId":tenant_id,"parentId":root_id,"name":"不兼容类型","organizationType":forbidden_type,
+            })).await?;
+        }
+        let editable_org = h.ok(Method::POST, "/api/organizations", Some(json!({
+            "tenantId":tenant_id,"parentId":root_id,"name":"可转换类型组织","organizationType":"BRANCH",
         }))).await?;
-        ensure!(default_org["organizationType"] == "COMPANY", "omitted organization type must default to COMPANY");
-        let org_id = id(&default_org)?;
+        let org_id = id(&editable_org)?;
         let updated = h.ok(Method::PUT, &format!("/api/tenants/{tenant_id}"), Some(json!({
             "tenantType": "GOVERNMENT",
         }))).await?;
@@ -884,6 +900,101 @@ async fn entity_types_persist_update_and_reject_invalid_values_without_provision
              (SELECT count(*) FROM organizations WHERE name='错误类型')")
             .fetch_one(pool).await?;
         ensure!(invalid_rows == 0, "invalid type request persisted partial data");
+        Ok(())
+    }.await;
+    database.finish(result).await
+}
+
+#[tokio::test]
+#[ignore = "creates and drops an isolated PostgreSQL database using TEST_DATABASE_URL"]
+async fn organization_hierarchy_effective_state_and_deletion_preview_follow_business_rules(
+) -> Result<()> {
+    fn find_organization(tree: &Value, target: Uuid) -> Option<&Value> {
+        for node in tree.as_array()? {
+            if node["id"].as_str() == Some(target.to_string().as_str()) {
+                return Some(node);
+            }
+            if let Some(found) = find_organization(&node["children"], target) {
+                return Some(found);
+            }
+        }
+        None
+    }
+    let database = Database::create().await?;
+    let result = async {
+        let pool = &database.pool;
+        let h = Harness::create(pool).await?;
+        let tenant = h.ok(Method::POST, "/api/tenants", Some(json!({
+            "name":"组织规则租户","code":"organization-rules","tenantType":"COMPANY",
+        }))).await?;
+        let tenant_id = id(&tenant)?;
+        let tree_path = format!("/api/organizations/tree?tenantId={tenant_id}");
+        let tree = h.ok(Method::GET, &tree_path, None).await?;
+        let root_id = id(&tree[0])?;
+        let subsidiary = h.ok(Method::POST, "/api/organizations", Some(json!({
+            "tenantId":tenant_id,"parentId":root_id,"name":"子公司","organizationType":"SUBSIDIARY",
+        }))).await?;
+        let subsidiary_id = id(&subsidiary)?;
+        let store = h.ok(Method::POST, "/api/organizations", Some(json!({
+            "tenantId":tenant_id,"parentId":subsidiary_id,"name":"下属门店","organizationType":"STORE",
+        }))).await?;
+        let store_id = id(&store)?;
+        let direct_store = h.ok(Method::POST, "/api/organizations", Some(json!({
+            "tenantId":tenant_id,"parentId":root_id,"name":"直属门店","organizationType":"STORE",
+        }))).await?;
+        ensure!(direct_store["organizationType"] == "STORE" && subsidiary["organizationType"] == "SUBSIDIARY",
+            "company did not accept valid store/subsidiary children");
+        for forbidden_type in ["STORE", "SUBSIDIARY", "COMPANY"] {
+            h.invalid(Method::POST, "/api/organizations", json!({
+                "tenantId":tenant_id,"parentId":store_id,"name":"非法门店下级","organizationType":forbidden_type,
+            })).await?;
+        }
+        h.invalid(Method::PUT, &format!("/api/organizations/{store_id}"), json!({"organizationType":"BRANCH"})).await?;
+        h.invalid(Method::PUT, &format!("/api/organizations/{subsidiary_id}"), json!({"organizationType":"STORE"})).await?;
+        h.invalid(Method::PUT, &format!("/api/organizations/{root_id}"), json!({"organizationType":"OTHER"})).await?;
+        let nested = h.ok(Method::POST, "/api/organizations", Some(json!({
+            "tenantId":tenant_id,"parentId":subsidiary_id,"name":"二级子公司","organizationType":"SUBSIDIARY",
+        }))).await?;
+        h.invalid(Method::PUT, &format!("/api/organizations/{subsidiary_id}"), json!({"organizationType":"BRANCH"})).await?;
+        let nested_id = id(&nested)?;
+        h.ok(Method::PUT, &format!("/api/organizations/{nested_id}"), Some(json!({"organizationType":"BRANCH"}))).await?;
+        h.ok(Method::POST, "/api/departments", Some(json!({
+            "organizationId":store_id,"name":"门店部门","code":"store-team",
+        }))).await?;
+        sqlx::query("INSERT INTO memberships(user_id,organization_id,id) SELECT id,$1,$2 FROM users WHERE username='entity-test-platform-admin'")
+            .bind(store_id).bind(crate::util::uuid7::new_uuid()).execute(pool).await?;
+
+        let preview = h.ok(Method::GET, &format!("/api/organizations/{subsidiary_id}/deletion-preview"), None).await?;
+        ensure!(preview["canDelete"] == true && preview["organizationCount"] == 3
+            && preview["memberCount"] == 1 && preview["roleCount"] == 3 && preview["departmentCount"] == 1,
+            "deletion preview did not count the complete subtree: {preview}");
+        let remaining: i64 = sqlx::query_scalar("SELECT count(*) FROM organizations WHERE tenant_id=$1")
+            .bind(tenant_id).fetch_one(pool).await?;
+        ensure!(remaining == 5, "read-only deletion preview mutated organizations");
+        let platform_root: Uuid = sqlx::query_scalar("SELECT o.id FROM organizations o JOIN tenants t ON t.id=o.tenant_id WHERE t.is_platform AND o.parent_id IS NULL")
+            .fetch_one(pool).await?;
+        let protected = h.ok(Method::GET, &format!("/api/organizations/{platform_root}/deletion-preview"), None).await?;
+        ensure!(protected["canDelete"] == false && protected["blockedReason"].is_string(), "protected root preview permitted deletion");
+
+        h.ok(Method::PUT, &format!("/api/organizations/{root_id}/status"), Some(json!({"status":"DISABLED"}))).await?;
+        let disabled_tree = h.ok(Method::GET, &tree_path, None).await?;
+        let disabled_store = find_organization(&disabled_tree, store_id).ok_or_else(|| anyhow!("store missing from management tree"))?;
+        ensure!(disabled_store["status"] == "ENABLED" && disabled_store["effectiveStatus"] == "DISABLED"
+            && disabled_store["blockedReason"] == "上级组织已停用", "ancestor status did not constrain store: {disabled_store}");
+        h.ok(Method::PUT, &format!("/api/organizations/{root_id}/status"), Some(json!({"status":"ENABLED"}))).await?;
+        h.ok(Method::PUT, &format!("/api/organizations/{root_id}"), Some(json!({"expiresAt":"2000-01-01T00:00:00Z"}))).await?;
+        let expired_tree = h.ok(Method::GET, &tree_path, None).await?;
+        let expired_store = find_organization(&expired_tree, store_id).ok_or_else(|| anyhow!("expired store missing"))?;
+        ensure!(expired_store["expiresAt"].is_null() && expired_store["effectiveStatus"] == "DISABLED"
+            && expired_store["effectiveExpiresAt"] == "2000-01-01T00:00:00Z"
+            && expired_store["blockedReason"] == "上级组织已到期", "ancestor expiry not reflected: {expired_store}");
+        h.ok(Method::PUT, &format!("/api/organizations/{root_id}"), Some(json!({"expiresAt":null}))).await?;
+        h.ok(Method::PUT, &format!("/api/tenants/{tenant_id}"), Some(json!({"expiresAt":"2001-01-01T00:00:00Z"}))).await?;
+        let tenant_expired_tree = h.ok(Method::GET, &tree_path, None).await?;
+        let tenant_expired_store = find_organization(&tenant_expired_tree, store_id).ok_or_else(|| anyhow!("tenant-expired store missing"))?;
+        ensure!(tenant_expired_store["effectiveStatus"] == "DISABLED"
+            && tenant_expired_store["effectiveExpiresAt"] == "2001-01-01T00:00:00Z"
+            && tenant_expired_store["blockedReason"] == "所属租户已到期", "tenant expiry not reflected: {tenant_expired_store}");
         Ok(())
     }.await;
     database.finish(result).await
@@ -944,7 +1055,7 @@ async fn contacts_initialize_administrators_with_sso_permissions() -> Result<()>
         ensure!(tenant["contactName"] == "联系人甲" && tenant["contactEmail"] == "contact@example.com"
             && tenant["userCount"] == 1, "contact information or first user count differs");
         let administrator = &tenant["administrator"];
-        ensure!(administrator["roleName"] == "超级管理员", "tenant administrator label differs");
+        ensure!(administrator["roleName"] == "租户管理员", "tenant administrator label differs");
         let user_id: Uuid = administrator["userId"].as_str().ok_or_else(|| anyhow!("administrator id missing"))?.parse()?;
         let secret = administrator["initialPassword"].as_str().ok_or_else(|| anyhow!("initial credential missing"))?;
         ensure!(administrator["username"] == "13800138001" && administrator["created"] == true
@@ -967,10 +1078,10 @@ async fn contacts_initialize_administrators_with_sso_permissions() -> Result<()>
         ensure!(permissions["permissions"].as_array().is_some_and(|items| items.contains(&json!("system:organization"))),
             "SSO contact context has no effective administrator permissions");
         let child = h.ok(Method::POST, "/api/organizations", Some(json!({
-            "tenantId": tenant_id, "parentId": root_id, "name": "联系人子组织",
+            "tenantId": tenant_id, "parentId": root_id, "name": "联系人子组织", "organizationType": "SUBSIDIARY",
             "contactName": "联系人甲", "contactPhone": "13800138001", "contactEmail": "contact@example.com",
         }))).await?;
-        ensure!(child["administrator"]["roleName"] == "超级管理员", "organization administrator label differs");
+        ensure!(child["administrator"]["roleName"] == "组织管理员", "organization administrator label differs");
         ensure!(child["administrator"]["userId"] == administrator["userId"]
             && child["administrator"]["created"] == false && child["administrator"].get("initialPassword").is_none(),
             "existing contact account was duplicated or given a new password");
@@ -978,9 +1089,25 @@ async fn contacts_initialize_administrators_with_sso_permissions() -> Result<()>
         let count: i64 = sqlx::query_scalar("SELECT count(*) FROM user_roles WHERE user_id=$1 AND role_id=$2")
             .bind(user_id).bind(child_role).fetch_one(pool).await?;
         ensure!(count == 1, "contact does not have organization administrator role");
+        let store = h.ok(Method::POST, "/api/organizations", Some(json!({
+            "tenantId":tenant_id,"parentId":root_id,"name":"联系人门店","organizationType":"STORE",
+            "contactName":"联系人甲","contactPhone":"13800138001","contactEmail":"contact@example.com",
+        }))).await?;
+        ensure!(store["administrator"]["roleName"] == "店长", "store administrator label differs");
+        let store_permissions: Vec<String> = sqlx::query_scalar("SELECT m.permission FROM role_menus rm JOIN roles r ON r.id=rm.role_id JOIN menus m ON m.id=rm.menu_id WHERE r.organization_id=$1")
+            .bind(id(&store)?).fetch_all(pool).await?;
+        ensure!(!store_permissions.iter().any(|permission| matches!(permission.as_str(), "system:organization" | "system:authorization" | "system:tenant")),
+            "store administrator received organization or platform control permissions");
+        request(&h.app, &token, Method::POST, "/api/organizations", Some(json!({
+            "tenantId":tenant_id,"parentId":root_id,"name":"普通管理员不能初始化联系人","organizationType":"SUBSIDIARY",
+            "contactName":"联系人甲","contactPhone":"13800138001","contactEmail":"contact@example.com",
+        })), StatusCode::FORBIDDEN).await?;
+        let denied_created: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM organizations WHERE name='普通管理员不能初始化联系人')")
+            .fetch_one(pool).await?;
+        ensure!(!denied_created, "denied managed administrator initialization left an organization");
         let email_only = format!("{}@example.com", "contact".repeat(8));
         let org = h.ok(Method::POST, "/api/organizations", Some(json!({
-            "tenantId": tenant_id, "parentId": root_id, "name": "邮箱管理员组织",
+            "tenantId": tenant_id, "parentId": root_id, "name": "邮箱管理员组织", "organizationType": "SUBSIDIARY",
             "contactName": "联系人乙", "contactEmail": email_only,
         }))).await?;
         ensure!(org["administrator"]["username"] == email_only && email_only.len() > 50,
@@ -1109,7 +1236,7 @@ async fn explicit_administrator_initialization_is_idempotent_and_preserves_accou
         ensure!(again["administrator"]["userId"] == created["administrator"]["userId"], "changed contact replaced existing admin");
         let root_again = h.ok(Method::POST, &format!("/api/organizations/{root}/initialize-administrator"), None).await?;
         ensure!(root_again["administrator"]["userId"] == created["administrator"]["userId"], "tenant and root initialization differ");
-        let child = h.ok(Method::POST, "/api/organizations", Some(json!({"tenantId":tid,"parentId":root,"name":"旧子组织"}))).await?;
+        let child = h.ok(Method::POST, "/api/organizations", Some(json!({"tenantId":tid,"parentId":root,"name":"旧子组织","organizationType":"SUBSIDIARY"}))).await?;
         let oid = id(&child)?;
         h.ok(Method::PUT, &format!("/api/organizations/{oid}"), Some(json!({"contactName":"首位联系人","contactPhone":"13800138991","contactEmail":"init@example.com"}))).await?;
         let child_init = h.ok(Method::POST, &format!("/api/organizations/{oid}/initialize-administrator"), None).await?;

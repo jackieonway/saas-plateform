@@ -55,6 +55,7 @@ import { asArray, asPage } from "@/lib/api"
 import { expiryBadge, ExpiryCell, isoToLocalInput } from "@/lib/expiry"
 import { coordinateField, coordinateOrNull, coordinatePoint, hasCoordinatePair, locationText } from "@/lib/location"
 import { organizationTypes, organizationTypeLabels } from "@/lib/entity-types"
+import { allowedOrganizationTypes, canAddChildOrganization, editableOrganizationTypes } from "@/lib/organization-rules"
 import { contactFields, requireContact } from "@/lib/contact"
 import { ContactFields } from "@/components/ContactFields"
 import { InitializeAdministratorButton } from "@/components/InitializeAdministratorButton"
@@ -94,16 +95,18 @@ type OrganizationSaveRequest = { values: OrgNodeForm; tenantId: string; parentId
 type OrganizationDepartmentSaveRequest = { values: NodeForm; organizationId: string; parentId: string | null; editingId: string | null; viewKey: string }
 type ScopedDeleteRequest = { id: string; viewKey: string }
 
-type OrganizationEditableNode = Omit<EditableNode, "children"> & { children: OrganizationEditableNode[]; platformRoot: boolean }
+type OrganizationEditableNode = Omit<EditableNode, "children"> & { children: OrganizationEditableNode[]; platformRoot: boolean; canAddChildren: boolean; blockedReason?: string | null }
 function orgToEditable(nodes: OrgNode[], platformTenant = false): OrganizationEditableNode[] {
   return nodes.map((n) => ({
     id: n.id,
     name: n.name,
     code: n.code,
-    status: n.status,
+    status: n.effectiveStatus ?? n.status,
     description: n.description,
-    expiresAt: n.expiresAt ?? null,
-    platformRoot: platformTenant && n.parentId === null,
+    expiresAt: n.effectiveExpiresAt ?? n.expiresAt ?? null,
+    platformRoot: platformTenant && (n.isRoot ?? n.parentId === null),
+    canAddChildren: canAddChildOrganization(n.organizationType ?? "COMPANY"),
+    blockedReason: n.blockedReason,
     children: n.children ? orgToEditable(n.children, platformTenant) : [],
   }))
 }
@@ -143,7 +146,7 @@ export default function OrganizationsPage() {
   const tenants = React.useMemo(() => tenantsQuery.data ?? [], [tenantsQuery.data])
   const [tenantId, setTenantId] = React.useState<string | null>(null)
   const platformTenant = tenants.some(tenant => tenant.id === tenantId && tenant.isPlatform === true)
-  const isPlatformRoot = (organization: OrgNode | null) => platformTenant && organization?.parentId === null
+  const isPlatformRoot = (organization: OrgNode | null) => platformTenant && !!organization && (organization.isRoot ?? organization.parentId === null)
   React.useEffect(() => {
     if (!tenantId && tenants.length > 0) setTenantId(tenants[0].id)
   }, [tenants, tenantId])
@@ -206,6 +209,11 @@ export default function OrganizationsPage() {
   const [orgEditing, setOrgEditing] = React.useState<OrgNode | null>(null)
   const [administrator, setAdministrator] = React.useState<ContactAdministrator | null>(null)
   const [orgParent, setOrgParent] = React.useState<string | null>(null)
+  const parentNode = findNode(orgTree, orgParent) as OrgNode | null
+  const parentType = orgEditing ? (orgEditing.parentOrganizationType ?? parentNode?.organizationType ?? null) : (parentNode?.organizationType ?? null)
+  const permittedTypes = orgEditing
+    ? editableOrganizationTypes(orgEditing.organizationType ?? "COMPANY", parentType, (orgEditing.children ?? []).map(child => child.organizationType ?? "COMPANY"))
+    : allowedOrganizationTypes(parentType)
   const orgForm = useForm<OrgNodeForm>({
     resolver: zResolver(orgNodeSchema.superRefine((values, ctx) => { if (!orgEditing) requireContact(values, ctx) })),
     defaultValues: { contactName: "", contactPhone: "", contactEmail: "", name: "", code: "", organizationType: "COMPANY", sortOrder: 0, description: "", province: "", city: "", district: "", township: "", village: "", address: "", longitude: "", latitude: "", expiresAt: "" },
@@ -213,9 +221,13 @@ export default function OrganizationsPage() {
 
   const openOrgCreate = (parentId: string | null) => {
     if (!tenantId || !treeQuery.isSuccess || !isCurrent(viewKey) || writing.current === viewKey) return
+    const parent = findNode(orgTree, parentId) as OrgNode | null
+    if (parentId && !parent) return
+    const choices = allowedOrganizationTypes(parent?.organizationType ?? null)
+    if (!choices.length) { toast.error("门店和其他组织不能创建子组织，可在组织内维护部门"); return }
     setOrgEditing(null)
     setOrgParent(parentId)
-    orgForm.reset({ contactName: "", contactPhone: "", contactEmail: "", name: "", code: "", organizationType: "COMPANY", sortOrder: 0, description: "", province: "", city: "", district: "", township: "", village: "", address: "", longitude: "", latitude: "", expiresAt: "" })
+    orgForm.reset({ contactName: "", contactPhone: "", contactEmail: "", name: "", code: "", organizationType: choices[0], sortOrder: 0, description: "", province: "", city: "", district: "", township: "", village: "", address: "", longitude: "", latitude: "", expiresAt: "" })
     setOrgDialog(true)
   }
   const openOrgEdit = (node: EditableNode) => {
@@ -276,6 +288,13 @@ export default function OrganizationsPage() {
   })
 
   const [orgDeleting, setOrgDeleting] = React.useState<EditableNode | null>(null)
+  const deletionPreview = useQuery({
+    queryKey: ["organization-deletion-preview", orgDeleting?.id, viewKey],
+    queryFn: () => organizationsApi.deletionPreview(orgDeleting!.id),
+    enabled: !!orgDeleting,
+    staleTime: 0,
+    retry: false,
+  })
   const orgDelete = useMutation({
     mutationFn: (request: ScopedDeleteRequest) => {
       if (!isCurrent(request.viewKey)) throw new DOMException("组织管理范围已变化", "AbortError")
@@ -503,8 +522,8 @@ export default function OrganizationsPage() {
                     <div className="flex flex-wrap items-center gap-2">
                       <h2 className="text-lg font-semibold">{selected.name}</h2>
                       <Badge variant="outline">{organizationTypeLabels[selected.organizationType ?? "COMPANY"]}</Badge>
-                      <StatusBadge status={selected.status} />
-                      {expiryBadge(selected.expiresAt ?? null)}
+                      <StatusBadge status={selected.effectiveStatus ?? selected.status} />
+                      {expiryBadge(selected.effectiveExpiresAt ?? selected.expiresAt ?? null)}
                       <code className="rounded bg-muted px-1.5 py-0.5 font-mono text-xs text-muted-foreground">{selected.code}</code>
                     </div>
                     {pathChain.length > 0 && (
@@ -530,6 +549,7 @@ export default function OrganizationsPage() {
                       </Breadcrumb>
                     )}
                     {selected.description && <p className="text-sm text-muted-foreground">{selected.description}</p>}
+                    {selected.blockedReason && <p className="text-sm text-destructive">当前不可用：{selected.blockedReason}</p>}
                     {(selected.contactName || selected.contactPhone || selected.contactEmail) && <p className="text-sm text-muted-foreground">
                       联系人：{[selected.contactName, selected.contactPhone, selected.contactEmail].filter(Boolean).join(" · ")}
                     </p>}
@@ -540,13 +560,16 @@ export default function OrganizationsPage() {
                     <p className="text-xs text-muted-foreground">
                       排序 #{selected.sortOrder ?? 0} · 所属租户 {tenants.find((t) => t.id === selected.tenantId)?.name ?? "—"}
                       <span className="mx-1.5 text-muted-foreground/40">·</span>
-                      有效期{" "}
-                      {selected.expiresAt ? (
-                        <ExpiryCell expiresAt={selected.expiresAt} />
+                      实际有效期{" "}
+                      {(selected.effectiveExpiresAt ?? selected.expiresAt) ? (
+                        <ExpiryCell expiresAt={selected.effectiveExpiresAt ?? selected.expiresAt!} />
                       ) : (
                         <span className="whitespace-nowrap">永不过期</span>
                       )}
                     </p>
+                    {(selected.blockedReason || selected.effectiveExpiresAt !== selected.expiresAt) && <p className="text-xs text-muted-foreground">
+                      自身配置：{selected.status === "ENABLED" ? "启用" : "停用"}，{selected.expiresAt ? <ExpiryCell expiresAt={selected.expiresAt} /> : "永不过期"}；实际状态同时受租户和上级组织约束。
+                    </p>}
                     <p className="text-xs text-muted-foreground">
                       管理员可在 <Link to="/system/users" className="text-primary hover:underline">用户管理</Link> 中维护组织成员，
                       再到 <Link to="/system/roles" className="text-primary hover:underline">角色管理</Link> 分配内置管理员角色。
@@ -668,9 +691,12 @@ export default function OrganizationsPage() {
                         <SelectTrigger aria-label="组织类型"><SelectValue placeholder="选择组织类型" /></SelectTrigger>
                       </FormControl>
                       <SelectContent>
-                        {organizationTypes.map((type) => <SelectItem key={type} value={type}>{organizationTypeLabels[type]}</SelectItem>)}
+                        {permittedTypes.map((type) => <SelectItem key={type} value={type}>{organizationTypeLabels[type]}</SelectItem>)}
                       </SelectContent>
                     </Select>
+                    <FormDescription>{orgEditing
+                      ? "类型调整须兼容父组织和现有子组织。门店与其他类型不可互转；如需调整，请创建新组织并通过业务归档流程处理原组织。"
+                      : orgParent ? "仅展示父组织允许的类型；门店为叶节点，可在门店内创建部门。" : "独立门店请先建立公司根组织，再创建门店。"}</FormDescription>
                     <FormMessage />
                   </FormItem>
                 )}
@@ -850,18 +876,38 @@ export default function OrganizationsPage() {
       </Dialog>
 
       <ContactAdministratorDialog administrator={administrator} onClose={() => setAdministrator(null)} />
-      <ConfirmDialog
-        open={!!orgDeleting}
-        onOpenChange={(o) => !o && setOrgDeleting(null)}
-        title={`删除组织「${orgDeleting?.name ?? ""}」?`}
-        description={
-          <>
-            将级联删除 <b>子组织、部门、成员关系、组织授权及其下角色</b>,不可撤销。
-          </>
-        }
-        loading={orgDelete.isPending}
-        onConfirm={() => { if (orgDeleting && !isPlatformRoot(findNode(orgTree, orgDeleting.id) as OrgNode | null) && beginWrite()) orgDelete.mutate({ id: orgDeleting.id, viewKey }) }}
-      />
+      <Dialog open={!!orgDeleting} onOpenChange={open => { if (!open && !orgDelete.isPending) setOrgDeleting(null) }}>
+        <DialogContent className="sm:max-w-md">
+          <DialogHeader>
+            <DialogTitle className="text-destructive">删除组织「{orgDeleting?.name ?? ""}」？</DialogTitle>
+            <DialogDescription>将级联删除组织、部门、成员关系、组织授权及角色，不可撤销。业务历史保留在所属应用中。</DialogDescription>
+          </DialogHeader>
+          {deletionPreview.isPending ? <p className="flex items-center gap-2 text-sm text-muted-foreground"><Loader2 className="size-4 animate-spin" />正在核对影响范围…</p>
+            : deletionPreview.isError ? <ErrorState message="无法读取删除影响范围，请重试后再删除。" onRetry={() => deletionPreview.refetch()} />
+            : deletionPreview.data && <>
+              <dl className="grid grid-cols-2 gap-3 rounded-lg border bg-muted/30 p-4 text-sm">
+                <dt>组织（含当前组织）</dt><dd className="text-right font-semibold">{deletionPreview.data.organizationCount}</dd>
+                <dt>成员关系</dt><dd className="text-right font-semibold">{deletionPreview.data.memberCount}</dd>
+                <dt>角色</dt><dd className="text-right font-semibold">{deletionPreview.data.roleCount}</dd>
+                <dt>部门</dt><dd className="text-right font-semibold">{deletionPreview.data.departmentCount}</dd>
+              </dl>
+              {deletionPreview.data.blockedReason && <p className="text-sm text-destructive">{deletionPreview.data.blockedReason}</p>}
+              <p className="text-xs text-muted-foreground">以上为当前预检结果。删除后相关门店不再提供当前业务访问，请先完成所需归档。</p>
+            </>}
+          <DialogFooter>
+            <Button variant="outline" disabled={orgDelete.isPending} onClick={() => setOrgDeleting(null)}>取消</Button>
+            <Button variant="destructive" disabled={orgDelete.isPending || deletionPreview.isFetching || !deletionPreview.data?.canDelete}
+              onClick={() => {
+                if (orgDeleting && deletionPreview.data?.canDelete && deletionPreview.data.id === orgDeleting.id
+                  && !isPlatformRoot(findNode(orgTree, orgDeleting.id) as OrgNode | null) && beginWrite()) {
+                  orgDelete.mutate({ id: orgDeleting.id, viewKey })
+                }
+              }}>
+              {orgDelete.isPending && <Loader2 className="size-4 animate-spin" />}确认删除
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
       <ConfirmDialog
         open={!!deptDeleting}
         onOpenChange={(o) => !o && setDeptDeleting(null)}
@@ -967,7 +1013,7 @@ function SelectRow({
         ) : (
           <span className="w-5 shrink-0" />
         )}
-        <span className={`size-1.5 shrink-0 rounded-full ${node.status === "DISABLED" ? "bg-muted-foreground/40" : "bg-primary"}`} />
+        <span title={node.blockedReason ?? undefined} className={`size-1.5 shrink-0 rounded-full ${node.status === "DISABLED" ? "bg-muted-foreground/40" : "bg-primary"}`} />
         <span className={cnText(active)}>{node.name}</span>
         {expiryBadge(node.expiresAt ?? null)}
         {node.code && <code className="hidden font-mono text-[10px] text-muted-foreground/50 sm:inline">{node.code}</code>}
@@ -975,9 +1021,9 @@ function SelectRow({
           <div onClick={(event) => event.stopPropagation()} onKeyDown={(event) => event.stopPropagation()}>
             <InitializeAdministratorButton name={node.name} initialize={() => organizationsApi.initializeAdministrator(node.id)} onSuccess={onAdministrator} />
           </div>
-          <IconBtn label="新增子组织" onClick={() => onAdd(node.id)}>
+          {node.canAddChildren && <IconBtn label="新增子组织" onClick={() => onAdd(node.id)}>
             <Plus className="size-3.5" />
-          </IconBtn>
+          </IconBtn>}
           <IconBtn label="编辑" onClick={() => onEdit(node)}>
             <Pencil className="size-3.5" />
           </IconBtn>

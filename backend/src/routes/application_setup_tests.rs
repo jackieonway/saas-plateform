@@ -191,6 +191,37 @@ impl Fixture {
         let button_menu: Uuid = sqlx::query_scalar(
             "INSERT INTO menus(application_id,title,type,permission,id) VALUES($1,'Edit','BUTTON','setup:edit',$2) RETURNING id",
         ).bind(application).bind(crate::util::uuid7::new_uuid()).fetch_one(pool).await?;
+        // An ordinary platform administrator needs an explicit delegable grant
+        // for this application; managing its catalog alone is insufficient.
+        sqlx::query("INSERT INTO tenant_applications(tenant_id,application_id) VALUES($1,$2)")
+            .bind(platform)
+            .bind(application)
+            .execute(pool)
+            .await?;
+        sqlx::query(
+            "INSERT INTO organization_applications(organization_id,application_id) VALUES($1,$2)",
+        )
+        .bind(root)
+        .bind(application)
+        .execute(pool)
+        .await?;
+        for menu in [entry_menu, button_menu] {
+            sqlx::query("INSERT INTO tenant_menus(tenant_id,menu_id) VALUES($1,$2)")
+                .bind(platform)
+                .bind(menu)
+                .execute(pool)
+                .await?;
+            sqlx::query("INSERT INTO organization_menus(organization_id,menu_id) VALUES($1,$2)")
+                .bind(root)
+                .bind(menu)
+                .execute(pool)
+                .await?;
+            sqlx::query("INSERT INTO role_menus(role_id,menu_id) VALUES($1,$2)")
+                .bind(admin_role)
+                .bind(menu)
+                .execute(pool)
+                .await?;
+        }
         let foreign_application: Uuid = sqlx::query_scalar(
             "INSERT INTO applications(name,code,base_path,id) VALUES('Unrelated','setup-unrelated','/unrelated',$1) RETURNING id",
         ).bind(crate::util::uuid7::new_uuid()).fetch_one(pool).await?;
@@ -503,6 +534,122 @@ async fn application_setup_rejects_cross_scope_disabled_targets_and_missing_perm
         Ok(())
     }
     .await;
+    database.finish(result).await
+}
+
+#[tokio::test]
+#[ignore = "creates and drops an isolated PostgreSQL database using TEST_DATABASE_URL"]
+async fn application_setup_cannot_bootstrap_delegation_but_platform_super_admin_can_onboard(
+) -> Result<()> {
+    let database = Database::create().await?;
+    let result = async {
+        let h = Fixture::create(&database.pool).await?;
+        let (actor, platform, root, role): (Uuid, Uuid, Uuid, Uuid) = sqlx::query_as(
+            "SELECT u.id,o.tenant_id,o.id,ur.role_id FROM users u \
+             JOIN user_roles ur ON ur.user_id=u.id JOIN organizations o ON o.id=ur.organization_id \
+             WHERE u.username='setup-admin'",
+        ).fetch_one(&database.pool).await?;
+        sqlx::query("DELETE FROM role_menus WHERE role_id=$1 AND menu_id=$2")
+            .bind(role).bind(h.button_menu).execute(&database.pool).await?;
+        let before = h.snapshot(&database.pool).await?;
+        let (status, _) = h.grant(&h.admin, h.body()).await?;
+        ensure!(status == StatusCode::FORBIDDEN, "ordinary administrator delegated an unheld menu");
+        ensure!(h.snapshot(&database.pool).await? == before, "delegation denial left partial grants");
+
+        // The requested role is the caller's own role: writing its grant first
+        // must not create the evidence used to authorize the same command.
+        let self_target = json!({"tenantId":platform,"organizationId":root,"roleId":role,
+            "menuIds":[h.button_menu]});
+        ensure!(h.grant(&h.admin, self_target).await?.0 == StatusCode::FORBIDDEN,
+            "setup bootstrapped authority by granting the actor's own role");
+        let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM role_menus WHERE role_id=$1 AND menu_id=$2)")
+            .bind(role).bind(h.button_menu).fetch_one(&database.pool).await?;
+        ensure!(!exists, "self-target rejection retained an escalated role grant");
+
+        sqlx::query("UPDATE users SET is_super_admin=true WHERE id=$1")
+            .bind(actor).execute(&database.pool).await?;
+        let super_admin = crate::sso_test_fixture::token(&database.pool, actor, platform, root, SECRET).await?;
+        sqlx::query("DELETE FROM organization_applications WHERE organization_id=$1 AND application_id=$2")
+            .bind(root).bind(h.application).execute(&database.pool).await?;
+        sqlx::query("DELETE FROM tenant_applications WHERE tenant_id=$1 AND application_id=$2")
+            .bind(platform).bind(h.application).execute(&database.pool).await?;
+        let (status, body) = h.grant(&super_admin, h.body()).await?;
+        ensure!(status == StatusCode::OK && body["ok"] == true,
+            "fresh platform-root super administrator could not onboard a new application: {status} {body}");
+
+        let reserved = crate::util::uuid7::new_uuid();
+        sqlx::query("INSERT INTO menus(id,application_id,title,type,permission) VALUES($1,$2,'Tenant control','BUTTON','system:tenant')")
+            .bind(reserved).bind(h.application).execute(&database.pool).await?;
+        let mut forbidden = h.body();
+        forbidden["menuIds"] = json!([reserved]);
+        let (status, _) = h.grant(&super_admin, forbidden).await?;
+        ensure!(matches!(status, StatusCode::BAD_REQUEST | StatusCode::FORBIDDEN),
+            "platform super administrator granted platform-only capability to a business tenant");
+        Ok(())
+    }.await;
+    database.finish(result).await
+}
+
+#[tokio::test]
+#[ignore = "creates and drops an isolated PostgreSQL database using TEST_DATABASE_URL"]
+async fn application_setup_observes_parent_ceiling_store_capabilities_and_platform_boundary(
+) -> Result<()> {
+    let database = Database::create().await?;
+    let result = async {
+        let h = Fixture::create(&database.pool).await?;
+        let store = option_organization(&database.pool, h.tenant, h.organization, "Setup store", false, false).await?;
+        sqlx::query("UPDATE organizations SET organization_type='STORE' WHERE id=$1")
+            .bind(store).execute(&database.pool).await?;
+        let store_role = create_role(&database.pool, h.tenant, store, "setup-store-role").await?;
+        let store_body = json!({"tenantId":h.tenant,"organizationId":store,"roleId":store_role,
+            "menuIds":[h.entry_menu,h.button_menu]});
+        let before = h.snapshot(&database.pool).await?;
+        ensure!(h.grant(&h.admin, store_body.clone()).await?.0 == StatusCode::FORBIDDEN,
+            "setup skipped the parent's missing grant");
+        ensure!(h.snapshot(&database.pool).await? == before, "parent ceiling rejection changed tenant grants");
+        ensure!(h.grant(&h.admin, h.body()).await?.0 == StatusCode::OK, "parent setup failed");
+        ensure!(h.grant(&h.admin, store_body.clone()).await?.0 == StatusCode::OK,
+            "valid store setup failed after its parent was authorized");
+
+        let (_actor, platform, root, admin_role): (Uuid, Uuid, Uuid, Uuid) = sqlx::query_as(
+            "SELECT u.id,o.tenant_id,o.id,ur.role_id FROM users u \
+             JOIN user_roles ur ON ur.user_id=u.id JOIN organizations o ON o.id=ur.organization_id \
+             WHERE u.username='setup-admin'",
+        ).fetch_one(&database.pool).await?;
+        let organization_control = crate::util::uuid7::new_uuid();
+        sqlx::query("INSERT INTO menus(id,application_id,title,type,permission) VALUES($1,$2,'Organization control','BUTTON','system:organization')")
+            .bind(organization_control).bind(h.application).execute(&database.pool).await?;
+        sqlx::query("INSERT INTO tenant_menus(tenant_id,menu_id) VALUES($1,$2)")
+            .bind(platform).bind(organization_control).execute(&database.pool).await?;
+        sqlx::query("INSERT INTO organization_menus(organization_id,menu_id) VALUES($1,$2)")
+            .bind(root).bind(organization_control).execute(&database.pool).await?;
+        sqlx::query("INSERT INTO role_menus(role_id,menu_id) VALUES($1,$2)")
+            .bind(admin_role).bind(organization_control).execute(&database.pool).await?;
+        let mut parent_control = h.body();
+        parent_control["menuIds"] = json!([organization_control]);
+        ensure!(h.grant(&h.admin, parent_control).await?.0 == StatusCode::OK,
+            "company could not receive valid organization control");
+        let mut forbidden_store = store_body.clone();
+        forbidden_store["menuIds"] = json!([organization_control]);
+        ensure!(h.grant(&h.admin, forbidden_store).await?.0 == StatusCode::FORBIDDEN,
+            "setup granted organization control to a store");
+        let store_has_control: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM organization_menus WHERE organization_id=$1 AND menu_id=$2)")
+            .bind(store).bind(organization_control).fetch_one(&database.pool).await?;
+        ensure!(!store_has_control, "store capability rejection retained a forbidden grant");
+
+        let employee = user_session(&database.pool, h.tenant, store, store_role, "setup-store-actor").await?;
+        ensure!(h.grant(&employee, store_body).await?.0 == StatusCode::FORBIDDEN,
+            "non-platform context wrote tenant authorization through setup");
+        // Removing the parent grant invalidates readiness even if direct child
+        // rows remain, matching the runtime's sustained organization ceiling.
+        sqlx::query("DELETE FROM organization_menus WHERE organization_id=$1 AND menu_id=$2")
+            .bind(h.organization).bind(h.entry_menu).execute(&database.pool).await?;
+        let query = format!("/api/applications/{}/setup?tenantId={}&organizationId={store}&roleId={store_role}", h.application, h.tenant);
+        let (status, evidence) = h.call(&h.admin, Method::GET, &query, None).await?;
+        ensure!(status == StatusCode::OK && evidence["access"]["organizationAuthorized"] == false,
+            "setup readiness ignored a revoked parent grant: {status} {evidence}");
+        Ok(())
+    }.await;
     database.finish(result).await
 }
 

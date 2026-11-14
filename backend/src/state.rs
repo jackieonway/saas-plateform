@@ -165,6 +165,8 @@ impl AppState {
         if matches!(
             perm,
             "system:oauth"
+                | "system:account:write"
+                | "system:account:reset-password"
                 | "system:settings"
                 | "system:application"
                 | "system:menu"

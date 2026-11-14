@@ -13,6 +13,10 @@ export type MembershipStatus = "ENABLED" | "DISABLED"
 export interface MembershipRecord {
   id: string
   userId: string
+  username: string
+  realName: string
+  phone: string
+  email: string
   organizationId: string
   memberType: MembershipMemberType
   status: MembershipStatus
@@ -27,9 +31,15 @@ export interface MembershipCapabilities {
   lifecycleEnabled: boolean
   customerMembershipsEnabled: boolean
   dualMembershipsEnabled: boolean
+  employee: { canRead: boolean; canWrite: boolean }
+  customer: { canRead: boolean; canWrite: boolean }
+  canAssignRoles: boolean
+  canManageAccount: boolean
+  canResetPassword: boolean
 }
 
 export interface MembershipListQuery {
+  keyword?: string
   userId?: string
   organizationId?: string
   tenantId?: string
@@ -114,6 +124,7 @@ export const membershipsApi = {
   list(query: MembershipListQuery = {}, signal?: AbortSignal): Promise<MembershipPage> {
     const requested = { ...query }
     const params = new URLSearchParams()
+    if (requested.keyword?.trim()) params.set("keyword", requested.keyword.trim())
     for (const key of ["userId", "organizationId", "tenantId"] as const) {
       if (requested[key] !== undefined) params.set(key, membershipId(requested[key]))
     }

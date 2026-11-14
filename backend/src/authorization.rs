@@ -111,7 +111,7 @@ pub(crate) async fn context_menu_rows_in_tx(
 ) -> Result<Vec<Value>, AppError> {
     let proof = require_employee_context_in_tx(tx, actor).await?;
     let rows: Vec<MenuRow> = if proof.is_super_admin {
-        sqlx::query_as(granted_menu_sql())
+        sqlx::query_as(&granted_menu_sql())
             .bind(actor.tenant_id)
             .bind(actor.org_id)
             .bind(app_id)
@@ -161,7 +161,7 @@ pub async fn granted_menu_rows(
     org_id: Uuid,
     app_id: Option<Uuid>,
 ) -> Result<Vec<Value>, AppError> {
-    let rows: Vec<MenuRow> = sqlx::query_as(granted_menu_sql())
+    let rows: Vec<MenuRow> = sqlx::query_as(&granted_menu_sql())
         .bind(tenant_id)
         .bind(org_id)
         .bind(app_id)
@@ -211,6 +211,7 @@ pub fn menu_tree(rows: Vec<Value>) -> Vec<Value> {
 }
 
 pub(crate) fn effective_menu_sql() -> String {
+    let grant_guard = crate::grant_policy::menu_guard("$1", "m.id");
     format!(
         "{ORG_ANCESTORS_SQL} SELECT DISTINCT m.id, m.parent_id, m.type, m.title, \
          COALESCE(m.path,''), COALESCE(m.icon,''), COALESCE(m.permission,''), \
@@ -225,7 +226,7 @@ pub(crate) fn effective_menu_sql() -> String {
          JOIN tenant_applications ta ON ta.application_id = m.application_id AND ta.tenant_id = $3 \
          JOIN organization_applications oa ON oa.application_id = m.application_id AND oa.organization_id = $1 \
          JOIN applications app ON app.id = m.application_id AND app.status = 'ENABLED' \
-         WHERE m.status = 'ENABLED' AND ($4::uuid IS NULL OR m.application_id = $4) \
+         WHERE m.status = 'ENABLED' AND ($4::uuid IS NULL OR m.application_id = $4) AND ({grant_guard}) \
          AND 'EMPLOYEE'=ANY(app.allowed_member_types) \
          AND EXISTS(SELECT 1 FROM memberships employee JOIN users subject ON subject.id=employee.user_id \
            JOIN organizations selected ON selected.id=employee.organization_id AND selected.tenant_id=$3 \
@@ -238,8 +239,9 @@ pub(crate) fn effective_menu_sql() -> String {
     )
 }
 
-pub(crate) fn granted_menu_sql() -> &'static str {
-    "SELECT DISTINCT m.id, m.parent_id, m.type, m.title, COALESCE(m.path,''), \
+pub(crate) fn granted_menu_sql() -> String {
+    let grant_guard = crate::grant_policy::menu_guard("$2", "m.id");
+    format!("SELECT DISTINCT m.id, m.parent_id, m.type, m.title, COALESCE(m.path,''), \
          COALESCE(m.icon,''), COALESCE(m.permission,''), m.link_url, m.link_target, \
          m.sort_order, m.visible, m.created_at FROM menus m \
          JOIN applications app ON app.id = m.application_id AND app.status = 'ENABLED' \
@@ -248,7 +250,7 @@ pub(crate) fn granted_menu_sql() -> &'static str {
          JOIN organization_applications oa ON oa.application_id = app.id AND oa.organization_id = $2 \
          JOIN tenant_menus tm ON tm.menu_id = m.id AND tm.tenant_id = $1 \
          JOIN organization_menus om ON om.menu_id = m.id AND om.organization_id = $2 \
-         WHERE m.status = 'ENABLED' AND ($3::uuid IS NULL OR m.application_id = $3) \
+         WHERE m.status = 'ENABLED' AND ($3::uuid IS NULL OR m.application_id = $3) AND ({grant_guard}) \
          AND 'EMPLOYEE'=ANY(app.allowed_member_types) \
-         ORDER BY m.sort_order, m.created_at"
+         ORDER BY m.sort_order, m.created_at")
 }

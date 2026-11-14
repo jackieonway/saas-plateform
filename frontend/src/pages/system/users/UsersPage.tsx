@@ -1,5 +1,4 @@
 import * as React from "react"
-import { Link } from "react-router-dom"
 import { useMutation, useQueries, useQuery, useQueryClient } from "@tanstack/react-query"
 import { useForm } from "react-hook-form"
 import { z } from "zod"
@@ -7,7 +6,6 @@ import { zResolver } from "@/lib/form"
 import {
   Check,
   Copy,
-  Database,
   Eye,
   KeyRound,
   Loader2,
@@ -18,10 +16,8 @@ import {
   Shield,
   Trash2,
   UserCheck,
-  UserPlus,
   UserX,
   Users,
-  UsersRound,
   X,
 } from "lucide-react"
 import { Button } from "@/components/ui/button"
@@ -30,6 +26,7 @@ import { Avatar, AvatarFallback } from "@/components/ui/avatar"
 import { Badge } from "@/components/ui/badge"
 import { Checkbox } from "@/components/ui/checkbox"
 import { Switch } from "@/components/ui/switch"
+import { Tabs, TabsList, TabsTrigger, TabsContent } from "@/components/ui/tabs"
 import {
   Dialog,
   DialogContent,
@@ -63,8 +60,8 @@ import { StatusBadge } from "@/components/StatusBadge"
 import { ConfirmDialog } from "@/components/ConfirmDialog"
 import { DataPagination } from "@/components/DataPagination"
 import { CopyButton } from "@/components/CopyButton"
-import { EntityTreePicker, flattenPicker } from "@/components/EntityTreePicker"
-import { UserDetailDrawer } from "@/components/UserDetailDrawer"
+import { EntityTreePicker, flattenPicker, type PickerNode } from "@/components/EntityTreePicker"
+import { PositionSelect } from "@/components/PositionSelect"
 import { TableSkeleton, EmptyState, ErrorState } from "@/components/states"
 import { TableDensityToggle } from "@/components/TableDensityToggle"
 import { ColumnVisibilityDropdown } from "@/components/ColumnVisibilityDropdown"
@@ -73,21 +70,19 @@ import { usePageRecovery } from "@/hooks/use-page-recovery"
 import { useTableDensity, DENSITY_BODY_CLASS } from "@/hooks/use-table-density"
 import { useColumnVisibility, type ColumnDef } from "@/hooks/use-column-visibility"
 import { useAuthStore } from "@/stores/auth"
-import { useAuthorizedPaths } from "@/hooks/use-authorized-paths"
 import { usersApi } from "@/api/users"
-import { UserManagementActions } from "./UserManagementActions"
 import { rolesApi } from "@/api/roles"
 import { tenantsApi } from "@/api/tenants"
 import { organizationsApi } from "@/api/organizations"
 import { departmentsApi } from "@/api/departments"
 import { asArray, asPage } from "@/lib/api"
-import { formatDateTime, formatRelative, generatePassword, useDebounced, GENDER_LABELS } from "@/lib/format"
+import { formatDateTime, formatRelative, generatePassword, useDebounced } from "@/lib/format"
 import { telephoneSchema } from "@/lib/contact"
 import { toast } from "sonner"
 import type { DeptNode, OrgNode, RoleRecord, TenantRecord, UserRecord } from "@/api/types"
-import { membershipsApi, type MembershipMemberType } from "@/api/memberships"
-import { MembershipActionDialog } from "./MembershipActionDialog"
-import { membershipWriteBlockedReason } from "./membership-model"
+import { membershipsApi, type MembershipMemberType, type MembershipRecord } from "@/api/memberships"
+import { MembershipDirectory } from "./MembershipDirectory"
+import { useAccountOperationRecovery } from "./useAccountOperationRecovery"
 
 const userSchema = z.object({
   username: z
@@ -123,19 +118,65 @@ function employeeMemberships(user: UserRecord, enabledOnly = false) {
 
 export default function UsersPage() {
   const namespace = useAuthStore(state => state.contextKey)
-  return <UserDirectory key={`${namespace}:EMPLOYEE`} memberType="EMPLOYEE" />
+  return <MemberManagementPage key={`${namespace}:EMPLOYEE`} memberType="EMPLOYEE" />
+}
+
+export function MemberManagementPage({ memberType }: { memberType: MembershipMemberType }) {
+  const namespace = useAuthStore(state => state.contextKey)
+  const platformContext = useAuthStore(state => state.profile?.platformContext === true)
+  const queryClient = useQueryClient()
+  const [tab, setTab] = React.useState("members")
+  const [employeeAction, setEmployeeAction] = React.useState<{ member: MembershipRecord; action: "assignment" | "roles"; organizations: PickerNode[] } | null>(null)
+  const capabilities = useQuery({ queryKey: ["membership-capabilities", namespace], queryFn: ({ signal }) => membershipsApi.capabilities(signal), enabled: !!namespace, staleTime: 0, retry: 1 })
+  const canManageAccount = platformContext && capabilities.data?.canManageAccount === true
+  const canResetPassword = platformContext && capabilities.data?.canResetPassword === true
+  const accountAccess = canManageAccount || canResetPassword
+  const refresh = () => { for (const name of ["memberships", "users", "user-memberships", "user-roles", "profile", "permissions", "auth-menus"]) void queryClient.invalidateQueries({ queryKey: [name] }) }
+  return <div className="space-y-5">
+    <PageHeader title={memberType === "EMPLOYEE" ? "员工管理" : "客户管理"} description="按组织维护具体成员；成员资格与全局账号状态分别管理。" icon={<Users className="size-5" />} />
+    <Tabs value={tab === "accounts" && !accountAccess ? "members" : tab} onValueChange={setTab}>
+      <TabsList><TabsTrigger value="members">{memberType === "EMPLOYEE" ? "员工成员" : "客户成员"}</TabsTrigger>{accountAccess && <TabsTrigger value="accounts"><Shield className="mr-1.5 size-4" />账号安全管理</TabsTrigger>}</TabsList>
+      <TabsContent value="members" className="mt-5 space-y-4">
+        {accountAccess && <div className="flex flex-col gap-2 rounded-lg border bg-muted/20 px-3 py-2 text-sm sm:flex-row sm:items-center sm:justify-between">
+          <p className="text-muted-foreground">{canManageAccount && canResetPassword ? "编辑账号资料、启停账号、退役账号及重置密码，请进入账号安全管理。" : canManageAccount ? "编辑账号资料、启停账号及退役账号，请进入账号安全管理。" : "重置登录密码，请进入账号安全管理。"}</p>
+          <Button variant="outline" size="sm" onClick={() => setTab("accounts")}><Shield className="size-4" />管理账号安全</Button>
+        </div>}
+        <MembershipDirectory memberType={memberType} onManageEmployee={(member, action, organizations) => setEmployeeAction({ member, action, organizations })} />
+      </TabsContent>
+      {accountAccess && <TabsContent value="accounts" className="mt-5"><UserDirectory memberType={memberType} canManageAccount={canManageAccount} canResetPassword={canResetPassword} /></TabsContent>}
+    </Tabs>
+    {employeeAction && <EmployeeActionLoader key={`${namespace}:${employeeAction.member.id}:${employeeAction.action}`} {...employeeAction} onClose={() => setEmployeeAction(null)} onSaved={refresh} />}
+  </div>
+}
+
+function EmployeeActionLoader({ member, action, organizations, onClose, onSaved }: { member: MembershipRecord; action: "assignment" | "roles"; organizations: PickerNode[]; onClose: () => void; onSaved: () => void }) {
+  const namespace = useAuthStore(state => state.contextKey)
+  const query = useQuery({ queryKey: ["users", "member-action", namespace, member.userId], queryFn: async () => {
+    const result = asPage<UserRecord>(await usersApi.list({ memberType: "EMPLOYEE", userId: member.userId, size: 1 }))
+    const user = result.records.find(candidate => candidate.id === member.userId)
+    if (!user) throw new Error("员工账号已不在当前管理范围，请刷新成员列表")
+    return user
+  }, staleTime: 0, retry: 1 })
+  if (!query.isSuccess) return <Dialog open onOpenChange={open => !open && onClose()}><DialogContent><DialogHeader><DialogTitle>读取员工资料</DialogTitle><DialogDescription>重新确认该员工的组织与角色范围。</DialogDescription></DialogHeader>{query.isError ? <ErrorState message={query.error.message} onRetry={() => query.refetch()} /> : <div className="flex items-center gap-2 py-6 text-sm text-muted-foreground"><Loader2 className="size-4 animate-spin" />正在读取…</div>}</DialogContent></Dialog>
+  return action === "assignment" ? <MembershipDialog user={query.data} allOrgTree={organizations} onClose={onClose} onSaved={onSaved} /> : <RoleAssignDialog user={query.data} onClose={onClose} onSaved={onSaved} />
 }
 
 /** Manage account profiles and employee assignments while binding existing accounts on add. */
-export function UserDirectory({ memberType, informationOnly = false }: { memberType: MembershipMemberType; informationOnly?: boolean }) {
+export function UserDirectory({ memberType, informationOnly = false, canManageAccount = false, canResetPassword = false }: { memberType: MembershipMemberType; informationOnly?: boolean; canManageAccount?: boolean; canResetPassword?: boolean }) {
   const namespace = useAuthStore(state => state.contextKey)
-  const [bindingOpen, setBindingOpen] = React.useState(false)
-  const capabilitiesQuery = useQuery({ queryKey: ["membership-capabilities", namespace], queryFn: ({signal}) => membershipsApi.capabilities(signal), enabled: !!namespace, retry: 1 })
-  const capabilities = capabilitiesQuery.isSuccess && !capabilitiesQuery.isFetching ? capabilitiesQuery.data : undefined
-  const createGate = membershipWriteBlockedReason(capabilities, "create", memberType)
   const queryClient = useQueryClient()
-  const grantAccess = useAuthorizedPaths()
-  const canReadDataGrants = grantAccess.access("/system/data-grants").status === "allowed"
+  const operation = useAccountOperationRecovery(namespace, pending => {
+    invalidate()
+    setDialogOpen(false)
+    setDeleting(null)
+    setBatchConfirm(null)
+    setSelected(new Set())
+    if (pending.action === "RESET_PASSWORD") {
+      if (resetting?.id === pending.targetUserId && newPassword) setResetConfirmed(true)
+      toast.success("原密码重置操作已确认完成；密码仅在发起窗口的本次操作中展示")
+    } else if (pending.action === "BATCH_STATUS") toast.success("原操作已确认；请核对列表，其余账号未自动重新提交")
+    else toast.success("原账号操作已确认完成")
+  })
   const [page, setPage] = React.useState(1)
   const [size, setSize] = React.useState(10)
   // 关键字与 URL ?q= 双向同步(命令面板实体跳转预填)
@@ -150,7 +191,7 @@ export function UserDirectory({ memberType, informationOnly = false }: { memberT
     staleTime: 60_000,
     retry: 1,
   })
-  const tenants = tenantsQuery.data ?? []
+  const tenants = React.useMemo(() => tenantsQuery.data ?? [], [tenantsQuery.data])
 
   const orgTreesQueries = useQueries({
     queries: tenants.map((t) => ({
@@ -206,6 +247,7 @@ export function UserDirectory({ memberType, informationOnly = false }: { memberT
   })
 
   const openEdit = (u: UserRecord) => {
+    if (!canManageAccount || operation.blocked) return
     setEditing(u)
     form.reset({
       username: u.username,
@@ -220,23 +262,13 @@ export function UserDirectory({ memberType, informationOnly = false }: { memberT
 
   const saveMutation = useMutation({
     mutationFn: async (v: UserForm) => {
-      if (editing) {
-        await usersApi.update(editing.id, {
+      if (!canManageAccount || !editing) throw new Error("没有全局账号资料维护权限")
+      await operation.run("UPDATE_PROFILE", editing.id, () => usersApi.update(editing.id, {
           realName: v.realName,
           email: v.email ?? "",
           phone: v.phone ?? "",
           gender: v.gender,
-        })
-      } else {
-        await usersApi.create({
-          username: v.username,
-          password: v.password,
-          realName: v.realName,
-          email: v.email || undefined,
-          phone: v.phone || undefined,
-          gender: v.gender,
-        })
-      }
+        }))
     },
     onSuccess: () => {
       toast.success(editing ? "用户已更新" : "用户创建成功")
@@ -249,16 +281,16 @@ export function UserDirectory({ memberType, informationOnly = false }: { memberT
   /* ---- 删除 / 状态 ---- */
   const [deleting, setDeleting] = React.useState<UserRecord | null>(null)
   const deleteMutation = useMutation({
-    mutationFn: (id: string) => usersApi.remove(id),
+    mutationFn: (id: string) => { if (!canManageAccount) throw new Error("没有全局账号退役权限"); return operation.run("RETIRE", id, () => usersApi.remove(id)) },
     onSuccess: () => {
       toast.success("用户已删除")
       setDeleting(null)
       invalidate()
     },
-    onError: (e: Error) => toast.error(e.message || "删除失败"),
+    onError: (e: Error) => { setDeleting(null); toast.error(e.message || "账号退役未完成") },
   })
   const statusMutation = useMutation({
-    mutationFn: ({ id, next }: { id: string; next: string }) => usersApi.setStatus(id, next),
+    mutationFn: ({ id, next }: { id: string; next: string }) => { if (!canManageAccount) throw new Error("没有全局账号启停权限"); return operation.run("SET_STATUS", id, () => usersApi.setStatus(id, next)) },
     onSuccess: () => {
       toast.success("状态已更新")
       invalidate()
@@ -273,8 +305,10 @@ export function UserDirectory({ memberType, informationOnly = false }: { memberT
   /** 待确认的批量动作(ConfirmDialog 打开态) */
   const [batchConfirm, setBatchConfirm] = React.useState<"ENABLED" | "DISABLED" | null>(null)
   const batchStatusMutation = useMutation({
-    mutationFn: ({ ids, status }: { ids: string[]; status: "ENABLED" | "DISABLED" }) =>
-      usersApi.batchStatus(ids, status),
+    mutationFn: ({ ids, status }: { ids: string[]; status: "ENABLED" | "DISABLED" }) => {
+      if (!canManageAccount) throw new Error("没有全局账号启停权限")
+      return operation.run("BATCH_STATUS", null, () => usersApi.batchStatus(ids, status))
+    },
     onSuccess: (d) => {
       // 成功 N、失败 M、跳过 K —— 任一非零都在 toast 体现
       const parts = [`成功 ${d.succeeded.length}`]
@@ -286,35 +320,32 @@ export function UserDirectory({ memberType, informationOnly = false }: { memberT
       setBatchConfirm(null)
       invalidate()
     },
-    onError: (e) => toast.error(e instanceof Error ? e.message : "批量操作失败"),
+    onError: (e) => { setBatchConfirm(null); toast.error(e instanceof Error ? e.message : "批量操作未完成") },
   })
 
   /* ---- 重置密码 ---- */
   const [resetting, setResetting] = React.useState<UserRecord | null>(null)
   const [newPassword, setNewPassword] = React.useState<string | null>(null)
+  const [resetConfirmed, setResetConfirmed] = React.useState(false)
   const resetMutation = useMutation({
-    mutationFn: ({ id, pwd }: { id: string; pwd: string }) => usersApi.resetPassword(id, pwd),
+    mutationFn: ({ id, pwd }: { id: string; pwd: string }) => { if (!canResetPassword) throw new Error("没有全局账号密码重置权限"); return operation.run("RESET_PASSWORD", id, () => usersApi.resetPassword(id, pwd)) },
     onSuccess: () => {
       toast.success("密码已重置,请将新密码告知用户")
-      setNewPassword((p) => p) // 保持在展示态
+      setResetConfirmed(true)
     },
     onError: (e: Error) => {
       toast.error(e.message || "重置失败")
-      setNewPassword(null)
+      setResetConfirmed(false)
     },
   })
   const openReset = (u: UserRecord) => {
+    if (operation.blocked || !canResetPassword || u.id === currentUserId) return
     const pwd = generatePassword()
     setResetting(u)
     setNewPassword(pwd)
+    setResetConfirmed(false)
     resetMutation.mutate({ id: u.id, pwd })
   }
-
-  /* ---- 成员关系 ---- */
-  const [membershipUser, setMembershipUser] = React.useState<UserRecord | null>(null)
-
-  /* ---- 分配角色 ---- */
-  const [rolesUser, setRolesUser] = React.useState<UserRecord | null>(null)
 
   /* ---- 详情抽屉 ---- */
   const [detailUser, setDetailUser] = React.useState<UserRecord | null>(null)
@@ -322,7 +353,7 @@ export function UserDirectory({ memberType, informationOnly = false }: { memberT
   /* ---- 表格密度 ---- */
   const { density } = useTableDensity()
 
-  const records = listQuery.data?.records ?? []
+  const records = React.useMemo(() => listQuery.data?.records ?? [], [listQuery.data])
   const total = listQuery.data?.total ?? 0
 
   /* 翻页 / 切筛选 / 搜索时清空选择(对齐通知中心语义) */
@@ -337,7 +368,7 @@ export function UserDirectory({ memberType, informationOnly = false }: { memberT
       const next = new Set([...prev].filter((id) => ids.has(id)))
       return next.size === prev.size ? prev : next
     })
-  }, [listQuery.data])
+  }, [records])
 
   /* 可选行 = 当前页排除当前登录用户自身(不能禁用当前登录用户, 服务端同步兜底) */
   const selectableIds = records.filter((u) => u.id !== currentUserId).map((u) => u.id)
@@ -360,14 +391,12 @@ export function UserDirectory({ memberType, informationOnly = false }: { memberT
   return (
     <div>
       <PageHeader
-        title={memberType === "EMPLOYEE" ? "用户管理" : "客户管理"}
-        description={memberType === "EMPLOYEE" ? "新建员工时按电话自动匹配账号，未匹配时创建新账号。电话必填，邮箱须唯一。" : "新建客户时按电话自动匹配账号，未匹配时创建新账号。电话必填，邮箱须唯一。"}
-        icon={<Users className="size-5" />}
-        actions={
-          <UserManagementActions memberType={memberType} createMembershipBlockedReason={createGate}
-            onAddMembership={() => setBindingOpen(true)} />
-        }
+        title="账号安全管理"
+        description="这里的资料修改、账号启停、退役和密码重置会影响该账号的全部员工与客户身份。"
+        icon={<Shield className="size-5" />}
       />
+
+      {(operation.state.phase === "unknown" || operation.state.phase === "recovering" || operation.state.phase === "failed") && <div role="alert" className="mb-4 space-y-3 rounded-xl border border-amber-500/30 bg-amber-500/5 p-4"><p className="text-sm font-medium">{operation.state.phase === "failed" ? "账号操作未执行完成" : "账号操作结果待确认"}</p><p className="break-words text-sm text-muted-foreground">{operation.state.message}</p>{operation.state.phase !== "failed" && <><p className="text-xs text-muted-foreground">确认原操作前，账号写入已暂停。{!operation.state.operationId && "未收到操作编号，请联系平台管理员核对服务端账号操作记录；重新读取列表不会解除暂缓。"}</p><div className="flex flex-wrap gap-2">{operation.state.operationId && <Button variant="outline" size="sm" disabled={operation.state.phase === "recovering"} onClick={() => void operation.recover().catch(() => undefined)}>{operation.state.phase === "recovering" && <Loader2 className="size-4 animate-spin" />}查询并恢复原操作</Button>}<Button variant="ghost" size="sm" onClick={() => void listQuery.refetch()}>重新读取账号状态</Button></div></>}</div>}
 
       {/* 工具栏 */}
       <div className="mb-4 flex flex-col gap-2 sm:flex-row sm:items-center">
@@ -405,7 +434,7 @@ export function UserDirectory({ memberType, informationOnly = false }: { memberT
       </div>
 
       {/* 批量操作栏:选中 > 0 时浮现, sticky 于表格上方(样式与通知中心批量栏同款) */}
-      {!informationOnly && selected.size > 0 && (
+      {!informationOnly && canManageAccount && selected.size > 0 && (
         <div
           role="toolbar"
           aria-label="批量操作"
@@ -422,7 +451,7 @@ export function UserDirectory({ memberType, informationOnly = false }: { memberT
             variant="outline"
             size="sm"
             onClick={() => setBatchConfirm("ENABLED")}
-            disabled={batchStatusMutation.isPending}
+            disabled={batchStatusMutation.isPending || operation.blocked}
           >
             {batchStatusMutation.isPending && batchStatusMutation.variables?.status === "ENABLED" ? (
               <Loader2 className="size-4 animate-spin" />
@@ -435,7 +464,7 @@ export function UserDirectory({ memberType, informationOnly = false }: { memberT
             variant="destructive"
             size="sm"
             onClick={() => setBatchConfirm("DISABLED")}
-            disabled={batchStatusMutation.isPending}
+            disabled={batchStatusMutation.isPending || operation.blocked}
           >
             {batchStatusMutation.isPending && batchStatusMutation.variables?.status === "DISABLED" ? (
               <Loader2 className="size-4 animate-spin" />
@@ -473,20 +502,12 @@ export function UserDirectory({ memberType, informationOnly = false }: { memberT
           <EmptyState
             title={keyword || orgFilter ? "没有匹配的用户" : "还没有用户"}
             description={keyword || orgFilter ? "调整筛选条件试试" : "新建成员并填写账号信息后，将在这里显示"}
-            action={
-              !keyword && !orgFilter && (
-                <Button size="sm" disabled={!!createGate} title={createGate ?? undefined} onClick={() => setBindingOpen(true)}>
-                  <UserPlus className="size-4" />
-                  {memberType === "EMPLOYEE" ? "新建员工" : "新建客户"}
-                </Button>
-              )
-            }
           />
         ) : (
           <Table>
             <TableHeader>
               <TableRow className="hover:bg-transparent">
-                {!informationOnly && <TableHead className="w-10 pl-5">
+                {!informationOnly && canManageAccount && <TableHead className="w-10 pl-5">
                   <Checkbox
                     checked={allSelected ? true : someSelected ? "indeterminate" : false}
                     onCheckedChange={() => (allSelected ? clearSelection() : selectAllOnPage())}
@@ -516,7 +537,7 @@ export function UserDirectory({ memberType, informationOnly = false }: { memberT
             <TableBody className={DENSITY_BODY_CLASS[density]}>
               {records.map((u) => (
                 <TableRow key={u.id} data-state={selected.has(u.id) ? "selected" : undefined}>
-                  {!informationOnly && <TableCell className="pl-5">
+                  {!informationOnly && canManageAccount && <TableCell className="pl-5">
                     {u.id === currentUserId ? (
                       <Tooltip>
                         <TooltipTrigger asChild>
@@ -571,11 +592,11 @@ export function UserDirectory({ memberType, informationOnly = false }: { memberT
                     <TableCell>
                       <div className="flex items-center gap-2">
                         <StatusBadge status={u.status} />
-                        {!informationOnly && <Switch
+                        {!informationOnly && canManageAccount && <Switch
                           checked={u.status === "ENABLED"}
                           onCheckedChange={(v) => statusMutation.mutate({ id: u.id, next: v ? "ENABLED" : "DISABLED" })}
-                          aria-label={`切换用户 ${u.username} 状态`}
-                          disabled={statusMutation.isPending}
+                          aria-label={`切换全局账号 ${u.username} 状态`}
+                          disabled={statusMutation.isPending || operation.blocked || u.id === currentUserId}
                         />}
                       </div>
                     </TableCell>
@@ -621,18 +642,6 @@ export function UserDirectory({ memberType, informationOnly = false }: { memberT
                   <TableCell className="pr-5">
                     <div className="flex items-center justify-end gap-0.5">
                       {informationOnly ? <Button variant="ghost" size="sm" onClick={() => setDetailUser(u)}><Eye className="size-4" />详情</Button> : <>
-                      {memberType === "EMPLOYEE" && canReadDataGrants && employeeMemberships(u, true).length > 0 && (
-                        <Tooltip>
-                          <TooltipTrigger asChild>
-                            <Button asChild variant="ghost" size="icon" className="size-8">
-                              <Link to={`/system/data-grants?userId=${encodeURIComponent(u.id)}`} aria-label={`数据授权 ${u.username}`}>
-                                <Database className="size-4" />
-                              </Link>
-                            </Button>
-                          </TooltipTrigger>
-                          <TooltipContent>直接成员数据授权</TooltipContent>
-                        </Tooltip>
-                      )}
                       <Tooltip>
                         <TooltipTrigger asChild>
                           <Button
@@ -647,58 +656,37 @@ export function UserDirectory({ memberType, informationOnly = false }: { memberT
                         </TooltipTrigger>
                         <TooltipContent>详情</TooltipContent>
                       </Tooltip>
-                      {memberType === "EMPLOYEE" && employeeMemberships(u).length > 0 && <Tooltip>
+                      {canResetPassword && <Tooltip>
                         <TooltipTrigger asChild>
-                          <Button
-                            variant="ghost"
-                            size="icon"
-                            className="size-8"
-                            aria-label="员工成员批量维护"
-                            onClick={() => setMembershipUser(u)}
-                          >
-                            <UsersRound className="size-4" />
-                          </Button>
-                        </TooltipTrigger>
-                        <TooltipContent>仅批量维护员工关系</TooltipContent>
-                      </Tooltip>}
-                      {memberType === "EMPLOYEE" && employeeMemberships(u, true).length > 0 && <Tooltip>
-                        <TooltipTrigger asChild>
-                          <Button variant="ghost" size="icon" className="size-8" aria-label="分配角色" onClick={() => setRolesUser(u)}>
-                            <Shield className="size-4" />
-                          </Button>
-                        </TooltipTrigger>
-                        <TooltipContent>分配角色</TooltipContent>
-                      </Tooltip>}
-                      <Tooltip>
-                        <TooltipTrigger asChild>
-                          <Button variant="ghost" size="icon" className="size-8" aria-label="重置密码" onClick={() => openReset(u)}>
+                          <Button variant="ghost" size="icon" className="size-8" aria-label="重置账号密码" disabled={operation.blocked || u.id === currentUserId} onClick={() => openReset(u)}>
                             <KeyRound className="size-4" />
                           </Button>
                         </TooltipTrigger>
-                        <TooltipContent>重置账号密码（影响所有身份）</TooltipContent>
-                      </Tooltip>
-                      <Tooltip>
+                        <TooltipContent>{u.id === currentUserId ? "修改本人密码请使用个人中心" : "重置账号密码（影响所有身份）"}</TooltipContent>
+                      </Tooltip>}
+                      {canManageAccount && <Tooltip>
                         <TooltipTrigger asChild>
-                          <Button variant="ghost" size="icon" className="size-8" aria-label="编辑" onClick={() => openEdit(u)}>
+                          <Button variant="ghost" size="icon" className="size-8" aria-label="编辑账号" disabled={operation.blocked} onClick={() => openEdit(u)}>
                             <Pencil className="size-4" />
                           </Button>
                         </TooltipTrigger>
                         <TooltipContent>编辑</TooltipContent>
-                      </Tooltip>
-                      <Tooltip>
+                      </Tooltip>}
+                      {canManageAccount && <Tooltip>
                         <TooltipTrigger asChild>
                           <Button
                             variant="ghost"
                             size="icon"
                             className="size-8 text-destructive hover:text-destructive"
-                            aria-label="删除"
+                            aria-label="退役账号"
+                            disabled={operation.blocked || u.id === currentUserId}
                             onClick={() => setDeleting(u)}
                           >
                             <Trash2 className="size-4" />
                           </Button>
                         </TooltipTrigger>
-                        <TooltipContent>删除账号（影响所有身份）</TooltipContent>
-                      </Tooltip>
+                        <TooltipContent>退役账号（影响所有身份）</TooltipContent>
+                      </Tooltip>}
                       </>}
                     </div>
                   </TableCell>
@@ -845,7 +833,7 @@ export function UserDirectory({ memberType, informationOnly = false }: { memberT
             <Button variant="outline" onClick={() => setDialogOpen(false)} disabled={saveMutation.isPending}>
               取消
             </Button>
-            <Button type="submit" form="user-form" disabled={saveMutation.isPending}>
+            <Button type="submit" form="user-form" disabled={saveMutation.isPending || operation.blocked || !canManageAccount}>
               {saveMutation.isPending && <Loader2 className="size-4 animate-spin" />}
               {editing ? "保存更改" : "创建"}
             </Button>
@@ -859,22 +847,22 @@ export function UserDirectory({ memberType, informationOnly = false }: { memberT
           <DialogHeader>
             <DialogTitle>重置密码</DialogTitle>
             <DialogDescription>
-              {resetting ? `已为「${resetting.realName || resetting.username}」生成一次性新密码` : ""}
+              {resetting ? `重置「${resetting.realName || resetting.username}」的全局登录密码` : ""}
             </DialogDescription>
           </DialogHeader>
-          {resetMutation.isPending || !newPassword ? (
+          {resetMutation.isPending || operation.state.phase === "recovering" ? (
             <div className="flex items-center justify-center gap-2 py-8 text-sm text-muted-foreground">
               <Loader2 className="size-4 animate-spin" />
               正在重置...
             </div>
-          ) : (
+          ) : resetConfirmed && newPassword ? (
             <div className="space-y-3">
               <div className="rounded-lg border bg-muted/50 p-3">
                 <code className="block break-all font-mono text-lg tracking-wider">{newPassword}</code>
               </div>
               <div className="flex items-center justify-between">
                 <CopyButton text={newPassword} label="复制新密码" />
-                <Button variant="outline" size="sm" onClick={() => openReset(resetting!)}>
+                <Button variant="outline" size="sm" disabled={operation.blocked} onClick={() => openReset(resetting!)}>
                   <RefreshCw className="size-3.5" />
                   重新生成
                 </Button>
@@ -884,58 +872,30 @@ export function UserDirectory({ memberType, informationOnly = false }: { memberT
                 请立即复制并妥善转达给用户,关闭后不再展示。
               </p>
             </div>
-          )}
+          ) : <div role="alert" className="space-y-3 rounded-lg border border-amber-500/30 bg-amber-500/5 p-4"><p className="text-sm font-medium">{operation.state.phase === "unknown" ? "重置结果待确认" : "密码重置未完成"}</p><p className="break-words text-sm text-muted-foreground">{operation.state.message || resetMutation.error?.message || "请重新核验账号后重试"}</p>{operation.state.phase === "unknown" ? operation.state.operationId ? <Button variant="outline" size="sm" onClick={() => void operation.recover().catch(() => undefined)}>查询并恢复原操作</Button> : <p className="text-xs text-muted-foreground">未收到操作编号，请联系平台管理员核对原操作。确认前不会再次重置。</p> : <Button variant="outline" size="sm" disabled={!canResetPassword} onClick={() => resetting && openReset(resetting)}>重新发起重置</Button>}</div>}
           <DialogFooter>
-            <Button onClick={() => (setResetting(null), setNewPassword(null))}>完成</Button>
+            <Button disabled={resetMutation.isPending || operation.state.phase === "recovering"} onClick={() => (setResetting(null), setNewPassword(null), setResetConfirmed(false))}>{resetConfirmed ? "完成" : "关闭"}</Button>
           </DialogFooter>
         </DialogContent>
       </Dialog>
 
-      {/* 成员关系 */}
-      {membershipUser && <MembershipDialog key={membershipUser.id} user={membershipUser} onClose={() => setMembershipUser(null)} allOrgTree={allOrgTree} onSaved={invalidate} />}
-
-      {/* 分配角色 */}
-      {rolesUser && <RoleAssignDialog key={rolesUser.id} user={rolesUser} onClose={() => setRolesUser(null)} onSaved={invalidate} />}
-
-      {/* 用户详情抽屉 */}
-      {!informationOnly && <UserDetailDrawer
-        user={memberType === "EMPLOYEE" && detailUser && employeeMemberships(detailUser, true).length > 0 ? detailUser : null}
-        onOpenChange={(o) => !o && setDetailUser(null)}
-        onEdit={(u) => {
-          setDetailUser(null)
-          openEdit(u)
-        }}
-        onMemberships={(u) => {
-          setDetailUser(null)
-          setMembershipUser(u)
-        }}
-        onRoles={(u) => {
-          setDetailUser(null)
-          if (employeeMemberships(u, true).length > 0) setRolesUser(u)
-        }}
-        onResetPassword={(u) => {
-          setDetailUser(null)
-          openReset(u)
-        }}
-      />}
-      <Dialog open={!!detailUser && (informationOnly || memberType !== "EMPLOYEE" || employeeMemberships(detailUser, true).length === 0)} onOpenChange={open => !open && setDetailUser(null)}>
+      <Dialog open={!!detailUser} onOpenChange={open => !open && setDetailUser(null)}>
         <DialogContent>
           <DialogHeader><DialogTitle>用户信息 · {detailUser?.realName || detailUser?.username}</DialogTitle><DialogDescription>查看{memberType === "EMPLOYEE" ? "员工" : "客户"}的账号资料与所属组织。</DialogDescription></DialogHeader>
           <div className="space-y-3 text-sm"><p>姓名：{detailUser?.realName || "—"}</p><p>用户名：{detailUser?.username}</p><p>邮箱：{detailUser?.email || "—"}</p><p>电话：{detailUser?.phone || "—"}</p><p>所属组织：{detailUser?.memberships.map(member => member.organizationName).join("、") || "—"}</p><p>账号状态：{detailUser?.status === "ENABLED" ? "已启用" : "已禁用"}</p></div>
-          <DialogFooter><Button variant="outline" onClick={() => setDetailUser(null)}>关闭</Button>{!informationOnly && <Button onClick={() => { const user = detailUser; setDetailUser(null); if (user) openEdit(user) }}>编辑账号</Button>}</DialogFooter>
+          <DialogFooter><Button variant="outline" onClick={() => setDetailUser(null)}>关闭</Button>{!informationOnly && canManageAccount && <Button disabled={operation.blocked} onClick={() => { const user = detailUser; setDetailUser(null); if (user) openEdit(user) }}>编辑账号</Button>}</DialogFooter>
         </DialogContent>
       </Dialog>
 
       <ConfirmDialog
         open={!!deleting}
         onOpenChange={(o) => !o && setDeleting(null)}
-        title={`删除用户「${(deleting?.realName || deleting?.username) ?? ""}」?`}
-        description="将删除该账号及其成员关系与角色分配,此操作不可撤销。"
+        title={`退役账号「${(deleting?.realName || deleting?.username) ?? ""}」?`}
+        description="将退役全局账号，并处理其全部员工、客户成员关系与角色分配。"
         loading={deleteMutation.isPending}
-        onConfirm={() => deleting && deleteMutation.mutate(deleting.id)}
+        onConfirm={() => deleting && !operation.blocked && deleteMutation.mutate(deleting.id)}
       />
 
-      {bindingOpen && <MembershipActionDialog action={{kind:"create",memberType}} namespace={namespace} capabilities={capabilities} organizations={allOrgTree} onClose={() => setBindingOpen(false)} onSaved={() => { invalidate(); void queryClient.invalidateQueries({queryKey:["memberships"]}) }} />}
 
       {/* 批量启用/禁用二次确认(文案随动作切换, 禁用强调不可登录但可随时重新启用) */}
       <ConfirmDialog
@@ -962,7 +922,7 @@ export function UserDirectory({ memberType, informationOnly = false }: { memberT
         confirmText={batchConfirm === "DISABLED" ? "批量禁用" : "批量启用"}
         loading={batchStatusMutation.isPending}
         onConfirm={() =>
-          batchConfirm && batchStatusMutation.mutate({ ids: [...selected], status: batchConfirm })
+          batchConfirm && !operation.blocked && batchStatusMutation.mutate({ ids: [...selected], status: batchConfirm })
         }
       />
     </div>
@@ -985,22 +945,25 @@ function MembershipDialog({
 }: {
   user: UserRecord | null
   onClose: () => void
-  allOrgTree: { id: string; name: string; code?: string; children?: OrgNode[] }[]
+  allOrgTree: PickerNode[]
   onSaved: () => void
 }) {
   const queryClient = useQueryClient()
+  const namespace = useAuthStore(state => state.contextKey)
   const [rows, setRows] = React.useState<MembershipRow[]>([])
   const [saving, setSaving] = React.useState(false)
   const [initialized, setInitialized] = React.useState(false)
 
   const query = useQuery({
-    queryKey: ["user-memberships", user?.id],
+    queryKey: ["user-memberships", namespace, user?.id],
     queryFn: async () => {
       const rows = asArray<{ organizationId: string; tenantId: string; departmentId: string | null; position: string; memberType: string }>(await usersApi.memberships(user!.id))
       if (rows.some(row => row.memberType !== "EMPLOYEE")) throw new Error("员工批量关系响应包含未确认的身份，请重新读取")
+      const allowed = new Set(flattenPicker(allOrgTree).map(organization => organization.id))
+      if (rows.some(row => !allowed.has(row.organizationId))) throw new Error("员工组织范围已变化，请刷新列表后重试")
       return rows
     },
-    enabled: !!user,
+    enabled: !!namespace && !!user,
     retry: 1,
   })
 
@@ -1010,12 +973,6 @@ function MembershipDialog({
       setInitialized(true)
     }
   }, [initialized, query.isSuccess, query.isFetching, query.data])
-
-  const findOrgName = (id: string | null): string => {
-    if (!id) return "—"
-    const flat = flattenPicker(allOrgTree as never)
-    return flat.find((n) => n.id === id)?.name ?? id.slice(0, 8)
-  }
 
   const updateRow = (i: number, patch: Partial<MembershipRow>) => {
     setRows((rs) => rs.map((r, idx) => (idx === i ? { ...r, ...patch } : r)))
@@ -1036,7 +993,7 @@ function MembershipDialog({
       )
       toast.success("成员关系已保存")
       onSaved()
-      queryClient.invalidateQueries({ queryKey: ["user-memberships", user.id] })
+      queryClient.invalidateQueries({ queryKey: ["user-memberships", namespace, user.id] })
       queryClient.invalidateQueries({ queryKey: ["profile"] })
       queryClient.invalidateQueries({ queryKey: ["permissions"] })
       queryClient.invalidateQueries({ queryKey: ["auth-menus"] })
@@ -1112,14 +1069,15 @@ function MembershipRowEditor({
 }: {
   index: number
   row: MembershipRow
-  allOrgTree: { id: string; name: string; code?: string; children?: OrgNode[] }[]
+  allOrgTree: PickerNode[]
   onChange: (patch: Partial<MembershipRow>) => void
   onRemove: () => void
 }) {
+  const namespace = useAuthStore(state => state.contextKey)
   const deptQuery = useQuery({
-    queryKey: ["dept-tree", row.organizationId],
-    queryFn: async () => asArray<DeptNode>(await departmentsApi.tree(row.organizationId)),
-    enabled: !!row.organizationId,
+    queryKey: ["dept-tree", "member-assignment", namespace, row.organizationId],
+    queryFn: async ({ signal }) => asArray<DeptNode>(await departmentsApi.tree(row.organizationId, signal, "member-assignment")),
+    enabled: !!namespace && !!row.organizationId,
     staleTime: 30_000,
     retry: 1,
   })
@@ -1130,7 +1088,7 @@ function MembershipRowEditor({
         <EntityTreePicker
           nodes={allOrgTree as never}
           value={row.organizationId || null}
-          onSelect={(id) => onChange({ organizationId: id ?? "", departmentId: null })}
+          onSelect={(id) => onChange({ organizationId: id ?? "", departmentId: null, position: "" })}
           placeholder="选择组织"
           allowClear={false}
           icon={<Shield className="size-4 shrink-0 text-muted-foreground" />}
@@ -1140,15 +1098,11 @@ function MembershipRowEditor({
           value={row.departmentId}
           onSelect={(id) => onChange({ departmentId: id })}
           placeholder={row.organizationId ? "选择部门(可空)" : "请先选组织"}
-          disabled={!row.organizationId}
+          disabled={!row.organizationId || !deptQuery.isSuccess}
           icon={<Users className="size-4 shrink-0 text-muted-foreground" />}
         />
-        <Input
-          value={row.position}
-          onChange={(e) => onChange({ position: e.target.value })}
-          placeholder="职位,如:数据分析师"
-          className="sm:col-span-2"
-        />
+        {deptQuery.isError && <p role="alert" className="text-xs text-destructive sm:col-span-2">部门加载失败，请重新读取当前组织。</p>}
+        <div className="sm:col-span-2"><PositionSelect organizationId={row.organizationId} value={row.position} onChange={position => onChange({ position })} /></div>
       </div>
       <Button variant="ghost" size="icon" className="size-8 shrink-0 text-destructive hover:text-destructive" aria-label="删除此行" onClick={onRemove}>
         <Trash2 className="size-4" />

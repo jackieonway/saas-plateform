@@ -8,6 +8,7 @@ function roleFixture(search = 'tenantId=tenant-b&organizationId=org-b') {
   const flatten = nodes => nodes.flatMap(node => [node, ...flatten(node.children ?? [])])
   const f = componentFixture('src/pages/system/roles/RolesPage.tsx', ['RolesPage'], {
     'react-router-dom': { useSearchParams: () => [params] },
+    '@/hooks/use-auth-data': { usePermissionsQuery: () => success({ permissions: ['system:role:assign', 'system:user'] }) },
     'react-hook-form': { useForm: () => ({ reset: value => resets.push(value), control: {}, handleSubmit: callback => callback }) },
     '@/lib/form': { zResolver: () => undefined },
     '@/lib/format': { useDebounced: value => value },

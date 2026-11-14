@@ -18,6 +18,10 @@ cargo run --locked --bin platform-migrate
 
 [全新安装](docs/fresh-installation.md)说明四个库的边界和初始化顺序。初次安装可执行 `cargo run --locked --bin platform-bootstrap` 一次完成当前结构及平台基础数据初始化：创建一个平台租户、根组织和超管，补齐员工身份、角色及基础菜单授权。`DATABASE_URL`、`BOOTSTRAP_ADMIN_PASSWORD` 必须明确提供，用户名 `BOOTSTRAP_ADMIN_USERNAME` 默认 `admin`；重复执行保留原有账号和密码。[开发指南](docs/development.md)说明 SSO、RP、TLS、配置和运行命令。
 
+已有当前基线数据库出现员工/客户菜单权限与源码不一致时，使用数据库管理连接显式设置 `DATABASE_URL` 后执行 `cargo run --locked --bin platform-sync-menus`。该命令校正员工/客户入口及独立操作按钮、删除已撤下的镜像部署/ZIP 分发按钮，并补齐平台根内置超管授权；重复执行幂等。普通角色和子组织的新增权限仍在授权页面配置，具体规则见[组织层级与授权委派](docs/organization-and-delegation.md)。
+
+当前 `0001` 同时建立组织级 `positions` 岗位目录。“组织机构 → 岗位管理”使用 `system:position` 权限，员工新增及部门岗位通过已启用岗位选择分配，服务端验证岗位归属；目录同步命令也可补齐当前基线中的岗位菜单。增加岗位表后，旧预览库需按全新安装流程建立新库，不能改写已有 SQLx checksum。
+
 ## 开发与检查
 
 ```sh

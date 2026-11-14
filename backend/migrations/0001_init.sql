@@ -1093,6 +1093,20 @@ CREATE TABLE public.departments (
     CONSTRAINT uuid_v7_parent_id CHECK (public.is_uuid_v7(parent_id))
 );
 
+CREATE TABLE public.positions (
+    id uuid PRIMARY KEY CHECK (public.is_uuid_v7(id)),
+    organization_id uuid NOT NULL CHECK (public.is_uuid_v7(organization_id)),
+    name character varying(50) NOT NULL CHECK (name = btrim(name) AND length(name) > 0),
+    code character varying(32) NOT NULL CHECK (code ~ '^[A-Za-z0-9_-]+$'),
+    description character varying(255) NOT NULL DEFAULT '',
+    sort_order integer NOT NULL DEFAULT 0 CHECK (sort_order BETWEEN 0 AND 9999),
+    status character varying(20) NOT NULL DEFAULT 'ENABLED' CHECK (status IN ('ENABLED','DISABLED')),
+    created_at timestamptz NOT NULL DEFAULT now(),
+    updated_at timestamptz NOT NULL DEFAULT now(),
+    UNIQUE (organization_id, name),
+    UNIQUE (organization_id, code)
+);
+
 CREATE TABLE public.identity_account_command_receipts (
     operation_id uuid NOT NULL,
     service_id uuid NOT NULL,
@@ -2637,6 +2651,8 @@ CREATE INDEX idx_departments_parent ON public.departments USING btree (parent_id
 
 CREATE INDEX idx_membership_data_grants_context ON public.membership_data_grants USING btree (membership_id, application_id);
 
+CREATE INDEX idx_memberships_org_position ON public.memberships (organization_id, "position") WHERE member_type='EMPLOYEE';
+
 CREATE INDEX idx_memberships_org ON public.memberships USING btree (organization_id);
 
 CREATE INDEX idx_memberships_user ON public.memberships USING btree (user_id);
@@ -2803,6 +2819,9 @@ ALTER TABLE ONLY public.console_login_flows
 
 ALTER TABLE ONLY public.departments
     ADD CONSTRAINT departments_organization_id_fkey FOREIGN KEY (organization_id) REFERENCES public.organizations(id) ON DELETE CASCADE;
+
+ALTER TABLE ONLY public.positions
+    ADD CONSTRAINT positions_organization_id_fkey FOREIGN KEY (organization_id) REFERENCES public.organizations(id) ON DELETE CASCADE;
 
 ALTER TABLE ONLY public.departments
     ADD CONSTRAINT departments_parent_id_fkey FOREIGN KEY (parent_id) REFERENCES public.departments(id) ON DELETE CASCADE;

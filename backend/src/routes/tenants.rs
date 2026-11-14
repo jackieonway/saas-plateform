@@ -51,7 +51,11 @@ async fn options(
         "system:organization",
         "system:department",
         "system:user",
+        "system:user:write",
+        "system:customer",
+        "system:customer:write",
         "system:role",
+        "system:role:assign",
         "system:authorization",
         "system:audit",
     ]
@@ -386,6 +390,9 @@ async fn persist_tenant_creation(
     let name = body.name.trim().to_owned();
     let contact = &body.contact;
     let mut tx = state.pool.begin().await?;
+    if !contact.is_empty() {
+        onboarding::require_managed_administrator_authority(&mut tx, user).await?;
+    }
     if let Some(remote) = remote.as_ref() {
         onboarding::lock_operation_in_tx(&mut tx, remote).await?;
         let scope = onboarding::require_remote_authority_in_tx(&mut tx, user, &tenant_creation_requirements()).await?;
@@ -425,7 +432,7 @@ async fn persist_tenant_creation(
         .bind(root_organization_type(&body.tenant_type))
         .bind(&contact.contact_name).bind(&contact.contact_phone).bind(&contact.contact_email)
         .bind(root_id).fetch_one(&mut *tx).await?;
-    onboarding::initialize_tenant(&mut tx, row.id, root_id).await?;
+    onboarding::initialize_tenant(&mut tx, row.id, root_id, user).await?;
     let administrator = if let Some(remote) = remote.as_mut() {
         if let Some(account) = remote.account.take() {
             Some(onboarding::attach_contact_administrator(&mut tx, &state.config, row.id, root_id, "tenant_admin", account).await?)
@@ -466,6 +473,9 @@ async fn persist_tenant_creation(
         },
     )
     .await?;
+    if !contact.is_empty() {
+        onboarding::require_managed_administrator_authority(&mut tx, user).await?;
+    }
     onboarding::complete_operation_in_tx(&mut tx, operation).await?;
     tx.commit().await?;
     state.invalidate_perm_cache();
@@ -991,7 +1001,7 @@ async fn get_authorizations(
          EXISTS(SELECT 1 FROM tenant_applications ta WHERE ta.tenant_id = $1 AND ta.application_id = a.id) AS authorized, \
          (SELECT count(*) FROM menus m WHERE m.application_id = a.id) AS menu_count, \
          (SELECT count(*) FROM tenant_menus tm JOIN menus m ON m.id = tm.menu_id WHERE tm.tenant_id = $1 AND m.application_id = a.id) AS authorized_menu_count \
-         FROM applications a ORDER BY a.sort_order, a.created_at",
+         FROM applications a WHERE a.status='ENABLED' ORDER BY a.sort_order, a.created_at",
     )
     .bind(tenant_id)
     .fetch_all(&state.pool)
@@ -1003,7 +1013,7 @@ async fn get_authorizations(
             "SELECT m.id, m.parent_id, m.type, m.title, COALESCE(m.path,'') AS path, COALESCE(m.icon,'') AS icon, \
              COALESCE(m.permission,'') AS permission, m.link_url, m.link_target, m.sort_order, m.visible, \
              EXISTS(SELECT 1 FROM tenant_menus tm WHERE tm.tenant_id = $1 AND tm.menu_id = m.id) AS authorized \
-             FROM menus m WHERE m.application_id = $2 ORDER BY m.sort_order, m.created_at",
+             FROM menus m WHERE m.application_id = $2 AND m.status='ENABLED' ORDER BY m.sort_order, m.created_at",
         )
         .bind(tenant_id)
         .bind(app.id)
@@ -1014,10 +1024,24 @@ async fn get_authorizations(
             Value::Array(rows.iter().map(menu_flat_json).collect()),
         );
     }
-    Ok(Json(json!({
-        "applications": apps.iter().map(app_auth_json).collect::<Vec<_>>(),
-        "menus": Value::Object(menus_map),
-    })))
+    let platform: bool = sqlx::query_scalar("SELECT is_platform FROM tenants WHERE id=$1")
+        .bind(tenant_id)
+        .fetch_one(&state.pool)
+        .await?;
+    let mut tx = state.pool.begin().await?;
+    let delegated = crate::grant_policy::delegable_menu_ids_in_tx(&mut tx, &user).await?;
+    let delegated_applications =
+        crate::grant_policy::delegable_application_ids_in_tx(&mut tx, &user).await?;
+    tx.commit().await?;
+    Ok(Json(crate::grant_policy::filter_tenant_options(
+        json!({
+            "applications": apps.iter().map(app_auth_json).collect::<Vec<_>>(),
+            "menus": Value::Object(menus_map),
+        }),
+        platform,
+        &delegated,
+        &delegated_applications,
+    )))
 }
 
 #[derive(Deserialize)]
@@ -1110,6 +1134,21 @@ async fn put_authorizations(
 
     let mut tx = state.pool.begin().await?;
     let before = tenant_authorization_summary(tenant_audit_snapshot(&mut tx, tenant_id).await?);
+    let granted_applications: Vec<Uuid> = app_ids
+        .iter()
+        .zip(&app_authed)
+        .filter(|(_, authorized)| **authorized)
+        .map(|(id, _)| *id)
+        .collect();
+    crate::grant_policy::ensure_applications_delegable_in_tx(&mut tx, &user, &granted_applications)
+        .await?;
+    let granted: Vec<Uuid> = menu_ids
+        .iter()
+        .zip(&menu_authed)
+        .filter(|(_, authorized)| **authorized)
+        .map(|(id, _)| *id)
+        .collect();
+    crate::grant_policy::validate_tenant_grants_in_tx(&mut tx, &user, tenant_id, &granted).await?;
     for (app, authorized) in app_ids.iter().zip(app_authed.iter()) {
         if *authorized {
             sqlx::query("INSERT INTO tenant_applications (tenant_id, application_id) VALUES ($1, $2) ON CONFLICT DO NOTHING")
@@ -1219,7 +1258,11 @@ async fn put_authorizations(
     .bind(tenant_id)
     .execute(&mut *tx)
     .await?;
+    crate::grant_policy::reconcile_tenant_in_tx(&mut tx, tenant_id).await?;
     onboarding::sync_tenant_admin(&mut tx, tenant_id).await?;
+    crate::grant_policy::ensure_applications_delegable_in_tx(&mut tx, &user, &granted_applications)
+        .await?;
+    crate::grant_policy::validate_tenant_grants_in_tx(&mut tx, &user, tenant_id, &granted).await?;
     let ip = audit::client_ip(&headers);
     let ua = audit::ua_of(&headers);
     let after = tenant_authorization_summary(tenant_audit_snapshot(&mut tx, tenant_id).await?);
@@ -1254,10 +1297,13 @@ async fn initialize_administrator(
     RequirePermission("system:tenant")
         .check(&state, &user)
         .await?;
-    RequirePermission("system:user")
+    RequirePermission("system:user:write")
         .check(&state, &user)
         .await?;
     RequirePermission("system:role")
+        .check(&state, &user)
+        .await?;
+    RequirePermission("system:role:assign")
         .check(&state, &user)
         .await?;
     let id: Uuid = id
@@ -1295,7 +1341,10 @@ async fn initialize_administrator(
     .normalized();
     let administrator = onboarding::initialize_existing_administrator(
         &mut tx,
-        (&state.config, state.accounts.as_ref()),
+        onboarding::AdministratorAuthority {
+            actor: &user,
+            passwords: (&state.config, state.accounts.as_ref()),
+        },
         tenant_id,
         org_id,
         &contact,
@@ -1447,6 +1496,19 @@ async fn persist_tenant_initialization(
             .account
             .take()
             .ok_or_else(|| AppError::bad_request("联系人信息不完整"))?;
+        let administrator_role: Uuid = sqlx::query_scalar(
+            "SELECT id FROM roles WHERE organization_id=$1 AND code='tenant_admin'",
+        )
+        .bind(org_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        crate::membership_lifecycle::access::require_role_assignment_in_tx(
+            &mut tx,
+            user,
+            account.user_id,
+            &[administrator_role],
+        )
+        .await?;
         let administrator = onboarding::attach_contact_administrator(
             &mut tx,
             &state.config,

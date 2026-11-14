@@ -60,6 +60,7 @@ import { useSyncedKeyword } from "@/hooks/use-synced-keyword"
 import { usePageRecovery } from "@/hooks/use-page-recovery"
 import { useTableDensity, DENSITY_BODY_CLASS } from "@/hooks/use-table-density"
 import { useColumnVisibility, type ColumnDef } from "@/hooks/use-column-visibility"
+import { usePermissionsQuery } from "@/hooks/use-auth-data"
 import { rolesApi } from "@/api/roles"
 import { tenantsApi } from "@/api/tenants"
 import { organizationsApi } from "@/api/organizations"
@@ -70,6 +71,7 @@ import { buildTree, type TreeNode } from "@/lib/tree"
 import { formatDateTime, useDebounced } from "@/lib/format"
 import { toast } from "sonner"
 import { cn } from "@/lib/utils"
+import { assertAuthorizationWritable, refreshAuthorizationViews, roleMenuOptions } from "@/lib/authorization-editor-policy"
 import type {
   AuthorizationMenu,
   OrgNode,
@@ -104,6 +106,10 @@ const ROLE_COLUMNS: ColumnDef[] = [
 
 export default function RolesPage() {
   const queryClient = useQueryClient()
+  const permissionsQuery = usePermissionsQuery()
+  const canManageMembers = permissionsQuery.isSuccess &&
+    permissionsQuery.data.permissions.includes("system:role:assign") &&
+    permissionsQuery.data.permissions.includes("system:user")
   const [params] = useSearchParams()
   const requestedTenantId = params.get("tenantId")
   const requestedOrganizationId = params.get("organizationId")
@@ -161,7 +167,7 @@ export default function RolesPage() {
   }, [debounced, tenantId, orgFilter, size])
   usePageRecovery(page, size, listQuery, setPage)
 
-  const invalidate = () => queryClient.invalidateQueries({ queryKey: ["roles"] })
+  const invalidate = () => refreshAuthorizationViews(queryClient)
 
   /* ---- 新建 / 编辑 ---- */
   const [dialogOpen, setDialogOpen] = React.useState(false)
@@ -393,14 +399,14 @@ export default function RolesPage() {
                         </TooltipTrigger>
                         <TooltipContent>{r.builtIn && ["tenant_admin", "org_admin"].includes(r.code) ? "默认角色菜单随授权自动同步" : "菜单权限"}</TooltipContent>
                       </Tooltip>
-                      <Tooltip>
+                      {canManageMembers && <Tooltip>
                         <TooltipTrigger asChild>
                           <Button variant="ghost" size="icon" className="size-8" aria-label="成员管理" onClick={() => setUsersRole(r)}>
                             <Users className="size-4" />
                           </Button>
                         </TooltipTrigger>
                         <TooltipContent>成员管理</TooltipContent>
-                      </Tooltip>
+                      </Tooltip>}
                       <Tooltip>
                         <TooltipTrigger asChild>
                           <Button
@@ -538,7 +544,7 @@ export default function RolesPage() {
 
       {/* 菜单权限 / 成员 */}
       {menusRole && <RoleMenusDialog key={menusRole.id} role={menusRole} onClose={() => setMenusRole(null)} onSaved={invalidate} />}
-      {usersRole && <RoleUsersDialog key={usersRole.id} role={usersRole} onClose={() => setUsersRole(null)} onSaved={invalidate} />}
+      {usersRole && canManageMembers && <RoleUsersDialog key={usersRole.id} role={usersRole} onClose={() => setUsersRole(null)} onSaved={invalidate} />}
 
       <ConfirmDialog
         open={!!deleting}
@@ -573,10 +579,10 @@ function RoleMenusDialog({
   const [initial, setInitial] = React.useState<Set<string>>(new Set())
   const [initialized, setInitialized] = React.useState(false)
 
-  // 组织授权范围(应用 + 菜单)
+  // 角色候选只需要角色管理权限，不借用组织上限管理接口。
   const authQuery = useQuery({
-    queryKey: ["authorizations", "org", role?.organizationId],
-    queryFn: () => organizationsApi.authorizations(role!.organizationId),
+    queryKey: ["role-menu-options", role?.id],
+    queryFn: () => rolesApi.menuOptions(role!.id),
     enabled: !!role,
     staleTime: 30_000,
     retry: 1,
@@ -589,6 +595,7 @@ function RoleMenusDialog({
     staleTime: 30_000,
     retry: 1,
   })
+  const data = React.useMemo(() => roleMenuOptions(authQuery.data), [authQuery.data])
 
   React.useEffect(() => {
     if (!initialized && roleMenusQuery.isSuccess && roleMenusQuery.data?.menuIds) {
@@ -599,22 +606,23 @@ function RoleMenusDialog({
   }, [initialized, roleMenusQuery.isSuccess, roleMenusQuery.data])
 
   React.useEffect(() => {
-    if (authQuery.data) {
-      const first = authQuery.data.applications.find((a) => a.authorized) ?? authQuery.data.applications[0]
-      setSelectedAppId((prev) => (prev && authQuery.data?.applications.some((a) => a.id === prev) ? prev : first?.id ?? null))
+    if (data) {
+      const first = data.applications[0]
+      setSelectedAppId((prev) => (prev && data.applications.some((a) => a.id === prev) ? prev : first?.id ?? null))
     }
-  }, [authQuery.data])
+  }, [data])
 
-  const ready = initialized && authQuery.isSuccess && roleMenusQuery.isSuccess
+  const ready = initialized && authQuery.isSuccess && roleMenusQuery.isSuccess && data?.canManage === true
   const saveMutation = useMutation({
     mutationFn: () => {
       if (!role || !ready) throw new Error("请先成功加载当前角色的菜单权限")
+      assertAuthorizationWritable(data)
       return rolesApi.saveMenus(role.id, [...checked])
     },
-    onSuccess: () => {
+    onSuccess: async () => {
       toast.success("菜单权限已保存")
       onSaved()
-      queryClient.invalidateQueries({ queryKey: ["role-menus", role?.id] })
+      await refreshAuthorizationViews(queryClient)
       onClose()
     },
     onError: (e: Error) => toast.error(e.message || "保存失败"),
@@ -622,7 +630,6 @@ function RoleMenusDialog({
 
   const appTrees = React.useMemo(() => {
     const map = new Map<string, TreeCheckNode[]>()
-    const data = authQuery.data
     if (!data) return map
     const convert = (nodes: TreeNode<AuthorizationMenu>[]): TreeCheckNode[] =>
       nodes.map((t) => ({
@@ -637,17 +644,18 @@ function RoleMenusDialog({
       }))
     for (const app of data.applications) {
       // 范围 = 组织已授权菜单(authorized=true 的才可选)
-      const flat = (data.menus[app.id] ?? []).filter((m) => m.authorized)
+      const flat = data.menus[app.id] ?? []
       map.set(app.id, convert(buildTree(flat)))
     }
     return map
-  }, [authQuery.data])
+  }, [data])
 
   if (!role) return null
 
-  const data = authQuery.data
   const selectedApp = data?.applications.find((a) => a.id === selectedAppId) ?? null
   const dirty = checked.size !== initial.size || [...checked].some((id) => !initial.has(id))
+  const assignableIds = new Set(Object.values(data?.menus ?? {}).flat().map(menu => menu.id))
+  const preservedCount = [...checked].filter(id => !assignableIds.has(id)).length
 
   return (
     <Dialog open={!!role} onOpenChange={(o) => !o && onClose()}>
@@ -655,9 +663,12 @@ function RoleMenusDialog({
         <DialogHeader>
           <DialogTitle>菜单权限 · {role.name}</DialogTitle>
           <DialogDescription>
-            可分配范围为「{role.organizationName}」的组织授权;保存后立即对拥有该角色的用户生效
+            仅展示「{role.organizationName}」已获授且您可委派的功能；保存后对拥有该角色的用户生效
           </DialogDescription>
         </DialogHeader>
+
+        {data?.canManage === false && <p role="status" className="rounded-lg border bg-muted/30 p-3 text-sm text-muted-foreground">{data.readOnlyReason || "该角色的权限由上级管理员维护"}</p>}
+        {data && preservedCount > 0 && <p className="text-xs text-muted-foreground">另有 {preservedCount} 项已授权限由上级维护，本次保存保持不变。</p>}
 
         {authQuery.isLoading || roleMenusQuery.isLoading ? (
           <div className="grid gap-4 sm:grid-cols-[240px_1fr]">
@@ -680,8 +691,8 @@ function RoleMenusDialog({
         ) : !data || data.applications.length === 0 ? (
           <EmptyState
             className="py-10"
-            title="该组织暂无已授权应用"
-            description="请先在「授权管理」为该组织开启应用授权"
+            title="暂无可分配的已授权应用"
+            description="候选需同时满足组织授权和您的可委派范围，请联系上级管理员"
           />
         ) : (
           <div className="grid gap-4 sm:grid-cols-[240px_1fr]">
@@ -727,6 +738,7 @@ function RoleMenusDialog({
                     nodes={appTrees.get(selectedAppId) ?? []}
                     checked={checked}
                     onSet={setChecked}
+                    disabled={!ready || saveMutation.isPending}
                   />
                 )}
               </div>
@@ -738,8 +750,10 @@ function RoleMenusDialog({
                     <TreeCheck
                       nodes={appTrees.get(selectedAppId!) ?? []}
                       checked={checked}
+                      disabled={!ready || saveMutation.isPending}
                       onToggle={(ids, v) =>
                         setChecked((prev) => {
+                          if (!ready || saveMutation.isPending) return prev
                           const next = new Set(prev)
                           for (const id of ids) {
                             if (v) next.add(id)
@@ -799,7 +813,7 @@ function RoleUsersDialog({
   const usersQuery = useQuery({
     queryKey: ["users", "role-org", role?.organizationId, keyword],
     queryFn: async () =>
-      asPage<UserRecord>(await usersApi.list({ organizationId: role!.organizationId, keyword, page: 1, size: 200 })).records,
+      asPage<UserRecord>(await usersApi.list({ organizationId: role!.organizationId, memberType: "EMPLOYEE", keyword, page: 1, size: 200 })).records,
     enabled: !!role,
     staleTime: 30_000,
     retry: 1,
@@ -818,10 +832,10 @@ function RoleUsersDialog({
       if (!role || !ready) throw new Error("请先成功加载当前角色及组织成员")
       return rolesApi.saveUsers(role.id, [...checked])
     },
-    onSuccess: () => {
+    onSuccess: async () => {
       toast.success("角色成员已保存")
       onSaved()
-      queryClient.invalidateQueries({ queryKey: ["role-users", role?.id] })
+      await refreshAuthorizationViews(queryClient)
       onClose()
     },
     onError: (e: Error) => toast.error(e.message || "保存失败"),

@@ -12,6 +12,7 @@ use uuid::Uuid;
 
 use crate::error::AppError;
 use crate::extractors::{ApiJson, CurrentUser, RequirePermission};
+use crate::organization_rules;
 use crate::routes::contact::{Contact, ContactUpdate};
 use crate::routes::onboarding;
 use crate::routes::tenants::validate_coordinates;
@@ -28,6 +29,10 @@ pub fn routes() -> Router<AppState> {
         .route("/api/organizations", post(create))
         .route("/api/organizations/{id}", put(update).delete(delete))
         .route("/api/organizations/{id}/status", put(update_status))
+        .route(
+            "/api/organizations/{id}/deletion-preview",
+            get(deletion_preview),
+        )
         .route(
             "/api/organizations/{id}/initialize-administrator",
             post(initialize_administrator),
@@ -178,6 +183,7 @@ fn org_authorization_summary(snapshot: Value) -> Value {
 fn org_json(r: &OrgRow) -> Value {
     json!({
         "id": r.id, "tenantId": r.tenant_id, "parentId": r.parent_id, "name": r.name, "code": r.code,
+        "isRoot": r.parent_id.is_none(),
         "organizationType": r.organization_type,
         "contactName": r.contact_name, "contactPhone": r.contact_phone, "contactEmail": r.contact_email,
         "sortOrder": r.sort_order, "description": r.description, "status": r.status,
@@ -186,6 +192,102 @@ fn org_json(r: &OrgRow) -> Value {
         "township": r.township, "village": r.village, "address": r.address,
         "longitude": r.longitude, "latitude": r.latitude,
     })
+}
+
+/// 批量读取实际生效状态，包含租户和完整祖先链；不受管理树的子树裁剪影响。
+async fn effective_organization_fields(
+    pool: &sqlx::PgPool,
+    ids: &[Uuid],
+) -> Result<HashMap<Uuid, Value>, AppError> {
+    type EffectiveRow = (
+        Uuid,
+        String,
+        Option<DateTime<Utc>>,
+        Option<String>,
+        Option<String>,
+    );
+    let rows: Vec<EffectiveRow> = sqlx::query_as(
+        "WITH RECURSIVE chain AS ( \
+         SELECT o.id AS target_id,o.id,o.parent_id,o.name,o.status,o.expires_at,0 AS depth \
+         FROM organizations o WHERE o.id=ANY($1) \
+         UNION ALL SELECT c.target_id,p.id,p.parent_id,p.name,p.status,p.expires_at,c.depth+1 \
+         FROM chain c JOIN organizations p ON p.id=c.parent_id) \
+         SELECT target.id, \
+         CASE WHEN t.status='ENABLED' AND (t.expires_at IS NULL OR t.expires_at>now()) \
+           AND bool_and(c.status='ENABLED' AND (c.expires_at IS NULL OR c.expires_at>now())) \
+           THEN 'ENABLED' ELSE 'DISABLED' END, \
+         LEAST(t.expires_at,min(c.expires_at)), \
+         CASE WHEN t.status<>'ENABLED' THEN '所属租户已停用' \
+           WHEN t.expires_at<=now() THEN '所属租户已到期' \
+           ELSE (array_agg((CASE WHEN c.depth=0 THEN '当前组织' ELSE '上级组织' END) \
+             ||(CASE WHEN c.status<>'ENABLED' THEN '已停用' ELSE '已到期' END) ORDER BY c.depth) \
+             FILTER (WHERE c.status<>'ENABLED' OR c.expires_at<=now()))[1] END, \
+         parent.organization_type \
+         FROM chain c JOIN organizations target ON target.id=c.target_id \
+         JOIN tenants t ON t.id=target.tenant_id \
+         LEFT JOIN organizations parent ON parent.id=target.parent_id \
+         GROUP BY target.id,t.id,parent.organization_type",
+    )
+    .bind(ids)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(id, status, expires_at, reason, parent_type)| {
+            (
+                id,
+                json!({"effectiveStatus":status,"effectiveExpiresAt":expires_at,
+            "blockedReason":reason,"parentOrganizationType":parent_type}),
+            )
+        })
+        .collect())
+}
+
+fn append_effective_fields(value: &mut Value, fields: Option<&Value>) {
+    if let (Some(target), Some(source)) = (value.as_object_mut(), fields.and_then(Value::as_object))
+    {
+        target.extend(
+            source
+                .iter()
+                .map(|(key, value)| (key.clone(), value.clone())),
+        );
+    }
+}
+
+/// 与数据库防环触发器共用租户锁，避免创建子组织与父组织类型修改同时通过校验。
+async fn lock_organization_structure(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    tenant_id: Uuid,
+) -> Result<(), AppError> {
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1::text,0))")
+        .bind(tenant_id.to_string())
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
+
+async fn validate_creation_structure_in_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    tenant_id: Uuid,
+    parent_id: Option<Uuid>,
+    organization_type: &str,
+) -> Result<(), AppError> {
+    let parent_type: Option<String> = if let Some(parent_id) = parent_id {
+        Some(
+            sqlx::query_scalar(
+                "SELECT organization_type FROM organizations WHERE id=$1 AND tenant_id=$2",
+            )
+            .bind(parent_id)
+            .bind(tenant_id)
+            .fetch_optional(&mut **tx)
+            .await?
+            .ok_or_else(|| AppError::not_found("父组织不存在"))?,
+        )
+    } else {
+        None
+    };
+    organization_rules::validate_parent_child(parent_type.as_deref(), organization_type)
+        .map_err(AppError::bad_request)
 }
 
 /// 三态可空字段反序列化: 键缺省 → None(不更新); 显式 null → Some(None)(清除置空); 有值 → Some(Some(v))
@@ -216,9 +318,24 @@ async fn tree_handler(
     user: CurrentUser,
     Query(params): Query<HashMap<String, String>>,
 ) -> Result<Json<Value>, AppError> {
-    RequirePermission("system:organization")
-        .check(&state, &user)
-        .await?;
+    let permissions = state.context_permissions(&user).await?;
+    let can_manage = permissions.contains("system:organization");
+    if ![
+        "system:organization",
+        "system:department",
+        "system:authorization",
+        "system:user",
+        "system:user:write",
+        "system:customer",
+        "system:customer:write",
+        "system:role",
+        "system:role:assign",
+    ]
+    .iter()
+    .any(|permission| permissions.contains(*permission))
+    {
+        return Err(AppError::forbidden("当前用户没有组织目录访问权限"));
+    }
     let tenant_id: Uuid = match params.get("tenantId") {
         Some(value) => value
             .parse_uuid7()
@@ -243,9 +360,10 @@ async fn tree_handler(
     // totals. Employee/customer rows count as separate member relations only
     // in memberCount audit fields, never as two people or employee eligibility.
     let org_ids: Vec<Uuid> = rows.iter().map(|r| r.id).collect();
+    let effective = effective_organization_fields(&state.pool, &org_ids).await?;
     let mut dept_counts: HashMap<Uuid, i64> = HashMap::new();
     let mut member_counts: HashMap<Uuid, i64> = HashMap::new();
-    if !org_ids.is_empty() {
+    if can_manage && !org_ids.is_empty() {
         let dept_rows: Vec<(Uuid, i64)> =
             sqlx::query_as("SELECT organization_id, COUNT(*) FROM departments WHERE organization_id = ANY($1) GROUP BY organization_id")
                 .bind(&org_ids)
@@ -263,12 +381,19 @@ async fn tree_handler(
     let items: Vec<Value> = rows
         .iter()
         .map(|r| {
-            let mut v = org_json(r);
+            let mut v = if can_manage { org_json(r) } else {
+                json!({"id":r.id,"tenantId":r.tenant_id,"parentId":r.parent_id,"isRoot":r.parent_id.is_none(),
+                    "name":r.name,"code":r.code,"organizationType":r.organization_type,
+                    "status":r.status,"expiresAt":r.expires_at})
+            };
+            append_effective_fields(&mut v, effective.get(&r.id));
             if scope.is_some() && r.id == user.org_id {
                 v["parentId"] = Value::Null;
             }
-            v["departmentCount"] = json!(dept_counts.get(&r.id).copied().unwrap_or(0));
-            v["userCount"] = json!(member_counts.get(&r.id).copied().unwrap_or(0));
+            if can_manage {
+                v["departmentCount"] = json!(dept_counts.get(&r.id).copied().unwrap_or(0));
+                v["userCount"] = json!(member_counts.get(&r.id).copied().unwrap_or(0));
+            }
             v
         })
         .collect();
@@ -403,6 +528,17 @@ async fn create(
             return Err(AppError::bad_request("请在当前组织或下级组织下创建组织"));
         }
     }
+    let parent_type: Option<String> = match parent_id {
+        Some(parent) => Some(
+            sqlx::query_scalar("SELECT organization_type FROM organizations WHERE id=$1")
+                .bind(parent)
+                .fetch_one(&state.pool)
+                .await?,
+        ),
+        None => None,
+    };
+    organization_rules::validate_parent_child(parent_type.as_deref(), &body.organization_type)
+        .map_err(AppError::bad_request)?;
     // 根组织唯一: 每个租户仅允许一个 parent_id IS NULL 的组织 (应用层前置校验, DB 唯一索引兜底)
     if parent_id.is_none() {
         let root_exists: bool = sqlx::query_scalar(
@@ -506,6 +642,11 @@ async fn persist_organization_creation(
     let name = body.name.trim().to_owned();
     let contact = &body.contact;
     let mut tx = state.pool.begin().await?;
+    if !contact.is_empty() {
+        onboarding::require_managed_administrator_authority(&mut tx, user).await?;
+    }
+    lock_organization_structure(&mut tx, tenant_id).await?;
+    validate_creation_structure_in_tx(&mut tx, tenant_id, parent_id, &body.organization_type).await?;
     if let Some(remote) = remote.as_ref() {
         onboarding::lock_operation_in_tx(&mut tx, remote).await?;
         let scope = onboarding::require_remote_authority_in_tx(&mut tx, user, &organization_creation_requirements(tenant_id, parent_id)).await?;
@@ -540,7 +681,7 @@ async fn persist_organization_creation(
     .bind(organization_id).fetch_one(&mut *tx)
     .await
     .map_err(map_root_unique_violation)?;
-    onboarding::initialize_organization(&mut tx, tenant_id, row.id, parent_id).await?;
+    onboarding::initialize_organization(&mut tx, tenant_id, row.id, parent_id, user).await?;
     let role_code = if parent_id.is_none() {
         "tenant_admin"
     } else {
@@ -582,10 +723,15 @@ async fn persist_organization_creation(
         },
     )
     .await?;
+    if !contact.is_empty() {
+        onboarding::require_managed_administrator_authority(&mut tx, user).await?;
+    }
     onboarding::complete_operation_in_tx(&mut tx, operation).await?;
     tx.commit().await?;
     state.invalidate_perm_cache();
     let mut response = org_json(&row);
+    let effective = effective_organization_fields(&state.pool, &[row.id]).await?;
+    append_effective_fields(&mut response, effective.get(&row.id));
     if let Some(administrator) = administrator {
         response["administrator"] =
             serde_json::to_value(administrator).map_err(anyhow::Error::from)?;
@@ -748,7 +894,34 @@ async fn update(
     }
     let contact = body.contact.normalized()?;
     let mut tx = state.pool.begin().await?;
+    let tenant_id: Uuid = sqlx::query_scalar("SELECT tenant_id FROM organizations WHERE id=$1")
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| AppError::not_found("组织不存在"))?;
+    lock_organization_structure(&mut tx, tenant_id).await?;
     let (_, before) = org_configuration_snapshot(&mut tx, id).await?;
+    if let Some(next_type) = &body.organization_type {
+        let (current_type, parent_type): (String, Option<String>) = sqlx::query_as(
+            "SELECT o.organization_type,p.organization_type FROM organizations o \
+             LEFT JOIN organizations p ON p.id=o.parent_id WHERE o.id=$1",
+        )
+        .bind(id)
+        .fetch_one(&mut *tx)
+        .await?;
+        let child_types: Vec<String> =
+            sqlx::query_scalar("SELECT organization_type FROM organizations WHERE parent_id=$1")
+                .bind(id)
+                .fetch_all(&mut *tx)
+                .await?;
+        organization_rules::validate_type_change(
+            &current_type,
+            next_type,
+            parent_type.as_deref(),
+            &child_types,
+        )
+        .map_err(AppError::bad_request)?;
+    }
     if body.expires_at.flatten().is_some() && is_platform_root_in_tx(&mut tx, id).await? {
         return Err(AppError::bad_request("平台根组织不允许设置过期时间"));
     }
@@ -821,7 +994,43 @@ async fn update(
     }
     tx.commit().await?;
     state.invalidate_perm_cache();
-    Ok(Json(org_json(&row)))
+    let mut response = org_json(&row);
+    let effective = effective_organization_fields(&state.pool, &[row.id]).await?;
+    append_effective_fields(&mut response, effective.get(&row.id));
+    Ok(Json(response))
+}
+
+/// 删除预检只返回当前管理范围内的影响数量，不改变组织或业务数据。
+async fn deletion_preview(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, AppError> {
+    RequirePermission("system:organization")
+        .check(&state, &user)
+        .await?;
+    let id = id
+        .parse_uuid7()
+        .map_err(|_| AppError::bad_request("ID 格式错误"))?;
+    ensure_org_in_scope(&state, &user, id).await?;
+    let row: Option<(String, bool, i64, i64, i64, i64)> = sqlx::query_as(
+        "WITH RECURSIVE subtree AS (SELECT id FROM organizations WHERE id=$1 \
+         UNION ALL SELECT o.id FROM organizations o JOIN subtree s ON o.parent_id=s.id) \
+         SELECT o.name,(o.parent_id IS NULL AND t.is_platform), \
+         (SELECT count(*) FROM subtree), \
+         (SELECT count(*) FROM memberships WHERE organization_id IN (SELECT id FROM subtree)), \
+         (SELECT count(*) FROM roles WHERE organization_id IN (SELECT id FROM subtree)), \
+         (SELECT count(*) FROM departments WHERE organization_id IN (SELECT id FROM subtree)) \
+         FROM organizations o JOIN tenants t ON t.id=o.tenant_id WHERE o.id=$1",
+    )
+    .bind(id)
+    .fetch_optional(&state.pool)
+    .await?;
+    let (name, protected, organizations, members, roles, departments) =
+        row.ok_or_else(|| AppError::not_found("组织不存在"))?;
+    Ok(Json(json!({"id":id,"name":name,"canDelete":!protected,
+        "blockedReason":if protected { Some("平台根组织不允许删除") } else { None },
+        "organizationCount":organizations,"memberCount":members,"roleCount":roles,"departmentCount":departments})))
 }
 
 /// DELETE /api/organizations/{id} — 级联子组织/部门/成员/授权/角色
@@ -940,34 +1149,6 @@ async fn update_status(
 
 // ===== 组织授权 =====
 
-#[derive(sqlx::FromRow)]
-#[allow(dead_code)]
-struct AppAuthRow {
-    id: Uuid,
-    code: String,
-    name: String,
-    icon: String,
-    authorized: bool,
-    menu_count: i64,
-    authorized_menu_count: i64,
-}
-
-#[derive(sqlx::FromRow)]
-struct MenuFlatRow {
-    id: Uuid,
-    parent_id: Option<Uuid>,
-    r#type: String,
-    title: String,
-    path: String,
-    icon: String,
-    permission: String,
-    link_url: String,
-    link_target: String,
-    sort_order: i32,
-    visible: bool,
-    authorized: bool,
-}
-
 async fn load_org_tenant(pool: &sqlx::PgPool, org_id: Uuid) -> Result<Uuid, AppError> {
     let row: Option<(Uuid,)> = sqlx::query_as("SELECT tenant_id FROM organizations WHERE id = $1")
         .bind(org_id)
@@ -999,67 +1180,11 @@ async fn get_authorizations(
         .parse_uuid7()
         .map_err(|_| AppError::bad_request("ID 格式错误"))?;
     ensure_org_in_scope(&state, &user, org_id).await?;
-    let tenant_id = load_org_tenant(&state.pool, org_id).await?;
-
-    let apps: Vec<AppAuthRow> = sqlx::query_as(
-        "SELECT a.id, a.code, a.name, COALESCE(a.icon,'') AS icon, \
-         EXISTS(SELECT 1 FROM organization_applications oa WHERE oa.organization_id = $1 AND oa.application_id = a.id) AS authorized, \
-         (SELECT count(*) FROM menus m JOIN tenant_menus tm ON tm.menu_id = m.id WHERE tm.tenant_id = $2 AND m.application_id = a.id) AS menu_count, \
-         (SELECT count(*) FROM organization_menus om JOIN tenant_menus tm ON tm.menu_id = om.menu_id \
-          WHERE om.organization_id = $1 AND tm.tenant_id = $2 AND om.menu_id IN (SELECT id FROM menus WHERE application_id = a.id)) AS authorized_menu_count \
-         FROM applications a \
-         JOIN tenant_applications ta ON ta.application_id = a.id AND ta.tenant_id = $2 \
-         ORDER BY a.sort_order, a.created_at",
-    )
-    .bind(org_id)
-    .bind(tenant_id)
-    .fetch_all(&state.pool)
-    .await?;
-
-    let mut menus_map = serde_json::Map::new();
-    for app in &apps {
-        let rows: Vec<MenuFlatRow> = sqlx::query_as(
-            "SELECT m.id, m.parent_id, m.type, m.title, COALESCE(m.path,'') AS path, COALESCE(m.icon,'') AS icon, \
-             COALESCE(m.permission,'') AS permission, m.link_url, m.link_target, m.sort_order, m.visible, \
-             EXISTS(SELECT 1 FROM organization_menus om WHERE om.organization_id = $1 AND om.menu_id = m.id) AS authorized \
-             FROM menus m \
-             JOIN tenant_menus tm ON tm.menu_id = m.id AND tm.tenant_id = $2 \
-             WHERE m.application_id = $3 ORDER BY m.sort_order, m.created_at",
-        )
-        .bind(org_id)
-        .bind(tenant_id)
-        .bind(app.id)
-        .fetch_all(&state.pool)
-        .await?;
-        menus_map.insert(
-            app.id.to_string(),
-            Value::Array(
-                rows.iter()
-                    .map(|m| {
-                        json!({
-                            "id": m.id, "parentId": m.parent_id, "type": m.r#type, "title": m.title,
-                            "path": m.path, "icon": m.icon, "permission": m.permission,
-                            "sortOrder": m.sort_order, "visible": m.visible, "authorized": m.authorized,
-                            "linkUrl": m.link_url, "linkTarget": m.link_target,
-                        })
-                    })
-                    .collect(),
-            ),
-        );
-    }
-    let apps_json: Vec<Value> = apps
-        .iter()
-        .map(|a| {
-            json!({
-                "id": a.id, "code": a.code, "name": a.name, "icon": a.icon, "authorized": a.authorized,
-                "menuCount": a.menu_count, "authorizedMenuCount": a.authorized_menu_count,
-            })
-        })
-        .collect();
-    Ok(Json(json!({
-        "applications": apps_json,
-        "menus": Value::Object(menus_map),
-    })))
+    let mut tx = state.pool.begin().await?;
+    let options =
+        crate::grant_policy::organization_options_in_tx(&mut tx, &user, org_id, false).await?;
+    tx.commit().await?;
+    Ok(Json(options))
 }
 
 #[derive(Deserialize)]
@@ -1124,6 +1249,28 @@ async fn put_authorizations(
         .await?;
     let (_, before) = org_audit_snapshot(&mut tx, org_id).await?;
     let before = org_authorization_summary(before);
+    let granted_apps: Vec<Uuid> = body
+        .applications
+        .iter()
+        .zip(&app_ids)
+        .filter(|(item, _)| item.authorized)
+        .map(|(_, id)| *id)
+        .collect();
+    let granted_menus: Vec<Uuid> = body
+        .menus
+        .iter()
+        .zip(&menu_ids)
+        .filter(|(item, _)| item.authorized)
+        .map(|(_, id)| *id)
+        .collect();
+    crate::grant_policy::validate_organization_grants_in_tx(
+        &mut tx,
+        &user,
+        org_id,
+        &granted_apps,
+        &granted_menus,
+    )
+    .await?;
 
     // 校验: 应用/菜单必须已在租户授权范围内
     if !app_ids.is_empty() {
@@ -1224,7 +1371,9 @@ async fn put_authorizations(
     .bind(org_id)
     .execute(&mut *tx)
     .await?;
+    crate::grant_policy::reconcile_tenant_in_tx(&mut tx, tenant_id).await?;
     onboarding::sync_org_admin(&mut tx, org_id).await?;
+    crate::grant_policy::require_organization_manager_in_tx(&mut tx, &user, org_id).await?;
     let ip = audit::client_ip(&headers);
     let ua = audit::ua_of(&headers);
     let (_, after) = org_audit_snapshot(&mut tx, org_id).await?;
@@ -1260,10 +1409,13 @@ async fn initialize_administrator(
     RequirePermission("system:organization")
         .check(&state, &user)
         .await?;
-    RequirePermission("system:user")
+    RequirePermission("system:user:write")
         .check(&state, &user)
         .await?;
     RequirePermission("system:role")
+        .check(&state, &user)
+        .await?;
+    RequirePermission("system:role:assign")
         .check(&state, &user)
         .await?;
     let id: Uuid = id
@@ -1293,7 +1445,10 @@ async fn initialize_administrator(
     .normalized();
     let administrator = onboarding::initialize_existing_administrator(
         &mut tx,
-        (&state.config, state.accounts.as_ref()),
+        onboarding::AdministratorAuthority {
+            actor: &user,
+            passwords: (&state.config, state.accounts.as_ref()),
+        },
         tenant_id,
         org_id,
         &contact,
@@ -1469,6 +1624,19 @@ async fn persist_organization_initialization(
             .account
             .take()
             .ok_or_else(|| AppError::bad_request("联系人信息不完整"))?;
+        let administrator_role: Uuid =
+            sqlx::query_scalar("SELECT id FROM roles WHERE organization_id=$1 AND code=$2")
+                .bind(id)
+                .bind(role_code)
+                .fetch_one(&mut *tx)
+                .await?;
+        crate::membership_lifecycle::access::require_role_assignment_in_tx(
+            &mut tx,
+            user,
+            account.user_id,
+            &[administrator_role],
+        )
+        .await?;
         let administrator = onboarding::attach_contact_administrator(
             &mut tx,
             &state.config,

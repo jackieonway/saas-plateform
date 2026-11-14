@@ -83,6 +83,8 @@ pub async fn initialize(pool: &PgPool, config: &crate::config::Config) -> anyhow
     )
     .await?;
     insert_membership(&mut tx, administrator, root, None, "平台管理员").await?;
+    sqlx::query("INSERT INTO positions(id,organization_id,name,code) VALUES($1,$2,'平台管理员','platform-admin')")
+        .bind(crate::util::uuid7::new_uuid()).bind(root).execute(&mut *tx).await?;
     let role = insert_role(
         &mut tx,
         tenant,
@@ -145,13 +147,20 @@ pub async fn initialize(pool: &PgPool, config: &crate::config::Config) -> anyhow
             "ShieldCheck",
             "system:authorization",
         ),
-        (system, "用户管理", "/system/users", "User", "system:user"),
+        (
+            system,
+            "岗位管理",
+            "/system/positions",
+            "UserCog",
+            "system:position",
+        ),
+        (system, "员工管理", "/system/users", "User", "system:user"),
         (
             system,
             "客户管理",
             "/system/customers",
             "UsersRound",
-            "system:user",
+            "system:customer",
         ),
         (system, "角色管理", "/system/roles", "Shield", "system:role"),
         (
@@ -210,6 +219,7 @@ pub async fn initialize(pool: &PgPool, config: &crate::config::Config) -> anyhow
             "/system/tenants"
             | "/system/organizations"
             | "/system/departments"
+            | "/system/positions"
             | "/system/authorizations" => directories.get("organizations").copied(),
             "/system/users" | "/system/customers" | "/system/roles" => {
                 directories.get("users").copied()
@@ -239,6 +249,35 @@ pub async fn initialize(pool: &PgPool, config: &crate::config::Config) -> anyhow
         grant_role_menu(&mut tx, role, menu).await?;
         grant_tenant_menu(&mut tx, tenant, menu).await?;
         grant_org_menu(&mut tx, root, menu).await?;
+        let member_actions: &[(&str, &str)] = match path {
+            "/system/users" => &[
+                ("维护员工成员", "system:user:write"),
+                ("分配员工角色", "system:role:assign"),
+                ("管理全局账号", "system:account:write"),
+                ("重置账号密码", "system:account:reset-password"),
+            ],
+            "/system/customers" => &[("维护客户成员", "system:customer:write")],
+            _ => &[],
+        };
+        for (index, (title, permission)) in member_actions.iter().enumerate() {
+            let button = insert_menu(
+                &mut tx,
+                system,
+                Some(menu),
+                "BUTTON",
+                title,
+                "",
+                "",
+                "",
+                permission,
+                index as i32 + 1,
+                false,
+            )
+            .await?;
+            grant_role_menu(&mut tx, role, button).await?;
+            grant_tenant_menu(&mut tx, tenant, button).await?;
+            grant_org_menu(&mut tx, root, button).await?;
+        }
         if path == "/system/oauth/clients" {
             initialize_auth_management_permissions(&mut tx, system, menu, tenant, root, role)
                 .await?;
@@ -261,32 +300,6 @@ pub async fn initialize(pool: &PgPool, config: &crate::config::Config) -> anyhow
             grant_role_menu(&mut tx, role, button).await?;
             grant_tenant_menu(&mut tx, tenant, button).await?;
             grant_org_menu(&mut tx, root, button).await?;
-        }
-        if permission == "system:application" {
-            for (title, code, order) in [
-                ("查看镜像部署", "system:deployment:read", 20),
-                ("管理镜像部署", "system:deployment:write", 21),
-                ("查看ZIP分发", "system:distribution:read", 22),
-                ("管理ZIP分发", "system:distribution:write", 23),
-            ] {
-                let button = insert_menu(
-                    &mut tx,
-                    system,
-                    Some(menu),
-                    "BUTTON",
-                    title,
-                    "",
-                    "",
-                    "",
-                    code,
-                    order,
-                    false,
-                )
-                .await?;
-                grant_role_menu(&mut tx, role, button).await?;
-                grant_tenant_menu(&mut tx, tenant, button).await?;
-                grant_org_menu(&mut tx, root, button).await?;
-            }
         }
         if permission == "system:authorization" {
             initialize_data_grant_permissions(&mut tx, system, menu, tenant, root, role).await?;
@@ -493,62 +506,6 @@ pub async fn run(pool: &PgPool) -> anyhow::Result<()> {
         "system:application",
         1,
         true,
-    )
-    .await?;
-    let deployment_read = insert_menu(
-        &mut tx,
-        sys,
-        Some(app_mgmt),
-        "BUTTON",
-        "查看镜像部署",
-        "",
-        "",
-        "",
-        "system:deployment:read",
-        20,
-        false,
-    )
-    .await?;
-    let deployment_write = insert_menu(
-        &mut tx,
-        sys,
-        Some(app_mgmt),
-        "BUTTON",
-        "管理镜像部署",
-        "",
-        "",
-        "",
-        "system:deployment:write",
-        21,
-        false,
-    )
-    .await?;
-    let distribution_read = insert_menu(
-        &mut tx,
-        sys,
-        Some(app_mgmt),
-        "BUTTON",
-        "查看ZIP分发",
-        "",
-        "",
-        "",
-        "system:distribution:read",
-        22,
-        false,
-    )
-    .await?;
-    let distribution_write = insert_menu(
-        &mut tx,
-        sys,
-        Some(app_mgmt),
-        "BUTTON",
-        "管理ZIP分发",
-        "",
-        "",
-        "",
-        "system:distribution:write",
-        23,
-        false,
     )
     .await?;
     let menu_mgmt = insert_menu(
@@ -875,10 +832,6 @@ pub async fn run(pool: &PgPool) -> anyhow::Result<()> {
         role_mgmt,
         cfg_dir,
         app_mgmt,
-        deployment_read,
-        deployment_write,
-        distribution_read,
-        distribution_write,
         menu_mgmt,
         platform_settings,
         open_dir,
@@ -937,10 +890,6 @@ pub async fn run(pool: &PgPool) -> anyhow::Result<()> {
         role_mgmt,
         cfg_dir,
         app_mgmt,
-        deployment_read,
-        deployment_write,
-        distribution_read,
-        distribution_write,
         menu_mgmt,
         platform_settings,
         open_dir,
@@ -976,10 +925,6 @@ pub async fn run(pool: &PgPool) -> anyhow::Result<()> {
         role_mgmt,
         cfg_dir,
         app_mgmt,
-        deployment_read,
-        deployment_write,
-        distribution_read,
-        distribution_write,
         menu_mgmt,
         platform_settings,
         open_dir,

@@ -20,6 +20,139 @@ use crate::routes;
 
 const SECRET: &str = "authorization-isolation-tests-only";
 
+#[tokio::test]
+#[ignore = "creates and drops an isolated PostgreSQL database using TEST_DATABASE_URL"]
+async fn authorization_delegation_boundaries_and_descendant_revocation() -> Result<()> {
+    let database = Database::create().await?;
+    let pool = &database.pool;
+    let result = async {
+        let tenant: Uuid = sqlx::query_scalar("INSERT INTO tenants(name,code,is_platform,id) VALUES('Delegation platform','admin-tenant',true,$1) RETURNING id")
+            .bind(crate::util::uuid7::new_uuid()).fetch_one(pool).await?;
+        let root = organization(pool, tenant, None, "Delegation root").await?;
+        let branch = organization(pool, tenant, Some(root), "Delegation branch").await?;
+        let store = organization(pool, tenant, Some(branch), "Delegation store").await?;
+        sqlx::query("UPDATE organizations SET organization_type='STORE' WHERE id=$1").bind(store).execute(pool).await?;
+        let application: Uuid = sqlx::query_scalar("INSERT INTO applications(name,code,id) VALUES('Delegation system','system',$1) RETURNING id")
+            .bind(crate::util::uuid7::new_uuid()).fetch_one(pool).await?;
+        sqlx::query("INSERT INTO tenant_applications(tenant_id,application_id) VALUES($1,$2)").bind(tenant).bind(application).execute(pool).await?;
+        for org in [root, branch, store] {
+            sqlx::query("INSERT INTO organization_applications(organization_id,application_id) VALUES($1,$2)").bind(org).bind(application).execute(pool).await?;
+        }
+        let mut menus = HashMap::new();
+        for code in ["system:organization", "system:user:write", "system:role:assign", "system:authorization", "system:role", "system:tenant", "system:oauth", "system:oauth:view", "business:read", "business:write"] {
+            let menu: Uuid = sqlx::query_scalar("INSERT INTO menus(application_id,title,permission,type,id) VALUES($1,$2,$2,'MENU',$3) RETURNING id")
+                .bind(application).bind(code).bind(crate::util::uuid7::new_uuid()).fetch_one(pool).await?;
+            menus.insert(code, menu);
+            grant_menu(pool, tenant, root, menu).await?;
+        }
+        for code in ["system:organization", "system:user:write", "system:role:assign", "system:authorization", "system:role", "business:read"] { grant_menu(pool, tenant, branch, menus[code]).await?; }
+        grant_menu(pool, tenant, store, menus["business:read"]).await?;
+        let admin = user(pool, "delegation-platform", root, true).await?;
+        let branch_admin = user(pool, "delegation-branch", branch, false).await?;
+        let role_editor = user(pool, "delegation-role-editor", branch, false).await?;
+        let store_user = user(pool, "delegation-store", store, false).await?;
+        let ordinary_platform = user(pool, "delegation-ordinary-platform", root, false).await?;
+        let creator = user(pool, "delegation-org-creator", branch, false).await?;
+        let mut editor_role = Uuid::nil();
+        for (subject, org, code, permissions) in [
+            (branch_admin, branch, "branch_admin", vec!["system:organization", "system:user:write", "system:role:assign", "system:authorization", "system:role", "business:read"]),
+            (role_editor, branch, "role_editor", vec!["system:role"]),
+            (store_user, store, "store_user", vec!["business:read"]),
+            (ordinary_platform, root, "ordinary_platform", vec!["system:tenant", "system:authorization"]),
+            (creator, branch, "creator", vec!["system:organization"]),
+        ] {
+            let role: Uuid = sqlx::query_scalar("INSERT INTO roles(tenant_id,organization_id,name,code,id) VALUES($1,$2,$3,$3,$4) RETURNING id")
+                .bind(tenant).bind(org).bind(code).bind(crate::util::uuid7::new_uuid()).fetch_one(pool).await?;
+            sqlx::query("INSERT INTO user_roles(user_id,role_id,organization_id) VALUES($1,$2,$3)").bind(subject).bind(role).bind(org).execute(pool).await?;
+            for permission in permissions { sqlx::query("INSERT INTO role_menus(role_id,menu_id) VALUES($1,$2)").bind(role).bind(menus[permission]).execute(pool).await?; }
+            if subject == role_editor { editor_role = role; }
+        }
+        let config = Config::from_values(&HashMap::from([
+            ("APPLICATION_ENVIRONMENT".into(), "development".into()),
+            ("DATABASE_URL".into(), "postgres://unused/delegation-test".into()),
+            ("JWT_SECRET".into(), SECRET.into()),
+        ]))?;
+        let app = routes::api_router().with_state(crate::sso_test_fixture::state(pool.clone(), Arc::new(config)));
+        let admin_token = session(pool, admin, tenant, root).await?;
+        let branch_token = session(pool, branch_admin, tenant, branch).await?;
+        let editor_token = session(pool, role_editor, tenant, branch).await?;
+        let store_token = session(pool, store_user, tenant, store).await?;
+        let ordinary_token = session(pool, ordinary_platform, tenant, root).await?;
+        let creator_token = session(pool, creator, tenant, branch).await?;
+        let created = call(&app, &creator_token, Method::POST, "/api/organizations", Some(json!({
+            "tenantId":tenant,"parentId":branch,"name":"Delegation limited child","code":"limited-child","organizationType":"BRANCH"
+        })), StatusCode::OK).await?;
+        let created_id: Uuid = created["id"].as_str().ok_or_else(|| anyhow!("missing created organization"))?.parse()?;
+        let inherited: Vec<String> = sqlx::query_scalar("SELECT m.permission FROM organization_menus om JOIN menus m ON m.id=om.menu_id WHERE om.organization_id=$1 ORDER BY m.permission")
+            .bind(created_id).fetch_all(pool).await?;
+        ensure!(inherited == vec!["system:organization"], "organization initialization expanded creator delegation: {inherited:?}");
+        call(&app, &branch_token, Method::POST, "/api/organizations", Some(json!({
+            "tenantId":tenant,"parentId":branch,"name":"Forbidden contact child","code":"forbidden-contact-child","organizationType":"BRANCH",
+            "contactName":"Forbidden Contact","contactPhone":"13800001111"
+        })), StatusCode::FORBIDDEN).await?;
+        call(&app, &branch_token, Method::POST, &format!("/api/organizations/{branch}/initialize-administrator"), None, StatusCode::FORBIDDEN).await?;
+        let self_options = call(&app, &branch_token, Method::GET, &format!("/api/organizations/{branch}/authorizations"), None, StatusCode::OK).await?;
+        ensure!(self_options["canManage"] == false, "self ceiling editor remained writable");
+        call(&app, &branch_token, Method::PUT, &format!("/api/organizations/{branch}/authorizations"), Some(json!({"menus":[{"menuId":menus["business:write"],"authorized":true}]})), StatusCode::FORBIDDEN).await?;
+        let store_options = call(&app, &admin_token, Method::GET, &format!("/api/organizations/{store}/authorizations"), None, StatusCode::OK).await?;
+        let catalog = store_options.to_string();
+        for excluded in ["system:tenant", "system:oauth", "system:authorization", "system:organization"] { ensure!(!catalog.contains(excluded), "store candidate exposed {excluded}"); }
+        ensure!(catalog.contains("business:read"), "valid store permission disappeared");
+        let role_options = call(&app, &editor_token, Method::GET, &format!("/api/roles/{editor_role}/menu-options"), None, StatusCode::OK).await?;
+        ensure!(role_options.to_string().contains("system:role") && !role_options.to_string().contains("business:write"), "role-only picker did not respect delegation");
+        call(&app, &editor_token, Method::GET, &format!("/api/organizations/{branch}/authorizations"), None, StatusCode::FORBIDDEN).await?;
+        call(&app, &editor_token, Method::PUT, &format!("/api/roles/{editor_role}/menus"), Some(json!({"menuIds":[menus["system:role"],menus["business:read"]]})), StatusCode::FORBIDDEN).await?;
+        let initial = call(&app, &store_token, Method::GET, "/api/auth/permissions", None, StatusCode::OK).await?;
+        ensure!(initial["permissions"] == json!(["business:read"]), "initial descendant permission missing");
+        call(&app, &admin_token, Method::PUT, &format!("/api/organizations/{branch}/authorizations"), Some(json!({"menus":[{"menuId":menus["business:read"],"authorized":false}]})), StatusCode::OK).await?;
+        let revoked = call(&app, &store_token, Method::GET, "/api/auth/permissions", None, StatusCode::OK).await?;
+        ensure!(revoked["permissions"] == json!([]), "parent withdrawal did not revoke descendant runtime grant");
+        call(&app, &admin_token, Method::PUT, &format!("/api/organizations/{branch}/authorizations"), Some(json!({"menus":[{"menuId":menus["business:read"],"authorized":true}]})), StatusCode::OK).await?;
+        let restored = call(&app, &store_token, Method::GET, "/api/auth/permissions", None, StatusCode::OK).await?;
+        ensure!(restored["permissions"] == json!([]), "restoring parent resurrected withdrawn child grants");
+        let application_new: Uuid = sqlx::query_scalar("INSERT INTO applications(name,code,id) VALUES('New catalog app','delegation-new',$1) RETURNING id")
+            .bind(crate::util::uuid7::new_uuid()).fetch_one(pool).await?;
+        let menu_new: Uuid = sqlx::query_scalar("INSERT INTO menus(application_id,title,permission,type,id) VALUES($1,'New catalog capability','new:read','MENU',$2) RETURNING id")
+            .bind(application_new).bind(crate::util::uuid7::new_uuid()).fetch_one(pool).await?;
+        let new_grant = json!({"applications":[{"applicationId":application_new,"authorized":true}],"menus":[{"menuId":menu_new,"authorized":true}]});
+        let ordinary_options = call(&app, &ordinary_token, Method::GET, &format!("/api/tenants/{tenant}/authorizations"), None, StatusCode::OK).await?;
+        ensure!(!ordinary_options.to_string().contains(&application_new.to_string()), "application outside delegation appeared in tenant candidates");
+        let root_options = call(&app, &admin_token, Method::GET, &format!("/api/tenants/{tenant}/authorizations"), None, StatusCode::OK).await?;
+        ensure!(root_options.to_string().contains(&application_new.to_string()), "root catalog delegation could not discover a new application");
+        call(&app, &ordinary_token, Method::PUT, &format!("/api/tenants/{tenant}/authorizations"), Some(json!({"applications":[{"applicationId":application_new,"authorized":true}]})), StatusCode::FORBIDDEN).await?;
+        call(&app, &ordinary_token, Method::PUT, &format!("/api/tenants/{tenant}/authorizations"), Some(new_grant.clone()), StatusCode::FORBIDDEN).await?;
+        call(&app, &admin_token, Method::PUT, &format!("/api/tenants/{tenant}/authorizations"), Some(new_grant), StatusCode::OK).await?;
+        let root_runtime = call(&app, &admin_token, Method::GET, "/api/auth/permissions", None, StatusCode::OK).await?;
+        ensure!(!root_runtime.to_string().contains("new:read"), "catalog delegation bypassed actual organization runtime grants");
+        let disabled_app: Uuid = sqlx::query_scalar("INSERT INTO applications(name,code,status,id) VALUES('Disabled app','delegation-disabled','DISABLED',$1) RETURNING id")
+            .bind(crate::util::uuid7::new_uuid()).fetch_one(pool).await?;
+        let disabled_options = call(&app, &admin_token, Method::GET, &format!("/api/tenants/{tenant}/authorizations"), None, StatusCode::OK).await?;
+        ensure!(!disabled_options.to_string().contains(&disabled_app.to_string()), "disabled app appeared in tenant candidates");
+        call(&app, &admin_token, Method::PUT, &format!("/api/tenants/{tenant}/authorizations"), Some(json!({"applications":[{"applicationId":disabled_app,"authorized":true}]})), StatusCode::FORBIDDEN).await?;
+        sqlx::query("INSERT INTO tenant_applications(tenant_id,application_id) VALUES($1,$2)").bind(tenant).bind(disabled_app).execute(pool).await?;
+        call(&app, &ordinary_token, Method::PUT, &format!("/api/tenants/{tenant}/authorizations"), Some(json!({"applications":[{"applicationId":disabled_app,"authorized":false},{"applicationId":application_new,"authorized":false}]})), StatusCode::OK).await?;
+        let retained: i64 = sqlx::query_scalar("SELECT count(*) FROM tenant_applications WHERE tenant_id=$1 AND application_id=ANY($2)")
+            .bind(tenant).bind(vec![disabled_app,application_new]).fetch_one(pool).await?;
+        ensure!(retained == 0, "revoking an old disabled or nondelegable app was rejected");
+        let empty_app: Uuid = sqlx::query_scalar("INSERT INTO applications(name,code,id) VALUES('Empty app','delegation-empty',$1) RETURNING id")
+            .bind(crate::util::uuid7::new_uuid()).fetch_one(pool).await?;
+        let empty_options = call(&app, &admin_token, Method::GET, &format!("/api/tenants/{tenant}/authorizations"), None, StatusCode::OK).await?;
+        ensure!(empty_options.to_string().contains(&empty_app.to_string()), "catalog administrator lost an enabled app without menus");
+        call(&app, &admin_token, Method::PUT, &format!("/api/tenants/{tenant}/authorizations"), Some(json!({"applications":[{"applicationId":empty_app,"authorized":true}]})), StatusCode::OK).await?;
+        let created_tenant = call(&app, &ordinary_token, Method::POST, "/api/tenants", Some(json!({"name":"Limited tenant","code":"delegation-limited-tenant","tenantType":"COMPANY"})), StatusCode::OK).await?;
+        let limited_tenant: Uuid = created_tenant["id"].as_str().ok_or_else(|| anyhow!("missing created tenant"))?.parse()?;
+        let extra: Vec<String> = sqlx::query_scalar("SELECT m.permission FROM tenant_menus tm JOIN menus m ON m.id=tm.menu_id WHERE tm.tenant_id=$1 ORDER BY m.permission")
+            .bind(limited_tenant).fetch_all(pool).await?;
+        ensure!(extra == vec!["system:authorization"], "tenant initialization exceeded creator delegation: {extra:?}");
+        call(&app, &ordinary_token, Method::POST, "/api/tenants", Some(json!({
+            "name":"Forbidden contact tenant","code":"delegation-contact-tenant","tenantType":"COMPANY",
+            "contactName":"Forbidden Tenant Contact","contactPhone":"13800002222"
+        })), StatusCode::FORBIDDEN).await?;
+        Ok(())
+    }.await;
+    database.finish(result).await
+}
+
 fn database_options() -> Result<PgConnectOptions> {
     let url = match std::env::var("TEST_DATABASE_URL") {
         Ok(url) if !url.trim().is_empty() => url,
@@ -335,9 +468,7 @@ async fn authorization_isolation_respects_selected_tenant_and_revocation() -> Re
             && perms.contains(&json!("system:tenant")) && !perms.contains(&json!("denied:data"))),
             "platform super administrator did not respect its current organization grants");
         grant_menu(pool, tenant, org, menus["system:tenant"]).await?;
-        let granted_tenants = call(&app, &selected, Method::GET, "/api/tenants", None, StatusCode::OK).await?;
-        ensure!(granted_tenants["total"] == 1 && granted_tenants["records"][0]["id"] == json!(tenant),
-            "authorized ordinary context still listed other tenants");
+        call(&app, &selected, Method::GET, "/api/tenants", None, StatusCode::FORBIDDEN).await?;
         call(&app, &selected, Method::GET, &format!("/api/tenants/{foreign_tenant}/authorizations"), None, StatusCode::FORBIDDEN).await?;
         sqlx::query("DELETE FROM organization_menus WHERE organization_id=$1 AND menu_id=$2")
             .bind(org).bind(menus["system:tenant"]).execute(pool).await?;
@@ -544,6 +675,20 @@ async fn authorization_isolation_platform_root_and_child_require_direct_org_gran
             call(&app, app_token, Method::GET, "/api/apps/system/context", None, StatusCode::UNAUTHORIZED).await?;
             call(&app, token, Method::POST, "/api/apps/session-token",
                 Some(json!({"appCode":"system"})), StatusCode::FORBIDDEN).await?;
+            if *org == root {
+                // An ancestor revocation constrains descendants immediately.
+                // Restore its ceiling before testing the child's own grant.
+                call(&app, &contexts[1].1, Method::GET, "/api/users", None, StatusCode::FORBIDDEN).await?;
+                sqlx::query("INSERT INTO organization_applications(organization_id,application_id) VALUES($1,$2)")
+                    .bind(root).bind(application).execute(pool).await?;
+                for permission in ["system:user", "notification:publish"] {
+                    grant_menu(pool, tenant, root, menus[permission]).await?;
+                }
+                let reissued = call(&app, &contexts[1].1, Method::POST, "/api/apps/session-token",
+                    Some(json!({"appCode":"system"})), StatusCode::CREATED).await?;
+                app_tokens.insert(child, reissued["accessToken"].as_str()
+                    .ok_or_else(|| anyhow!("missing restored child app token"))?.to_owned());
+            }
         }
         Ok(())
     }.await;

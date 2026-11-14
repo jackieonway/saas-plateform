@@ -8,6 +8,7 @@ use serde_json::{json, Value};
 use sqlx::{Postgres, Row, Transaction};
 use uuid::Uuid;
 
+use super::access;
 use crate::authorization;
 use crate::error::AppError;
 use crate::extractors::CurrentUser;
@@ -17,7 +18,11 @@ use crate::state::AppState;
 use crate::util::{audit, uuid7};
 
 const COLUMNS: &str = "m.id, m.user_id, m.organization_id, m.member_type, m.status, \
-    m.identity_version, m.department_id, COALESCE(m.position,'') AS position, m.updated_at";
+    m.identity_version, m.department_id, COALESCE(m.position,'') AS position, m.updated_at, \
+    (SELECT u.username FROM users u WHERE u.id=m.user_id) AS username, \
+    (SELECT COALESCE(u.real_name,'') FROM users u WHERE u.id=m.user_id) AS real_name, \
+    (SELECT COALESCE(u.phone,'') FROM users u WHERE u.id=m.user_id) AS phone, \
+    (SELECT COALESCE(u.email,'') FROM users u WHERE u.id=m.user_id) AS email";
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -62,9 +67,17 @@ pub(crate) async fn validate_new_account_membership(
     if input.member_type == MemberType::Customer && !input.position.trim().is_empty() {
         return Err(AppError::bad_request("客户身份不得绑定员工岗位"));
     }
-    Ok(authority_in_tx(tx, actor, input.organization_id)
+    let tenant = authority_in_tx(tx, actor, input.organization_id, &[input.member_type])
         .await?
-        .tenant_id)
+        .tenant_id;
+    crate::routes::positions::validate_assignment(
+        tx,
+        input.organization_id,
+        input.position.trim(),
+        None,
+    )
+    .await?;
+    Ok(tenant)
 }
 
 #[derive(Clone, sqlx::FromRow, Serialize)]
@@ -79,6 +92,10 @@ struct Membership {
     department_id: Option<Uuid>,
     position: String,
     updated_at: DateTime<Utc>,
+    username: String,
+    real_name: String,
+    phone: String,
+    email: String,
 }
 
 #[derive(Deserialize)]
@@ -167,7 +184,15 @@ async fn authorize(state: &AppState, actor: &CurrentUser, writing: bool) -> Resu
         return Err(AppError::forbidden("成员生命周期写入尚未开放"));
     }
     authorization::require_employee_context(&state.pool, actor).await?;
-    state.require(actor, "system:user").await
+    let permissions = state.context_permissions(actor).await?;
+    if [MemberType::Employee, MemberType::Customer]
+        .into_iter()
+        .any(|kind| permissions.contains(access::permission(kind, writing)))
+    {
+        Ok(())
+    } else {
+        Err(AppError::forbidden("无成员管理权限"))
+    }
 }
 
 fn creation_gate(state: &AppState, member_type: MemberType) -> Result<(), AppError> {
@@ -282,6 +307,7 @@ pub(crate) async fn ensure_employee_creation_allowed_in_tx(
 struct MutationAuthority {
     tenant_id: Uuid,
     fingerprint: Value,
+    member_types: Vec<MemberType>,
 }
 
 /// Recheck using the same transaction so a pool connection cannot wait on an
@@ -290,6 +316,7 @@ async fn authority_in_tx(
     tx: &mut Transaction<'_, Postgres>,
     actor: &CurrentUser,
     organization_id: Uuid,
+    member_types: &[MemberType],
 ) -> Result<MutationAuthority, AppError> {
     let identity: Option<(bool, i64, Uuid, i64, DateTime<Utc>)> = sqlx::query_as(
         "SELECT u.is_super_admin,u.session_version,m.id,m.identity_version,s.expires_at \
@@ -313,7 +340,7 @@ async fn authority_in_tx(
     .await?;
     let identity = identity.ok_or_else(|| AppError::unauthorized("当前会话或员工身份已失效"))?;
     let menu_rows = if identity.0 {
-        sqlx::query(authorization::granted_menu_sql())
+        sqlx::query(&authorization::granted_menu_sql())
             .bind(actor.tenant_id)
             .bind(actor.org_id)
             .bind(None::<Uuid>)
@@ -336,11 +363,11 @@ async fn authority_in_tx(
         .collect::<Result<_, _>>()?;
     permissions.sort_unstable();
     permissions.dedup();
-    if !permissions
-        .iter()
-        .any(|permission| permission == "system:user")
-    {
-        return Err(AppError::forbidden("无操作权限: system:user"));
+    for kind in member_types {
+        let required = access::permission(*kind, true);
+        if !permissions.iter().any(|permission| permission == required) {
+            return Err(AppError::forbidden(format!("无操作权限: {required}")));
+        }
     }
     let tenant_id: Option<Uuid> = sqlx::query_scalar(
         "WITH RECURSIVE scoped AS ( \
@@ -376,6 +403,7 @@ async fn authority_in_tx(
     Ok(MutationAuthority {
         tenant_id,
         fingerprint: json!({"identity":identity,"permissions":permissions,"scope":scope}),
+        member_types: member_types.to_vec(),
     })
 }
 
@@ -385,7 +413,7 @@ async fn revalidate(
     organization_id: Uuid,
     before: &MutationAuthority,
 ) -> Result<(), AppError> {
-    let after = authority_in_tx(tx, actor, organization_id).await?;
+    let after = authority_in_tx(tx, actor, organization_id, &before.member_types).await?;
     if before.tenant_id != after.tenant_id || before.fingerprint != after.fingerprint {
         return Err(AppError::conflict(
             "管理权限或组织状态已变更，请重新读取后重试",
@@ -445,6 +473,8 @@ pub(super) async fn list(
         .map(|v| MemberType::from_str(v))
         .transpose()
         .map_err(|e| AppError::bad_request(e.to_string()))?;
+    let member_types =
+        access::readable_types(&state.context_permissions(actor).await?, member_type)?;
     let status = params
         .get("status")
         .map(|v| MembershipStatus::from_str(v))
@@ -458,22 +488,27 @@ pub(super) async fn list(
         return Err(AppError::not_found("租户不存在"));
     }
     let (page, size, offset) = paging(params);
+    let keyword = params.get("keyword").map(String::as_str).unwrap_or("");
     let predicate = "($1::uuid IS NULL OR m.organization_id=$1) \
          AND ($2::uuid IS NULL OR m.user_id=$2) \
          AND ($3::uuid[] IS NULL OR m.organization_id=ANY($3)) \
-         AND ($4::text IS NULL OR m.member_type=$4) \
+         AND m.member_type=ANY($4::text[]) \
          AND ($5::text IS NULL OR m.status=$5) \
-         AND ($6::uuid IS NULL OR o.tenant_id=$6)";
+         AND ($6::uuid IS NULL OR o.tenant_id=$6) \
+         AND ($7='' OR EXISTS(SELECT 1 FROM users u WHERE u.id=m.user_id \
+             AND (u.username ILIKE '%'||$7||'%' OR u.real_name ILIKE '%'||$7||'%' \
+                 OR u.phone ILIKE '%'||$7||'%' OR u.email ILIKE '%'||$7||'%')))";
     let rows: Vec<Membership> = sqlx::query_as(&format!(
         "SELECT {COLUMNS} FROM memberships m JOIN organizations o ON o.id=m.organization_id \
-         WHERE {predicate} ORDER BY m.id LIMIT $7 OFFSET $8"
+         WHERE {predicate} ORDER BY m.id LIMIT $8 OFFSET $9"
     ))
     .bind(organization_id)
     .bind(user_id)
     .bind(scope.as_deref())
-    .bind(member_type.map(MemberType::as_str))
+    .bind(&member_types)
     .bind(status.map(MembershipStatus::as_str))
     .bind(tenant_id)
+    .bind(keyword)
     .bind(size)
     .bind(offset)
     .fetch_all(&state.pool)
@@ -482,8 +517,8 @@ pub(super) async fn list(
         "SELECT count(*) FROM memberships m JOIN organizations o ON o.id=m.organization_id WHERE {predicate}"
     ))
     .bind(organization_id).bind(user_id).bind(scope.as_deref())
-    .bind(member_type.map(MemberType::as_str)).bind(status.map(MembershipStatus::as_str))
-    .bind(tenant_id).fetch_one(&state.pool).await?;
+    .bind(&member_types).bind(status.map(MembershipStatus::as_str))
+    .bind(tenant_id).bind(keyword).fetch_one(&state.pool).await?;
     Ok(page_json(
         rows.iter().map(|row| json!(row)).collect(),
         total,
@@ -499,6 +534,10 @@ pub(super) async fn detail(
 ) -> Result<Value, AppError> {
     authorize(state, actor, false).await?;
     let row = locate(state, id).await?;
+    let kind = MemberType::from_str(&row.member_type).map_err(|_| AppError::Unavailable)?;
+    state
+        .require(actor, access::permission(kind, false))
+        .await?;
     state
         .ensure_org_scope(actor, row.organization_id, "成员身份")
         .await?;
@@ -561,7 +600,8 @@ pub(super) async fn create(
         return Err(AppError::bad_request("客户身份不得绑定员工部门或岗位"));
     }
     let mut tx = state.pool.begin().await?;
-    let authority = authority_in_tx(&mut tx, actor, input.organization_id).await?;
+    let authority =
+        authority_in_tx(&mut tx, actor, input.organization_id, &[input.member_type]).await?;
     lock_users(&mut tx, actor, input.user_id, true).await?;
     let phone: String = sqlx::query_scalar("SELECT COALESCE(phone,'') FROM users WHERE id=$1")
         .bind(input.user_id)
@@ -601,6 +641,8 @@ pub(super) async fn create(
             return Err(AppError::bad_request("部门必须属于成员组织"));
         }
     }
+    crate::routes::positions::validate_assignment(&mut tx, input.organization_id, position, None)
+        .await?;
     let row = insert(
         &mut tx,
         input.user_id,
@@ -672,7 +714,13 @@ pub(super) async fn change_status(
     let located = locate(state, id).await?;
     protect_current_employee(actor, &located)?;
     let mut tx = state.pool.begin().await?;
-    let authority = authority_in_tx(&mut tx, actor, located.organization_id).await?;
+    let authority = authority_in_tx(
+        &mut tx,
+        actor,
+        located.organization_id,
+        &[MemberType::from_str(&located.member_type).map_err(|_| AppError::Unavailable)?],
+    )
+    .await?;
     lock_users(
         &mut tx,
         actor,
@@ -719,7 +767,13 @@ pub(super) async fn delete(
     let located = locate(state, id).await?;
     protect_current_employee(actor, &located)?;
     let mut tx = state.pool.begin().await?;
-    let authority = authority_in_tx(&mut tx, actor, located.organization_id).await?;
+    let authority = authority_in_tx(
+        &mut tx,
+        actor,
+        located.organization_id,
+        &[MemberType::from_str(&located.member_type).map_err(|_| AppError::Unavailable)?],
+    )
+    .await?;
     lock_users(&mut tx, actor, located.user_id, false).await?;
     revalidate(&mut tx, actor, located.organization_id, &authority).await?;
     let tenant_id = authority.tenant_id;
@@ -778,7 +832,16 @@ pub(super) async fn transition(
         protect_current_employee(actor, &located)?;
     }
     let mut tx = state.pool.begin().await?;
-    let authority = authority_in_tx(&mut tx, actor, located.organization_id).await?;
+    let authority = authority_in_tx(
+        &mut tx,
+        actor,
+        located.organization_id,
+        &[
+            MemberType::from_str(&located.member_type).map_err(|_| AppError::Unavailable)?,
+            input.member_type,
+        ],
+    )
+    .await?;
     lock_users(&mut tx, actor, located.user_id, true).await?;
     revalidate(&mut tx, actor, located.organization_id, &authority).await?;
     let tenant_id = authority.tenant_id;
@@ -923,6 +986,26 @@ pub(crate) async fn cleanup_employee_roles_after_departure_in_tx(
     Ok(())
 }
 
+fn redact_contacts(mut value: Value) -> Value {
+    match &mut value {
+        Value::Object(fields) => {
+            for key in ["username", "realName", "phone", "email"] {
+                fields.remove(key);
+            }
+            for child in fields.values_mut() {
+                *child = redact_contacts(child.take());
+            }
+        }
+        Value::Array(values) => {
+            for child in values {
+                *child = redact_contacts(child.take());
+            }
+        }
+        _ => {}
+    }
+    value
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn audit_change(
     tx: &mut Transaction<'_, Postgres>,
@@ -953,6 +1036,8 @@ async fn audit_change(
     {
         revoked_membership_ids.push(membership.id);
     }
+    let before = redact_contacts(before);
+    let after = redact_contacts(after);
     let detail = json!({
         "objectType":"membership", "objectId":membership.id, "before":before, "after":after,
         "actorContext":{

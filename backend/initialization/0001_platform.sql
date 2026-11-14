@@ -57,6 +57,8 @@ BEGIN
         VALUES(v_tenant,'平台管理租户','admin-tenant','平台控制层',true);
     INSERT INTO organizations(id,tenant_id,name,code,description)
         VALUES(v_root,v_tenant,'平台总部','HQ','平台管理组织');
+    INSERT INTO positions(id,organization_id,name,code)
+        VALUES(pg_temp.platform_bootstrap_uuid_v7(),v_root,'平台超级管理员','platform-admin');
     INSERT INTO users(id,username,password_hash,real_name,is_super_admin)
         VALUES(v_admin,v_username,v_hash,'平台超级管理员',true);
     INSERT INTO memberships(id,user_id,organization_id,member_type,position)
@@ -84,9 +86,11 @@ BEGIN
         ('system','租户管理','/system/tenants','Building','system:tenant',2,'组织机构'),
         ('system','组织管理','/system/organizations','Network','system:organization',3,'组织机构'),
         ('system','部门管理','/system/departments','FolderTree','system:department',4,'组织机构'),
+        ('system','岗位管理','/system/positions','UserCog','system:position',5,'组织机构'),
         ('system','授权管理','/system/authorizations','ShieldCheck','system:authorization',5,'组织机构'),
-        ('system','用户管理','/system/users','User','system:user',6,'用户与角色'),
-        ('system','客户管理','/system/customers','UsersRound','system:user',7,'用户与角色'),
+        ('system','数据授权','/system/data-grants','ShieldCheck','system:data-grant:read',6,'组织机构'),
+        ('system','员工管理','/system/users','User','system:user',6,'用户与角色'),
+        ('system','客户管理','/system/customers','UsersRound','system:customer',7,'用户与角色'),
         ('system','角色管理','/system/roles','Shield','system:role',8,'用户与角色'),
         ('system','应用管理','/system/applications','Grid3x3','system:application',9,'平台配置'),
         ('system','菜单管理','/system/menus','ListTree','system:menu',10,'平台配置'),
@@ -106,12 +110,13 @@ BEGIN
     END LOOP;
 
     FOR item IN SELECT * FROM (VALUES
+        ('/system/users','维护员工成员','system:user:write',1),
+        ('/system/users','分配员工角色','system:role:assign',2),
+        ('/system/users','管理全局账号','system:account:write',3),
+        ('/system/users','重置账号密码','system:account:reset-password',4),
+        ('/system/customers','维护客户成员','system:customer:write',1),
         ('/system/tenants','授权','system:tenant:auth',1),
         ('/system/sessions','吊销会话','system:session:revoke',1),
-        ('/system/applications','查看镜像部署','system:deployment:read',20),
-        ('/system/applications','管理镜像部署','system:deployment:write',21),
-        ('/system/applications','查看ZIP分发','system:distribution:read',22),
-        ('/system/applications','管理ZIP分发','system:distribution:write',23),
         ('/system/authorizations','查询数据授权','system:data-grant:read',1),
         ('/system/authorizations','维护数据授权','system:data-grant:write',2),
         ('/system/oauth/clients','查看客户端','system:oauth:view',1),

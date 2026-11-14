@@ -8,6 +8,8 @@ use axum::{
 use serde_json::{json, Value};
 use uuid::Uuid;
 
+use crate::membership_lifecycle::access;
+
 use crate::{
     authentication::{
         commands,
@@ -45,7 +47,11 @@ pub(super) async fn create(
         None
     };
     let mut tx = state.pool.begin().await?;
-    super::require_employee_permission_in_tx(&mut tx, actor, "system:user").await?;
+    let permission = super::creation_permission(state, actor, body).await?;
+    access::require_in_tx(&mut tx, actor, permission).await?;
+    if permission == access::ACCOUNT_WRITE {
+        access::require_account_in_tx(&mut tx, actor, permission).await?;
+    }
     super::require_scope_unchanged_in_tx(&mut tx, actor, scope.as_deref()).await?;
     let create_membership = if let Some(input) = &body.membership {
         let tenant_id = crate::membership_lifecycle::validate_new_account_membership(
@@ -56,9 +62,29 @@ pub(super) async fn create(
             json!({"tenantId":tenant_id,"organizationId":input.organization_id,"membershipId":crate::util::uuid7::new_uuid(),"memberType":input.member_type.as_str(),"position":input.position.trim(),"reason":input.reason.trim()}),
         )
     } else {
-        scope.as_ref().map(|_|json!({"tenantId":actor.tenant_id,"organizationId":actor.org_id,"membershipId":crate::util::uuid7::new_uuid()}))
+        if scope.is_some() {
+            let input = crate::membership_lifecycle::NewAccountMembership {
+                organization_id: actor.org_id,
+                member_type: crate::identity_policy::MemberType::Employee,
+                position: String::new(),
+                reason: "管理员创建员工账号".into(),
+            };
+            crate::membership_lifecycle::validate_new_account_membership(
+                state, actor, &mut tx, &input,
+            )
+            .await?;
+            Some(
+                json!({"tenantId":actor.tenant_id,"organizationId":actor.org_id,"membershipId":crate::util::uuid7::new_uuid(),"memberType":"EMPLOYEE","position":"","reason":input.reason}),
+            )
+        } else {
+            None
+        }
     };
     let followup = json!({"kind":"USER_MUTATION","commandKind":"CREATE","action":"CREATE_USER","before":null,"targetTenants":[actor.tenant_id],"createMembership":create_membership,"username":username,"welcomeTitle":welcome_title});
+    access::require_in_tx(&mut tx, actor, permission).await?;
+    if permission == access::ACCOUNT_WRITE {
+        access::require_account_in_tx(&mut tx, actor, permission).await?;
+    }
     commands::accept_in_tx(&mut tx, actor, headers, &command, followup).await?;
     tx.commit().await?;
     let receipt = commands::dispatch(state, &command).await?;
@@ -112,13 +138,26 @@ pub(crate) async fn mutate(
             actor,
             if kick {
                 "system:session:revoke"
+            } else if kind == "RESET_PASSWORD" {
+                access::PASSWORD_RESET
             } else {
-                "system:user"
+                access::ACCOUNT_WRITE
             },
         )
         .await?;
         if kick {
             crate::routes::sessions::require_in_tx(&mut tx, actor, true).await?;
+        } else {
+            access::require_account_in_tx(
+                &mut tx,
+                actor,
+                if kind == "RESET_PASSWORD" {
+                    access::PASSWORD_RESET
+                } else {
+                    access::ACCOUNT_WRITE
+                },
+            )
+            .await?;
         }
         super::require_scope_unchanged_in_tx(&mut tx, actor, scope.as_deref()).await?;
         tenants
@@ -257,8 +296,8 @@ async fn finalize_as(
             .get("position")
             .and_then(Value::as_str)
             .unwrap_or("");
-        if membership.contains_key("memberType") {
-            let input: crate::membership_lifecycle::NewAccountMembership = serde_json::from_value(json!({"organizationId":organization_id,"memberType":member_type,"position":position,"reason":membership.get("reason")})).map_err(|_|AppError::Unavailable)?;
+        {
+            let input: crate::membership_lifecycle::NewAccountMembership = serde_json::from_value(json!({"organizationId":organization_id,"memberType":member_type,"position":position,"reason":membership.get("reason").and_then(Value::as_str).unwrap_or("恢复既有员工创建")})).map_err(|_|AppError::Unavailable)?;
             let original_actor = CurrentUser {
                 user_id: actor,
                 username: followup["actorUsername"].as_str().unwrap_or("").into(),
@@ -283,6 +322,8 @@ async fn finalize_as(
                     .await?;
             crate::membership_lifecycle::validate_member_phone(&phone)?;
         }
+        crate::routes::positions::validate_assignment(&mut tx, organization_id, position, None)
+            .await?;
         let inserted=sqlx::query("INSERT INTO memberships(id,user_id,organization_id,member_type,position) VALUES($1,$2,$3,$4,$5)").bind(membership_id).bind(target).bind(organization_id).bind(member_type).bind(position).execute(&mut *tx).await?.rows_affected();
         if inserted != 1 {
             return Err(AppError::Unavailable);
@@ -398,8 +439,28 @@ async fn accessible(
             state.require_platform(user).await?;
             state.require(user, "system:session").await?;
             state.require(user, "system:session:revoke").await?;
+        } else if followup["commandKind"] == "CREATE" && followup["createMembership"].is_object() {
+            let kind = match followup["createMembership"]["memberType"]
+                .as_str()
+                .unwrap_or("EMPLOYEE")
+            {
+                "EMPLOYEE" => crate::identity_policy::MemberType::Employee,
+                "CUSTOMER" => crate::identity_policy::MemberType::Customer,
+                _ => return Err(AppError::Unavailable),
+            };
+            state.require(user, access::permission(kind, true)).await?;
         } else {
-            state.require(user, "system:user").await?;
+            state.require_platform(user).await?;
+            state
+                .require(
+                    user,
+                    if followup["commandKind"] == "RESET_PASSWORD" {
+                        access::PASSWORD_RESET
+                    } else {
+                        access::ACCOUNT_WRITE
+                    },
+                )
+                .await?;
         }
     }
     Ok((target, status, digest, receipt))

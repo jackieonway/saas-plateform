@@ -1,5 +1,5 @@
 import { api } from "@/lib/api"
-import type { RolePayload, RoleRecord } from "./types"
+import type { AuthorizationResp, RolePayload } from "./types"
 
 export const rolesApi = {
   list: (params: {
@@ -23,6 +23,7 @@ export const rolesApi = {
   remove: (id: string) => api.del(`/api/roles/${id}`),
 
   menus: (id: string) => api.get<{ menuIds: string[] }>(`/api/roles/${id}/menus`),
+  menuOptions: (id: string) => api.get<AuthorizationResp>(`/api/roles/${id}/menu-options`),
   saveMenus: (id: string, menuIds: string[]) => api.put(`/api/roles/${id}/menus`, { menuIds }),
 
   users: (id: string) => api.get<unknown>(`/api/roles/${id}/users`),

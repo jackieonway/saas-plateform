@@ -73,7 +73,7 @@ function customerBinding(input: Record<string, unknown>, targetType: MembershipM
   return { accountBindingConfirmed: true, bindingSource: source }
 }
 
-const membershipKeys = ["id", "userId", "organizationId", "memberType", "status", "identityVersion", "departmentId", "position", "updatedAt"] as const
+const membershipKeys = ["id", "userId", "username", "realName", "phone", "email", "organizationId", "memberType", "status", "identityVersion", "departmentId", "position", "updatedAt"] as const
 
 function record(value: Record<string, unknown>): MembershipRecord {
   const type = memberType(value.memberType)
@@ -83,6 +83,7 @@ function record(value: Record<string, unknown>): MembershipRecord {
   if (type === "CUSTOMER" && (departmentId !== null || position !== "")) invalid("客户身份不得携带员工部门或岗位")
   return {
     id: membershipId(value.id), userId: membershipId(value.userId), organizationId: membershipId(value.organizationId),
+    username: text(value.username), realName: text(value.realName), phone: text(value.phone), email: text(value.email),
     memberType: type, status: status(value.status), identityVersion: integer(value.identityVersion, 1),
     departmentId, position, updatedAt,
   }
@@ -93,14 +94,23 @@ export function parseMembershipRecord(value: unknown): MembershipRecord {
 }
 
 export function parseMembershipCapabilities(value: unknown): MembershipCapabilities {
-  const input = exact(value, ["lifecycleEnabled", "customerMembershipsEnabled", "dualMembershipsEnabled"])
-  for (const key of ["lifecycleEnabled", "customerMembershipsEnabled", "dualMembershipsEnabled"]) {
+  const input = exact(value, ["lifecycleEnabled", "customerMembershipsEnabled", "dualMembershipsEnabled", "employee", "customer", "canAssignRoles", "canManageAccount", "canResetPassword"])
+  for (const key of ["lifecycleEnabled", "customerMembershipsEnabled", "dualMembershipsEnabled", "canAssignRoles", "canManageAccount", "canResetPassword"]) {
     if (typeof input[key] !== "boolean") invalid("成员生命周期能力响应无效")
+  }
+  const permission = (key: "employee" | "customer") => {
+    const item = exact(input[key], ["canRead", "canWrite"])
+    if (typeof item.canRead !== "boolean" || typeof item.canWrite !== "boolean") invalid("成员类型权限响应无效")
+    return { canRead: item.canRead as boolean, canWrite: item.canWrite as boolean }
   }
   return {
     lifecycleEnabled: input.lifecycleEnabled as boolean,
     customerMembershipsEnabled: input.customerMembershipsEnabled as boolean,
     dualMembershipsEnabled: input.dualMembershipsEnabled as boolean,
+    employee: permission("employee"), customer: permission("customer"),
+    canAssignRoles: input.canAssignRoles as boolean,
+    canManageAccount: input.canManageAccount as boolean,
+    canResetPassword: input.canResetPassword as boolean,
   }
 }
 
@@ -170,6 +180,8 @@ export function membershipWriteBlockedReason(
   let gates: MembershipCapabilities
   try { gates = parseMembershipCapabilities(capabilities) } catch { return "成员生命周期能力无效，请重新读取" }
   if (!gates.lifecycleEnabled) return "服务端尚未开放成员生命周期写入"
+  if (!targetType) return "尚未明确本次操作的成员类型"
+  if (!(targetType === "EMPLOYEE" ? gates.employee : gates.customer).canWrite) return targetType === "EMPLOYEE" ? "没有员工成员维护权限" : "没有客户成员维护权限"
   if ((action === "create" || action === "secondIdentity" || action === "replaceIdentity")
     && targetType === "CUSTOMER" && !gates.customerMembershipsEnabled) return "服务端尚未开放客户身份创建"
   if ((action === "secondIdentity" || action === "replaceIdentity") && !gates.dualMembershipsEnabled) return "服务端尚未开放同组织身份组合操作"
@@ -218,7 +230,7 @@ export function buildMembershipStatusChange(
   capabilities: MembershipCapabilities | null | undefined, currentMembershipId?: string,
 ): MembershipStatusBody {
   const member = parseMembershipRecord(row)
-  requireWritable(capabilities, "status")
+  requireWritable(capabilities, "status", member.memberType)
   requireNotCurrentEmployee(member, currentMembershipId)
   return canonicalMembershipStatusBody({ status: nextStatus, expectedIdentityVersion: member.identityVersion, reason: changeReason })
 }
@@ -228,7 +240,7 @@ export function buildMembershipDelete(
   capabilities: MembershipCapabilities | null | undefined, currentMembershipId?: string,
 ): DeleteMembershipBody {
   const member = parseMembershipRecord(row)
-  requireWritable(capabilities, "delete")
+  requireWritable(capabilities, "delete", member.memberType)
   requireNotCurrentEmployee(member, currentMembershipId)
   return canonicalMembershipDeleteBody({ expectedIdentityVersion: member.identityVersion, reason: changeReason })
 }
@@ -252,6 +264,7 @@ export function buildIdentityTransition(
   const member = parseMembershipRecord(source), targetType = memberType(intent.memberType)
   if (intent.mode !== "secondIdentity" && intent.mode !== "replaceIdentity") invalid("身份组合操作无效")
   requireWritable(capabilities, intent.mode, targetType)
+  requireWritable(capabilities, "status", member.memberType)
   if (intent.mode === "replaceIdentity") requireNotCurrentEmployee(member, currentMembershipId)
   if (targetType === member.memberType) invalid("目标类型须与源身份不同，不能原地修改成员类型")
   if (!Object.hasOwn(intent, "target") || intent.target === undefined) invalid("请先重新读取同账号同组织的目标身份")

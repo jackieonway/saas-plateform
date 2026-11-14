@@ -5,11 +5,14 @@ import { componentFixture, success, pending, failure, elements, button } from '.
 const role = { id: 'role-a', name: 'Role A', organizationId: 'org-a', organizationName: 'Org A' }
 const user = { id: 'user-a', memberships: [{ organizationId: 'org-a', organizationName: 'Org A', memberType: 'EMPLOYEE', status: 'ENABLED' }] }
 const props = value => ({ ...value, onClose() {}, onSaved() {} })
+const authorizationPolicy = componentFixture('src/lib/authorization-editor-policy.ts', []).exports
 const userPageFixture = (names, dependencies = {}) => componentFixture('src/pages/system/users/UsersPage.tsx', names, {
+  '@/stores/auth': { useAuthStore: selector => selector({ contextKey: 'employee-test' }) },
   './UserManagementActions': { UserManagementActions: 'UserManagementActions' },
   './MembershipDirectory': { MembershipDirectory: 'MembershipDirectory' },
   './MembershipActionDialog': { MembershipActionDialog: 'MembershipActionDialog' },
   './membership-model': { membershipWriteBlockedReason: () => null },
+  './useAccountOperationRecovery': { useAccountOperationRecovery: () => ({ blocked: false, state: { phase: 'idle' } }) },
   ...dependencies,
 })
 
@@ -33,8 +36,10 @@ test('role member replacement is blocked until existing assignments and candidat
 })
 
 test('failed role menu reads display an error and cannot overwrite permissions', () => {
-  const f = componentFixture('src/pages/system/roles/RolesPage.tsx', ['RoleMenusDialog'])
-  f.queries.set('authorizations', success({ applications: [{ id: 'app-a', authorized: true }], menus: {} }))
+  const f = componentFixture('src/pages/system/roles/RolesPage.tsx', ['RoleMenusDialog'], {
+    '@/lib/authorization-editor-policy': authorizationPolicy,
+  })
+  f.queries.set('role-menu-options', success({ applications: [{ id: 'app-a', authorized: true }], menus: {}, canManage: true }))
   f.queries.set('role-menus', failure())
   const tree = f.render('RoleMenusDialog', props({ role }))
   assert.equal(button(tree, '保存权限').props.disabled, true)

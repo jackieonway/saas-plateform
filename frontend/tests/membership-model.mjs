@@ -30,9 +30,12 @@ const {
   buildIdentityTransition, legacyEmployeeMembershipItems, oppositeMemberType,
 } = model
 const id = number => `019d0000-0000-7000-8000-${String(number).padStart(12, '0')}`
-const caps = () => ({ lifecycleEnabled: true, customerMembershipsEnabled: true, dualMembershipsEnabled: true })
+const caps = () => ({ lifecycleEnabled: true, customerMembershipsEnabled: true, dualMembershipsEnabled: true,
+  employee: { canRead: true, canWrite: true }, customer: { canRead: true, canWrite: true },
+  canAssignRoles: true, canManageAccount: true, canResetPassword: true })
 const row = (memberType = 'EMPLOYEE', extra = {}) => ({
   id: id(memberType === 'EMPLOYEE' ? 3 : 4), userId: id(1), organizationId: id(2),
+  username: 'member', realName: '测试成员', phone: '13800000001', email: '',
   memberType, status: 'ENABLED', identityVersion: 7, departmentId: null, position: '',
   updatedAt: '2026-10-24T12:00:00Z', ...extra,
 })
@@ -49,7 +52,7 @@ const invalid = operation => assert.throws(operation, error => error.name === 'M
 const fixture = handler => sessionFixture(handler, { sourceRoot })
 const api = f => f.load('src/api/memberships.ts').membershipsApi
 
-test('capabilities accept exactly three booleans and never infer enabled from missing/unknown values', () => {
+test('capabilities require lifecycle flags and explicit member and account permissions', () => {
   assert.deepEqual(plain(parseMembershipCapabilities(caps())), caps())
   for (const value of [null, {}, { ...caps(), lifecycleEnabled: 'true' }, { ...caps(), dualMembershipsEnabled: 1 },
     { ...caps(), productionEnabled: true }, { lifecycleEnabled: true, customerMembershipsEnabled: true }]) {
@@ -189,17 +192,17 @@ test('legacy bulk projection retains disabled employees and excludes customer id
   invalid(() => legacyEmployeeMembershipItems([employee, row('EMPLOYEE', { id: id(9) })]))
 })
 
-test('typed client reads use the capabilities/detail paths and only the seven documented list filters', async () => {
+test('typed client reads use the capabilities/detail paths and documented list filters including keyword', async () => {
   const f = await fixture(async url => url === '/api/memberships/capabilities' ? json(200, caps())
     : url.includes('?') ? json(200, { records: [row('CUSTOMER', { status: 'DISABLED' })], total: 1, page: 2, size: 20 }) : json(200, row()))
   const signal = new AbortController().signal
   assert.deepEqual(plain(await api(f).capabilities(signal)), caps())
   assert.equal((await api(f).detail(id(3))).id, id(3))
-  await api(f).list({ userId: id(1), organizationId: id(2), tenantId: id(8), memberType: 'CUSTOMER', status: 'DISABLED', page: 2, size: 20, keyword: 'must-not-forward' })
+  await api(f).list({ userId: id(1), organizationId: id(2), tenantId: id(8), memberType: 'CUSTOMER', status: 'DISABLED', page: 2, size: 20, keyword: '客户电话', unknownFilter: 'must-not-forward' })
   assert.equal(f.calls[0].url, '/api/memberships/capabilities')
   assert.equal(f.calls[1].url, `/api/memberships/${id(3)}`)
   const params = new URL(f.calls[2].url, 'https://platform.test').searchParams
-  assert.deepEqual(Object.fromEntries(params), { userId: id(1), organizationId: id(2), tenantId: id(8), memberType: 'CUSTOMER', status: 'DISABLED', page: '2', size: '20' })
+  assert.deepEqual(Object.fromEntries(params), { userId: id(1), organizationId: id(2), tenantId: id(8), memberType: 'CUSTOMER', status: 'DISABLED', page: '2', size: '20', keyword: '客户电话' })
   assert.equal(f.calls[0].options.headers.Authorization, 'Bearer expired-access')
 })
 

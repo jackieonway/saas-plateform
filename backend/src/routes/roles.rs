@@ -22,7 +22,17 @@ pub fn routes() -> Router<AppState> {
         .route("/api/roles", get(list).post(create))
         .route("/api/roles/{id}", put(update).delete(delete))
         .route("/api/roles/{id}/menus", get(get_menus).put(put_menus))
+        .route("/api/roles/{id}/menu-options", get(get_menu_options))
         .route("/api/roles/{id}/users", get(get_users).put(put_users))
+}
+
+async fn require_role_read(state: &AppState, user: &CurrentUser) -> Result<(), AppError> {
+    let permissions = state.context_permissions(user).await?;
+    if permissions.contains("system:role") || permissions.contains("system:role:assign") {
+        Ok(())
+    } else {
+        Err(AppError::forbidden("无角色读取权限"))
+    }
 }
 
 #[derive(sqlx::FromRow, serde::Serialize)]
@@ -59,9 +69,7 @@ async fn list(
     user: CurrentUser,
     Query(params): Query<HashMap<String, String>>,
 ) -> Result<Json<Value>, AppError> {
-    RequirePermission("system:role")
-        .check(&state, &user)
-        .await?;
+    require_role_read(&state, &user).await?;
     let (page, size, offset) = paging(&params);
     let kw = params.get("keyword").cloned().unwrap_or_default();
     let scoped_orgs = state.scoped_org_ids(&user).await?;
@@ -433,6 +441,27 @@ async fn delete(
 }
 
 /// GET /api/roles/{id}/menus
+async fn get_menu_options(
+    State(state): State<AppState>,
+    user: CurrentUser,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, AppError> {
+    RequirePermission("system:role")
+        .check(&state, &user)
+        .await?;
+    let id = id
+        .parse_uuid7()
+        .map_err(|_| AppError::bad_request("ID 格式错误"))?;
+    let loaded = load_role_org(&state.pool, id).await?;
+    let org = loaded.0;
+    ensure_role_in_scope(&state, &user, loaded).await?;
+    let mut tx = state.pool.begin().await?;
+    let options =
+        crate::grant_policy::organization_options_in_tx(&mut tx, &user, org, true).await?;
+    tx.commit().await?;
+    Ok(Json(options))
+}
+
 async fn get_menus(
     State(state): State<AppState>,
     user: CurrentUser,
@@ -492,6 +521,7 @@ async fn put_menus(
     }
     let scoped_orgs = state.scoped_org_ids(&user).await?;
     let mut tx = state.pool.begin().await?;
+    crate::grant_policy::lock_tenant_in_tx(&mut tx, tenant_id).await?;
     lock_actor(&mut tx, &user).await?;
     let role = lock_role(&mut tx, id).await?;
     revalidate_actor(&mut tx, &user, scoped_orgs.as_deref()).await?;
@@ -504,11 +534,13 @@ async fn put_menus(
             .fetch_all(&mut *tx)
             .await?;
     if !unique.is_empty() {
-        let n: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM menus m WHERE m.id = ANY($1) \
+        let grant_guard = crate::grant_policy::menu_guard("$2", "m.id");
+        let n: i64 = sqlx::query_scalar(&format!(
+            "SELECT count(*) FROM menus m JOIN applications a ON a.id=m.application_id \
+             WHERE m.id = ANY($1) AND m.status='ENABLED' AND a.status='ENABLED' AND ({grant_guard}) \
              AND EXISTS(SELECT 1 FROM organization_menus om WHERE om.organization_id = $2 AND om.menu_id = m.id) \
-             AND EXISTS(SELECT 1 FROM tenant_menus tm WHERE tm.tenant_id = $3 AND tm.menu_id = m.id)",
-        )
+             AND EXISTS(SELECT 1 FROM tenant_menus tm JOIN tenant_applications ta ON ta.tenant_id=tm.tenant_id AND ta.application_id=m.application_id WHERE tm.tenant_id = $3 AND tm.menu_id = m.id)"
+        ))
         .bind(&unique)
         .bind(org_id)
         .bind(tenant_id)
@@ -518,6 +550,12 @@ async fn put_menus(
             return Err(AppError::bad_request("存在超出组织授权范围的菜单"));
         }
     }
+    let added: Vec<Uuid> = unique
+        .iter()
+        .copied()
+        .filter(|id| !before_ids.contains(id))
+        .collect();
+    crate::grant_policy::ensure_menus_delegable_in_tx(&mut tx, &user, &added).await?;
     sqlx::query("DELETE FROM role_menus WHERE role_id = $1")
         .bind(id)
         .execute(&mut *tx)
@@ -572,9 +610,7 @@ async fn get_users(
     user: CurrentUser,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, AppError> {
-    RequirePermission("system:role")
-        .check(&state, &user)
-        .await?;
+    require_role_read(&state, &user).await?;
     let id: Uuid = id
         .parse_uuid7()
         .map_err(|_| AppError::bad_request("ID 格式错误"))?;
@@ -617,7 +653,7 @@ async fn put_users(
     Path(id): Path<String>,
     ApiJson(body): ApiJson<RoleUsersBody>,
 ) -> Result<Json<Value>, AppError> {
-    RequirePermission("system:role")
+    RequirePermission("system:role:assign")
         .check(&state, &user)
         .await?;
     let id: Uuid = id
@@ -648,7 +684,8 @@ async fn put_users(
         .bind(&account_locks)
         .execute(&mut *tx)
         .await?;
-    revalidate_actor(&mut tx, &user, scoped_orgs.as_deref()).await?;
+    super::users::require_scope_unchanged_in_tx(&mut tx, &user, scoped_orgs.as_deref()).await?;
+    super::users::require_employee_permission_in_tx(&mut tx, &user, "system:role:assign").await?;
     if !unique.is_empty() {
         let n: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM users u WHERE u.id = ANY($1) AND u.status='ENABLED' \
@@ -669,7 +706,8 @@ async fn put_users(
         }
     }
     let role = lock_role(&mut tx, id).await?;
-    revalidate_actor(&mut tx, &user, scoped_orgs.as_deref()).await?;
+    super::users::require_scope_unchanged_in_tx(&mut tx, &user, scoped_orgs.as_deref()).await?;
+    super::users::require_employee_permission_in_tx(&mut tx, &user, "system:role:assign").await?;
     for uid in &unique {
         super::users::ensure_role_membership_in_tx(&mut tx, *uid, org_id).await?;
     }
@@ -685,6 +723,20 @@ async fn put_users(
     .bind(org_id)
     .fetch_all(&mut *tx)
     .await?;
+    let added_users: Vec<Uuid> = unique
+        .iter()
+        .copied()
+        .filter(|uid| !before_bindings.iter().any(|(existing, _)| existing == uid))
+        .collect();
+    for target in &added_users {
+        crate::membership_lifecycle::access::require_role_assignment_in_tx(
+            &mut tx,
+            &user,
+            *target,
+            &[id],
+        )
+        .await?;
+    }
     sqlx::query(&format!(
         "DELETE FROM user_roles ur WHERE ur.role_id = $1 AND ur.organization_id=$3 \
         AND {employee_support} AND ($2::uuid[] IS NULL OR ur.organization_id = ANY($2))",
@@ -743,7 +795,17 @@ async fn put_users(
     for uid in &unique {
         super::users::ensure_role_membership_in_tx(&mut tx, *uid, org_id).await?;
     }
-    revalidate_actor(&mut tx, &user, scoped_orgs.as_deref()).await?;
+    super::users::require_scope_unchanged_in_tx(&mut tx, &user, scoped_orgs.as_deref()).await?;
+    super::users::require_employee_permission_in_tx(&mut tx, &user, "system:role:assign").await?;
+    for target in &added_users {
+        crate::membership_lifecycle::access::require_role_assignment_in_tx(
+            &mut tx,
+            &user,
+            *target,
+            &[id],
+        )
+        .await?;
+    }
     tx.commit().await?;
     state.invalidate_perm_cache();
     Ok(Json(json!({"ok": true})))
