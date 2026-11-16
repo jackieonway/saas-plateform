@@ -82,9 +82,9 @@ pub async fn initialize(pool: &PgPool, config: &crate::config::Config) -> anyhow
         true,
     )
     .await?;
-    insert_membership(&mut tx, administrator, root, None, "平台管理员").await?;
     sqlx::query("INSERT INTO positions(id,organization_id,name,code) VALUES($1,$2,'平台管理员','platform-admin')")
         .bind(crate::util::uuid7::new_uuid()).bind(root).execute(&mut *tx).await?;
+    insert_membership(&mut tx, administrator, root, None, "平台管理员").await?;
     let role = insert_role(
         &mut tx,
         tenant,
@@ -305,6 +305,7 @@ pub async fn initialize(pool: &PgPool, config: &crate::config::Config) -> anyhow
             initialize_data_grant_permissions(&mut tx, system, menu, tenant, root, role).await?;
         }
     }
+    saas_platform_backend::database::permissions::initialize_in_tx(&mut tx).await?;
     tx.commit().await?;
     tracing::info!(
         event = "PRODUCTION_BOOTSTRAP_COMPLETE",
@@ -871,7 +872,11 @@ pub async fn run(pool: &PgPool) -> anyhow::Result<()> {
     grant_user_role(&mut tx, zhangsan, org_admin_role, east).await?;
     grant_user_role(&mut tx, lisi, common_role, root).await?;
     grant_user_role(&mut tx, wangwu, common_role, root).await?;
+    grant_candidate_member_role(&mut tx, wangwu, common_role, north).await?;
     grant_user_role(&mut tx, tianqi, common_role, root).await?;
+    // The legacy fixture stores this ancestor role at its definition org. The
+    // candidate source explicitly targets the employee's actual Shanghai member.
+    grant_candidate_member_role(&mut tx, tianqi, common_role, shanghai).await?;
 
     // ===== 租户授权: 全部应用 + 全部菜单 =====
     for a in [sys, athena, hermes] {
@@ -1026,6 +1031,7 @@ pub async fn run(pool: &PgPool) -> anyhow::Result<()> {
         grant_org_menu(&mut tx, star_root, m).await?;
     }
 
+    saas_platform_backend::database::permissions::initialize_in_tx(&mut tx).await?;
     tx.commit().await?;
     tracing::info!(
         "种子数据写入完成: 2 租户(含 1 平台租户) / 3 应用 / 29 菜单 / 7 组织 / 6 部门 / 6 用户 / 4 角色 / 4 OAuth 客户端"
@@ -1268,13 +1274,45 @@ async fn insert_membership(
     dept: Option<Uuid>,
     position: &str,
 ) -> anyhow::Result<()> {
+    let membership = crate::util::uuid7::new_uuid();
     sqlx::query("INSERT INTO memberships (user_id, organization_id, department_id, position, member_type, id) VALUES ($1, $2, $3, $4, 'EMPLOYEE', $5)")
         .bind(user)
         .bind(org)
         .bind(dept)
         .bind(position)
-        .bind(crate::util::uuid7::new_uuid()).execute(&mut **tx)
+        .bind(membership).execute(&mut **tx)
         .await?;
+    if let Some(department) = dept {
+        sqlx::query("INSERT INTO membership_departments(id,membership_id,organization_id,department_id,is_primary,valid_from) VALUES($1,$2,$3,$4,true,now())")
+            .bind(Uuid::now_v7()).bind(membership).bind(org).bind(department).execute(&mut **tx).await?;
+    }
+    if !position.is_empty() {
+        let existing: Option<Uuid> =
+            sqlx::query_scalar("SELECT id FROM positions WHERE organization_id=$1 AND name=$2")
+                .bind(org)
+                .bind(position)
+                .fetch_optional(&mut **tx)
+                .await?;
+        let position_id = match existing {
+            Some(id) => id,
+            None => {
+                let id = Uuid::now_v7();
+                let code = format!("seed-{}", &id.simple().to_string()[..26]);
+                sqlx::query(
+                    "INSERT INTO positions(id,organization_id,name,code) VALUES($1,$2,$3,$4)",
+                )
+                .bind(id)
+                .bind(org)
+                .bind(position)
+                .bind(code)
+                .execute(&mut **tx)
+                .await?;
+                id
+            }
+        };
+        sqlx::query("INSERT INTO membership_position_assignments(id,membership_id,organization_id,position_id,department_id,valid_from) VALUES($1,$2,$3,$4,$5,now())")
+            .bind(Uuid::now_v7()).bind(membership).bind(org).bind(position_id).bind(dept).execute(&mut **tx).await?;
+    }
     Ok(())
 }
 
@@ -1325,6 +1363,21 @@ async fn grant_user_role(
         .bind(org)
         .execute(&mut **tx)
         .await?;
+    grant_candidate_member_role(tx, user, role, org).await?;
+    Ok(())
+}
+
+async fn grant_candidate_member_role(
+    tx: &mut Transaction<'_, Postgres>,
+    user: Uuid,
+    role: Uuid,
+    org: Uuid,
+) -> anyhow::Result<()> {
+    sqlx::query("INSERT INTO membership_roles(id,membership_id,organization_id,tenant_id,role_id,valid_from) \
+        SELECT $1,m.id,m.organization_id,o.tenant_id,$2,now() FROM memberships m JOIN organizations o ON o.id=m.organization_id \
+        WHERE m.user_id=$3 AND m.organization_id=$4 AND m.member_type='EMPLOYEE' \
+        AND NOT EXISTS(SELECT 1 FROM membership_roles assigned WHERE assigned.membership_id=m.id AND assigned.role_id=$2)")
+        .bind(Uuid::now_v7()).bind(role).bind(user).bind(org).execute(&mut **tx).await?;
     Ok(())
 }
 

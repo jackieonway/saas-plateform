@@ -8,6 +8,7 @@ pub mod bootstrap;
 mod imported;
 pub mod menu_catalog;
 mod migrate_only;
+pub mod permissions;
 pub mod regions;
 pub use imported::{ImportedDatabase, ImportedDatabaseError};
 pub use migrate_only::{

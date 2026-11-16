@@ -20,6 +20,7 @@ DECLARE
     v_hash text := current_setting('saas.bootstrap.password_hash');
     v_tenant uuid; v_root uuid; v_admin uuid; v_role uuid;
     v_system uuid; v_hermes uuid; v_menu uuid; v_parent uuid;
+    v_member uuid; v_position uuid;
     item record;
 BEGIN
     IF NOT EXISTS(SELECT 1 FROM public._sqlx_migrations WHERE version=1 AND success) THEN
@@ -53,19 +54,27 @@ BEGIN
     v_role := pg_temp.platform_bootstrap_uuid_v7();
     v_system := pg_temp.platform_bootstrap_uuid_v7();
     v_hermes := pg_temp.platform_bootstrap_uuid_v7();
+    v_member := pg_temp.platform_bootstrap_uuid_v7();
+    v_position := pg_temp.platform_bootstrap_uuid_v7();
     INSERT INTO tenants(id,name,code,description,is_platform)
         VALUES(v_tenant,'平台管理租户','admin-tenant','平台控制层',true);
     INSERT INTO organizations(id,tenant_id,name,code,description)
         VALUES(v_root,v_tenant,'平台总部','HQ','平台管理组织');
     INSERT INTO positions(id,organization_id,name,code)
-        VALUES(pg_temp.platform_bootstrap_uuid_v7(),v_root,'平台超级管理员','platform-admin');
+        VALUES(v_position,v_root,'平台超级管理员','platform-admin');
     INSERT INTO users(id,username,password_hash,real_name,is_super_admin)
         VALUES(v_admin,v_username,v_hash,'平台超级管理员',true);
     INSERT INTO memberships(id,user_id,organization_id,member_type,position)
-        VALUES(pg_temp.platform_bootstrap_uuid_v7(),v_admin,v_root,'EMPLOYEE','平台超级管理员');
+        VALUES(v_member,v_admin,v_root,'EMPLOYEE','平台超级管理员');
     INSERT INTO roles(id,tenant_id,organization_id,name,code,description,built_in)
         VALUES(v_role,v_tenant,v_root,'平台管理员','super_admin','平台内置管理角色',true);
     INSERT INTO user_roles(user_id,role_id,organization_id) VALUES(v_admin,v_role,v_root);
+    -- Candidate relations are initialized once; the active authorizer still
+    -- uses its old source until the later unified evaluator is installed.
+    INSERT INTO membership_roles(id,membership_id,organization_id,tenant_id,role_id,valid_from)
+        VALUES(pg_temp.platform_bootstrap_uuid_v7(),v_member,v_root,v_tenant,v_role,now());
+    INSERT INTO membership_position_assignments(id,membership_id,organization_id,position_id,department_id,valid_from)
+        VALUES(pg_temp.platform_bootstrap_uuid_v7(),v_member,v_root,v_position,NULL,now());
 
     INSERT INTO applications(id,code,name,icon,base_path,sort_order,allowed_member_types) VALUES
         (v_system,'system','系统管理','LayoutGrid','/system',1,ARRAY['EMPLOYEE']),

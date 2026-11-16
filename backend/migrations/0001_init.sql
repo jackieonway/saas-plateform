@@ -8,6 +8,8 @@ SET xmloption = content;
 SET client_min_messages = warning;
 
 CREATE EXTENSION IF NOT EXISTS pg_trgm WITH SCHEMA public;
+-- UUID equality + half-open time ranges enforce concurrent relation uniqueness.
+CREATE EXTENSION IF NOT EXISTS btree_gist WITH SCHEMA public;
 
 CREATE FUNCTION public.application_effective_entry(app_id uuid, env text) RETURNS TABLE(runtime_mode text, entry_type text, entry_url text, version text, id uuid, source text, proxy_enabled boolean)
     LANGUAGE sql STABLE
@@ -4138,3 +4140,221 @@ LANGUAGE sql STABLE SET search_path TO pg_catalog,public AS $$
         AND atttypid='text'::regtype AND attnotnull AND NOT attisdropped)=2
       AND EXISTS(SELECT 1 FROM pg_trigger WHERE tgrelid='public.bff_sessions'::regclass AND tgname='bff_public_source_immutable' AND tgenabled='O' AND NOT tgisinternal))
 $$;
+
+-- Phase 02 candidate storage. No HTTP route or runtime authorizer reads these
+-- relations until the later unified evaluator is installed in an isolated target.
+ALTER TABLE public.memberships
+    ADD COLUMN relationship_version bigint NOT NULL DEFAULT 1 CHECK (relationship_version > 0),
+    ADD CONSTRAINT memberships_id_organization_unique UNIQUE (id, organization_id);
+ALTER TABLE public.positions ADD CONSTRAINT positions_id_organization_unique UNIQUE (id, organization_id);
+ALTER TABLE public.roles ADD CONSTRAINT roles_id_tenant_unique UNIQUE (id, tenant_id);
+
+CREATE FUNCTION public.protect_membership_relationship_revision() RETURNS trigger
+    LANGUAGE plpgsql SET search_path TO 'pg_catalog','public' AS $$
+BEGIN
+    IF NEW.relationship_version < OLD.relationship_version THEN
+        RAISE EXCEPTION 'member relationship version cannot decrease' USING ERRCODE='23514';
+    END IF;
+    RETURN NEW;
+END $$;
+CREATE TRIGGER membership_relationship_revision BEFORE UPDATE ON public.memberships
+    FOR EACH ROW EXECUTE FUNCTION public.protect_membership_relationship_revision();
+
+CREATE TABLE public.membership_departments (
+    id uuid PRIMARY KEY CHECK (public.is_uuid_v7(id)),
+    membership_id uuid NOT NULL,
+    organization_id uuid NOT NULL,
+    department_id uuid NOT NULL,
+    is_primary boolean NOT NULL DEFAULT false,
+    status text NOT NULL DEFAULT 'ENABLED' CHECK (status IN ('ENABLED','DISABLED')),
+    valid_from timestamptz NOT NULL,
+    valid_until timestamptz,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    updated_at timestamptz NOT NULL DEFAULT now(),
+    CHECK (isfinite(valid_from) AND (valid_until IS NULL OR (isfinite(valid_until) AND valid_until > valid_from))),
+    FOREIGN KEY (membership_id,organization_id) REFERENCES public.memberships(id,organization_id) ON DELETE CASCADE,
+    FOREIGN KEY (department_id,organization_id) REFERENCES public.departments(id,organization_id),
+    CONSTRAINT membership_departments_period_unique EXCLUDE USING gist
+        (membership_id WITH =, department_id WITH =, tstzrange(valid_from,valid_until,'[)') WITH &&)
+        WHERE (status='ENABLED'),
+    CONSTRAINT membership_departments_primary_unique EXCLUDE USING gist
+        (membership_id WITH =, tstzrange(valid_from,valid_until,'[)') WITH &&)
+        WHERE (status='ENABLED' AND is_primary)
+);
+
+CREATE TABLE public.membership_position_assignments (
+    id uuid PRIMARY KEY CHECK (public.is_uuid_v7(id)),
+    membership_id uuid NOT NULL,
+    organization_id uuid NOT NULL,
+    position_id uuid NOT NULL,
+    department_id uuid,
+    status text NOT NULL DEFAULT 'ENABLED' CHECK (status IN ('ENABLED','DISABLED')),
+    valid_from timestamptz NOT NULL,
+    valid_until timestamptz,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    updated_at timestamptz NOT NULL DEFAULT now(),
+    CHECK (isfinite(valid_from) AND (valid_until IS NULL OR (isfinite(valid_until) AND valid_until > valid_from))),
+    FOREIGN KEY (membership_id,organization_id) REFERENCES public.memberships(id,organization_id) ON DELETE CASCADE,
+    FOREIGN KEY (position_id,organization_id) REFERENCES public.positions(id,organization_id),
+    FOREIGN KEY (department_id,organization_id) REFERENCES public.departments(id,organization_id),
+    CONSTRAINT membership_positions_department_unique EXCLUDE USING gist
+        (membership_id WITH =, position_id WITH =, department_id WITH =, tstzrange(valid_from,valid_until,'[)') WITH &&)
+        WHERE (status='ENABLED' AND department_id IS NOT NULL),
+    CONSTRAINT membership_positions_organization_unique EXCLUDE USING gist
+        (membership_id WITH =, position_id WITH =, tstzrange(valid_from,valid_until,'[)') WITH &&)
+        WHERE (status='ENABLED' AND department_id IS NULL)
+);
+
+CREATE TABLE public.membership_roles (
+    id uuid PRIMARY KEY CHECK (public.is_uuid_v7(id)),
+    membership_id uuid NOT NULL,
+    organization_id uuid NOT NULL,
+    tenant_id uuid NOT NULL,
+    role_id uuid NOT NULL,
+    status text NOT NULL DEFAULT 'ENABLED' CHECK (status IN ('ENABLED','DISABLED')),
+    valid_from timestamptz NOT NULL,
+    valid_until timestamptz,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    updated_at timestamptz NOT NULL DEFAULT now(),
+    CHECK (isfinite(valid_from) AND (valid_until IS NULL OR (isfinite(valid_until) AND valid_until > valid_from))),
+    FOREIGN KEY (membership_id,organization_id) REFERENCES public.memberships(id,organization_id) ON DELETE CASCADE,
+    FOREIGN KEY (organization_id,tenant_id) REFERENCES public.organizations(id,tenant_id),
+    FOREIGN KEY (role_id,tenant_id) REFERENCES public.roles(id,tenant_id),
+    CONSTRAINT membership_roles_period_unique EXCLUDE USING gist
+        (membership_id WITH =, role_id WITH =, tstzrange(valid_from,valid_until,'[)') WITH &&)
+        WHERE (status='ENABLED')
+);
+
+CREATE INDEX membership_departments_target ON public.membership_departments(membership_id,organization_id);
+CREATE INDEX membership_positions_target ON public.membership_position_assignments(membership_id,organization_id);
+CREATE INDEX membership_roles_target ON public.membership_roles(membership_id,organization_id);
+
+CREATE TABLE public.application_permissions (
+    id uuid PRIMARY KEY CHECK (public.is_uuid_v7(id)),
+    application_id uuid NOT NULL REFERENCES public.applications(id),
+    code varchar(100) NOT NULL CHECK (code=btrim(code) AND length(code)>0),
+    kind text NOT NULL CHECK (kind IN ('PAGE','OPERATION')),
+    status text NOT NULL DEFAULT 'ENABLED' CHECK (status IN ('ENABLED','DISABLED','RETIRED')),
+    created_at timestamptz NOT NULL DEFAULT now(),
+    UNIQUE (application_id,code),
+    UNIQUE (id,application_id)
+);
+
+CREATE TABLE public.application_permission_dependencies (
+    application_id uuid NOT NULL,
+    permission_id uuid NOT NULL,
+    required_permission_id uuid NOT NULL,
+    PRIMARY KEY (permission_id,required_permission_id),
+    CHECK (permission_id<>required_permission_id),
+    FOREIGN KEY (permission_id,application_id) REFERENCES public.application_permissions(id,application_id),
+    FOREIGN KEY (required_permission_id,application_id) REFERENCES public.application_permissions(id,application_id)
+);
+
+CREATE FUNCTION public.protect_application_permission() RETURNS trigger
+    LANGUAGE plpgsql SET search_path TO 'pg_catalog','public' AS $$
+BEGIN
+    IF TG_OP='DELETE' THEN
+        RAISE EXCEPTION 'logical permissions must be retired, not deleted' USING ERRCODE='23514';
+    END IF;
+    IF (NEW.id,NEW.application_id,NEW.code,NEW.kind) IS DISTINCT FROM (OLD.id,OLD.application_id,OLD.code,OLD.kind)
+       OR (OLD.status='RETIRED' AND NEW.status<>'RETIRED') THEN
+        RAISE EXCEPTION 'logical permission identity and retirement are immutable' USING ERRCODE='23514';
+    END IF;
+    RETURN NEW;
+END $$;
+CREATE TRIGGER application_permission_identity BEFORE UPDATE OR DELETE ON public.application_permissions
+    FOR EACH ROW EXECUTE FUNCTION public.protect_application_permission();
+
+CREATE FUNCTION public.validate_membership_relation() RETURNS trigger
+    LANGUAGE plpgsql SET search_path TO 'pg_catalog','public' AS $$
+DECLARE subject_kind text; definition_org uuid;
+BEGIN
+    -- This lock is shared by every relation writer, including direct SQL. It is
+    -- the foundation for the later per-member interval capacity validation.
+    SELECT member_type INTO subject_kind FROM public.memberships
+        WHERE id=NEW.membership_id AND organization_id=NEW.organization_id FOR NO KEY UPDATE;
+    IF NOT FOUND OR subject_kind<>'EMPLOYEE' THEN
+        RAISE EXCEPTION 'employee membership required in the exact organization' USING ERRCODE='23514';
+    END IF;
+    IF TG_OP='UPDATE' AND
+       ((to_jsonb(NEW)-ARRAY['status','valid_from','valid_until','is_primary','updated_at'])
+        IS DISTINCT FROM (to_jsonb(OLD)-ARRAY['status','valid_from','valid_until','is_primary','updated_at'])) THEN
+        RAISE EXCEPTION 'relation identity and ownership are immutable' USING ERRCODE='23514';
+    END IF;
+    IF TG_TABLE_NAME='membership_roles' THEN
+        SELECT organization_id INTO definition_org FROM public.roles WHERE id=NEW.role_id AND tenant_id=NEW.tenant_id;
+        IF NOT FOUND OR NOT EXISTS(
+            WITH RECURSIVE chain AS (
+                SELECT id,parent_id FROM public.organizations WHERE id=NEW.organization_id AND tenant_id=NEW.tenant_id
+                UNION SELECT parent.id,parent.parent_id FROM public.organizations parent JOIN chain child ON parent.id=child.parent_id
+                WHERE parent.tenant_id=NEW.tenant_id)
+            SELECT 1 FROM chain WHERE id=definition_org) THEN
+            RAISE EXCEPTION 'role must belong to the same tenant and an ancestor organization' USING ERRCODE='23514';
+        END IF;
+    END IF;
+    NEW.updated_at:=clock_timestamp();
+    RETURN NEW;
+END $$;
+
+CREATE FUNCTION public.bump_membership_relationship_version() RETURNS trigger
+    LANGUAGE plpgsql SET search_path TO 'pg_catalog','public' AS $$
+BEGIN
+    IF TG_OP='UPDATE' AND NEW IS NOT DISTINCT FROM OLD THEN RETURN NULL; END IF;
+    UPDATE public.memberships SET relationship_version=relationship_version+1
+        WHERE id=CASE WHEN TG_OP='DELETE' THEN OLD.membership_id ELSE NEW.membership_id END;
+    RETURN NULL;
+END $$;
+
+CREATE TRIGGER membership_departments_binding BEFORE INSERT OR UPDATE ON public.membership_departments
+    FOR EACH ROW EXECUTE FUNCTION public.validate_membership_relation();
+CREATE TRIGGER membership_positions_binding BEFORE INSERT OR UPDATE ON public.membership_position_assignments
+    FOR EACH ROW EXECUTE FUNCTION public.validate_membership_relation();
+CREATE TRIGGER membership_roles_binding BEFORE INSERT OR UPDATE ON public.membership_roles
+    FOR EACH ROW EXECUTE FUNCTION public.validate_membership_relation();
+CREATE TRIGGER membership_departments_revision AFTER INSERT OR UPDATE OR DELETE ON public.membership_departments
+    FOR EACH ROW EXECUTE FUNCTION public.bump_membership_relationship_version();
+CREATE TRIGGER membership_positions_revision AFTER INSERT OR UPDATE OR DELETE ON public.membership_position_assignments
+    FOR EACH ROW EXECUTE FUNCTION public.bump_membership_relationship_version();
+CREATE TRIGGER membership_roles_revision AFTER INSERT OR UPDATE OR DELETE ON public.membership_roles
+    FOR EACH ROW EXECUTE FUNCTION public.bump_membership_relationship_version();
+
+CREATE FUNCTION public.protect_organization_root() RETURNS trigger
+    LANGUAGE plpgsql SET search_path TO 'pg_catalog','public' AS $$
+BEGIN
+    IF TG_OP='DELETE' THEN
+        -- A tenant cascade is allowed only after the owning tenant is gone.
+        IF OLD.parent_id IS NULL AND EXISTS(SELECT 1 FROM public.tenants WHERE id=OLD.tenant_id) THEN
+            RAISE EXCEPTION 'root cannot be deleted independently' USING ERRCODE='23514';
+        END IF;
+        RETURN OLD;
+    END IF;
+    IF NEW.tenant_id IS DISTINCT FROM OLD.tenant_id
+       OR (OLD.parent_id IS NULL AND NEW.parent_id IS NOT NULL) THEN
+        RAISE EXCEPTION 'organization tenant and actual root are immutable' USING ERRCODE='23514';
+    END IF;
+    RETURN NEW;
+END $$;
+CREATE TRIGGER organizations_root_identity BEFORE UPDATE OR DELETE ON public.organizations
+    FOR EACH ROW EXECUTE FUNCTION public.protect_organization_root();
+
+CREATE FUNCTION public.require_tenant_actual_root() RETURNS trigger
+    LANGUAGE plpgsql SET search_path TO 'pg_catalog','public' AS $$
+DECLARE target uuid;
+BEGIN
+    -- Separate statements are intentional: PostgreSQL resolves record fields
+    -- when preparing an expression, even a CASE arm that is not selected.
+    IF TG_TABLE_NAME='tenants' THEN
+        target:=NEW.id;
+    ELSE
+        target:=NEW.tenant_id;
+    END IF;
+    IF EXISTS(SELECT 1 FROM public.tenants WHERE id=target AND status='ENABLED')
+       AND (SELECT count(*) FROM public.organizations WHERE tenant_id=target AND parent_id IS NULL)<>1 THEN
+        RAISE EXCEPTION 'enabled tenant requires exactly one actual root at commit' USING ERRCODE='23514';
+    END IF;
+    RETURN NULL;
+END $$;
+CREATE CONSTRAINT TRIGGER tenants_actual_root AFTER INSERT OR UPDATE ON public.tenants
+    DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION public.require_tenant_actual_root();
+CREATE CONSTRAINT TRIGGER organizations_actual_root AFTER INSERT OR UPDATE ON public.organizations
+    DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION public.require_tenant_actual_root();
