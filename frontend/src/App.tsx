@@ -13,6 +13,7 @@ const TenantsPage = lazy(() => import("@/pages/system/tenants/TenantsPage"))
 const PlatformSettingsPage = lazy(() => import("@/pages/system/settings/PlatformSettingsPage"))
 const ApplicationsPage = lazy(() => import("@/pages/system/applications/ApplicationsPage"))
 const MenusPage = lazy(() => import("@/pages/system/menus/MenusPage"))
+const InterfaceCatalogPage = lazy(() => import("@/pages/system/interface-catalog/InterfaceCatalogPage"))
 const OrganizationsPage = lazy(() => import("@/pages/system/organizations/OrganizationsPage"))
 const DepartmentsPage = lazy(() => import("@/pages/system/departments/DepartmentsPage"))
 const PositionsPage = lazy(() => import("@/pages/system/positions/PositionsPage"))
@@ -75,6 +76,7 @@ export default function App() {
           <Route path="/system/settings" element={<PlatformSettingsPage />} />
           <Route path="/system/applications" element={<ApplicationsPage />} />
           <Route path="/system/menus" element={<MenusPage />} />
+          <Route path="/system/api-catalog" element={<InterfaceCatalogPage />} />
           <Route path="/system/organizations" element={<OrganizationsPage />} />
           <Route path="/system/departments" element={<DepartmentsPage />} />
           <Route path="/system/positions" element={<PositionsPage />} />

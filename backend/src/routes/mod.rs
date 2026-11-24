@@ -78,6 +78,7 @@ pub fn api_router_for_deployment(identity_remote: bool) -> Router<AppState> {
         .merge(app_members::routes())
         .merge(app_organizations::routes())
         .merge(crate::data_policies::routes())
+        .merge(crate::interface_catalog::routes())
         .merge(menus::routes())
         .merge(maps::routes())
         .merge(organizations::routes())

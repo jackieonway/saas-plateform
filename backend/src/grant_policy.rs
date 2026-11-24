@@ -14,6 +14,8 @@ const PLATFORM_PERMISSIONS: &[&str] = &[
     "system:application",
     "system:menu",
     "system:session",
+    "system:interface:write",
+    "system:interface:verify",
     "system:region",
     "system:data-grant:write",
     "system:data-policy:write",

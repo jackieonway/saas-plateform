@@ -242,6 +242,8 @@ mod tests {
         let application_id = Uuid::now_v7();
         let policy = ApplicationPolicy {
             application_id,
+            catalog_maintainers: vec![],
+            catalog_verifiers: vec![],
             capabilities: vec![crate::data_grants::policy::Capability {
                 resource: "ticket".to_owned(),
                 action: "read".to_owned(),

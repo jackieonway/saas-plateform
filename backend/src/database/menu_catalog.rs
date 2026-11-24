@@ -179,6 +179,66 @@ pub async fn synchronize_system_menus(pool: &PgPool) -> Result<MenuCatalogResult
         &mut result,
     )
     .await?;
+    let platform_directory = sync_entry(
+        &mut tx,
+        app,
+        None,
+        Entry {
+            kind: "DIR",
+            title: "平台配置",
+            path: "",
+            icon: "Settings",
+            permission: "",
+            sort: 9,
+        },
+        &mut result,
+    )
+    .await?;
+    let interface_menu = sync_entry(
+        &mut tx,
+        app,
+        Some(platform_directory),
+        Entry {
+            kind: "MENU",
+            title: "接口管理",
+            path: "/system/api-catalog",
+            icon: "Webhook",
+            permission: "system:interface",
+            sort: 11,
+        },
+        &mut result,
+    )
+    .await?;
+    let interface_write = sync_entry(
+        &mut tx,
+        app,
+        Some(interface_menu),
+        Entry {
+            kind: "BUTTON",
+            title: "维护接口目录",
+            path: "",
+            icon: "",
+            permission: "system:interface:write",
+            sort: 1,
+        },
+        &mut result,
+    )
+    .await?;
+    let interface_verify = sync_entry(
+        &mut tx,
+        app,
+        Some(interface_menu),
+        Entry {
+            kind: "BUTTON",
+            title: "核验执行接入",
+            path: "",
+            icon: "",
+            permission: "system:interface:verify",
+            sort: 2,
+        },
+        &mut result,
+    )
+    .await?;
     let position_menu = sync_entry(
         &mut tx,
         app,
@@ -214,7 +274,13 @@ pub async fn synchronize_system_menus(pool: &PgPool) -> Result<MenuCatalogResult
         )
         .await?,
     );
-    ids.extend([organization_directory, position_menu]);
+    ids.extend([
+        organization_directory,
+        position_menu,
+        interface_menu,
+        interface_write,
+        interface_verify,
+    ]);
     for (path, title, icon, permission, sort, buttons) in [
         (
             "/system/users",

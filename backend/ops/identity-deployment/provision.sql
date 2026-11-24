@@ -126,7 +126,7 @@ BEGIN
             END IF;
         ELSIF item.relname IN ('auth_delivery_jobs','auth_consent_revocation_outbox','auth_security_notification_outbox') THEN
             EXECUTE pg_catalog.format('GRANT SELECT,INSERT,UPDATE ON public.%I TO %I',item.relname,identity_runtime);
-        ELSIF item.relname='data_query_endpoints' THEN
+        ELSIF item.relname IN ('data_query_endpoints','api_endpoints','api_operations','api_menu_operation_refs','api_operation_data_capabilities') THEN
             EXECUTE pg_catalog.format('GRANT SELECT,INSERT,UPDATE,DELETE ON public.%I TO %I',item.relname,platform_runtime);
         ELSIF item.relname IN ('platform_backchannel_logout_receipts','platform_backchannel_logout_sources') THEN
             EXECUTE pg_catalog.format('GRANT SELECT,INSERT ON public.%I TO %I',item.relname,platform_runtime);

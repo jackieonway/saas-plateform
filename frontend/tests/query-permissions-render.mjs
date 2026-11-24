@@ -209,8 +209,7 @@ test("数据权限工作区提供接口维护入口", async () => {
     "utf8",
   );
   assert.match(workspace, /query.status !== "DISABLED"/);
-  assert.match(workspace, /query.implemented/);
-  assert.match(workspace, /query.configurable/);
+  assert.match(workspace, /configurable !== false/);
   assert.match(workspace, /!query.orphaned/);
 });
 

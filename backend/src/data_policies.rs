@@ -219,6 +219,34 @@ pub(crate) async fn authorize(
     )
 }
 
+/// 新目录登记只是配置候选；正式生效还必须具有已核验的执行接入。
+async fn ensure_integration_ready(
+    tx: &mut Transaction<'_, Postgres>,
+    app: Uuid,
+    rules: &[Rule],
+) -> Result<(), AppError> {
+    for rule in rules {
+        let status: Option<String> = sqlx::query_scalar(
+            "SELECT c.integration_status FROM api_operation_data_capabilities c              JOIN api_operations o ON o.id=c.operation_id              WHERE o.application_id=$1 AND c.resource=$2 AND c.action=$3                AND o.status='ENABLED' AND o.supports_data_permission=true              ORDER BY c.version DESC LIMIT 1",
+        )
+        .bind(app)
+        .bind(&rule.resource)
+        .bind(&rule.action)
+        .fetch_optional(&mut **tx)
+        .await?;
+        match status.as_deref() {
+            Some("READY") => {}
+            Some("INVALID") => {
+                return Err(AppError::conflict("接口执行接入已失效，请先完成核验"));
+            }
+            _ => {
+                return Err(AppError::conflict("接口执行接入尚未就绪，不能发布生效"));
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(crate) async fn checked_rules(
     state: &AppState,
     tx: &mut Transaction<'_, Postgres>,
@@ -235,6 +263,9 @@ pub(crate) async fn checked_rules(
     .await?
     .ok_or_else(|| AppError::bad_request("有效应用不存在"))?;
     model::validate(rules, native)?;
+    if publishing {
+        ensure_integration_ready(tx, app, rules).await?;
+    }
     for rule in rules {
         if !native {
             state

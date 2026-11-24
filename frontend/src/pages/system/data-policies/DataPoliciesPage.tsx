@@ -2,7 +2,6 @@ import { useState } from "react"
 import { useQuery } from "@tanstack/react-query"
 import { ShieldCheck } from "lucide-react"
 import { QueryWorkspace as Workspace } from "./QueryWorkspace"
-import { PlatformQueryDirectory } from "./PlatformQueryDirectory"
 import { MemberAuthorizationLookup } from "./MemberAuthorizationLookup"
 import { usePermissionsQuery } from "@/hooks/use-auth-data"
 import { dataPoliciesApi } from "@/api/data-policies"
@@ -19,8 +18,8 @@ export default function DataPoliciesPage() {
   const [tab, setTab] = useState("policies")
   const canExplain = permissions.isSuccess && permissions.data.permissions.includes("system:effective-authorization:read")
   return <div className="space-y-5"><PageHeader title="数据权限" description="按应用与菜单下的查询接口维护数据权限策略，在岗位中审阅与关联。" icon={<ShieldCheck className="size-5" />} />
-    <nav aria-label="数据权限功能" className="flex flex-wrap items-center gap-3 rounded-lg border px-4 py-2 text-sm"><Button variant={tab === "policies" ? "default" : "ghost"} onClick={() => setTab("policies")}>查询接口</Button><Button variant={tab === "interfaces" ? "default" : "ghost"} onClick={() => setTab("interfaces")}>接口目录</Button>{canExplain && <Button variant={tab === "members" ? "default" : "ghost"} onClick={() => setTab("members")}>成员有效权限</Button>}</nav>
-    {tab === "members" && canExplain ? <MemberAuthorizationLookup key={scope} /> : tab === "interfaces" ? <PlatformQueryDirectory key={scope} scope={scope} /> : <PolicyDirectory key={scope} scope={scope} />}
+    <nav aria-label="数据权限功能" className="flex flex-wrap items-center gap-3 rounded-lg border px-4 py-2 text-sm"><Button variant={tab === "policies" ? "default" : "ghost"} onClick={() => setTab("policies")}>查询接口</Button>{canExplain && <Button variant={tab === "members" ? "default" : "ghost"} onClick={() => setTab("members")}>成员有效权限</Button>}</nav>
+    {tab === "members" && canExplain ? <MemberAuthorizationLookup key={scope} /> : <PolicyDirectory key={scope} scope={scope} />}
   </div>
 }
 function PolicyDirectory({ scope }: { scope: string }) {

@@ -133,6 +133,75 @@ async fn catalog(
         if menu_rows.len() > 1000 {
             return Err(AppError::bad_request("应用菜单超过目录上限1000"));
         }
+        let catalog_operations: Vec<Value> = sqlx::query_scalar(
+            r#"SELECT jsonb_build_object(
+                 'name',o.name,'method',e.method,'path',e.route_template,
+                 'resource',c.resource,'action',c.action,'status',o.status,
+                 'implementationReady',c.integration_status='READY',
+                 'configurable',o.supports_data_permission,
+                 'integrationStatus',c.integration_status
+               ) FROM api_operations o
+               JOIN api_endpoints e ON e.id=o.endpoint_id
+               JOIN api_operation_data_capabilities c ON c.operation_id=o.id
+               WHERE o.application_id=$1 AND o.supports_data_permission=true AND o.status='ENABLED'
+               ORDER BY o.name,o.operation_code,o.id LIMIT 1001"#,
+        )
+        .bind(id)
+        .fetch_all(&mut *tx)
+        .await?;
+        if catalog_operations.len() > 1000 {
+            return Err(AppError::bad_request("接口目录超过上限1000"));
+        }
+        for operation in catalog_operations {
+            let resource = operation["resource"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned();
+            let action = operation["action"].as_str().unwrap_or_default().to_owned();
+            let menu_id: Option<Uuid> = sqlx::query_scalar(
+                "SELECT primary_menu_id FROM api_operations WHERE application_id=$1 AND id=(SELECT operation_id FROM api_operation_data_capabilities WHERE application_id=$1 AND resource=$2 AND action=$3 ORDER BY version DESC LIMIT 1)",
+            )
+            .bind(id)
+            .bind(&resource)
+            .bind(&action)
+            .fetch_optional(&mut *tx)
+            .await?
+            .flatten();
+            let Some(menu_id) = menu_id else { continue };
+            let Some(menu) = menu_rows
+                .iter_mut()
+                .find(|menu| menu["id"] == json!(menu_id))
+            else {
+                continue;
+            };
+            let default_menu_path = menu["path"].clone();
+            menu["queries"]
+                .as_array_mut()
+                .expect("query array")
+                .push(json!({
+                    "name": operation["name"],
+                    "method": operation["method"],
+                    "path": operation["path"],
+                    "resource": operation["resource"],
+                    "action": operation["action"],
+                    "conditions": ["ORGANIZATION_RELATION"],
+                    "binding": "configured-capability",
+                    "memberType": null,
+                    "status": operation["status"],
+                    "implemented": operation["implementationReady"],
+                    "configurable": operation["configurable"],
+                    "configurationDrift": false,
+                    "orphaned": false,
+                    "defaultMenuPath": default_menu_path,
+                }));
+            if let Some(resource) = resources.iter_mut().find(|resource| {
+                resource["resource"] == json!(operation["resource"])
+                    && resource["action"] == json!(operation["action"])
+            }) {
+                resource["menuName"] = menu["name"].clone();
+                resource["menuId"] = menu["id"].clone();
+            }
+        }
         let registrations:Vec<Value>=sqlx::query_scalar("SELECT jsonb_build_object('menuId',menu_id,'name',name,'method',method,'path',path,'resource',resource,'action',action,'status',status) FROM data_query_endpoints WHERE application_id=$1 ORDER BY resource,action").bind(id).fetch_all(&mut *tx).await?;
         for candidate in &candidates {
             let registration = registrations.iter().find(|registration| {

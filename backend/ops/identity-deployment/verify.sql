@@ -146,7 +146,7 @@ BEGIN
     IF NOT has_column_privilege(s.identity_runtime,'public.identity_service_clients','allowed_auth_resources','SELECT')
        OR has_column_privilege(s.identity_runtime,'public.identity_service_clients','allowed_auth_resources','UPDATE')
        OR EXISTS(SELECT 1 FROM unnest(ARRAY[
-        'data_query_endpoints','platform_app_capabilities','platform_resource_services','platform_resource_bindings','platform_machine_delegations']::text[]) AS target(name)
+        'data_query_endpoints','api_endpoints','api_operations','api_menu_operation_refs','api_operation_data_capabilities','platform_app_capabilities','platform_resource_services','platform_resource_bindings','platform_machine_delegations']::text[]) AS target(name)
       WHERE to_regclass('public.'||target.name) IS NULL
          OR (SELECT relowner FROM pg_class WHERE oid=to_regclass('public.'||target.name))
             IS DISTINCT FROM (SELECT oid FROM pg_roles WHERE rolname=s.platform_owner)

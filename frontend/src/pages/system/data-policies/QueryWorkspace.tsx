@@ -62,8 +62,7 @@ export function QueryWorkspace({
     ? catalogQueries(visibleCatalog).filter(
         (query) =>
           query.status !== "DISABLED" &&
-          query.implemented &&
-          query.configurable &&
+          (query as Record<string, unknown>).configurable !== false &&
           !query.orphaned,
       )
     : [];

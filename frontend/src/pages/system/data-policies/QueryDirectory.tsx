@@ -20,8 +20,7 @@ export function QueryDirectory({ catalog, selected, disabled, choose }: {
   const queries = catalogQueries(catalog).filter(
     (query) =>
       query.status !== "DISABLED" &&
-      query.implemented &&
-      query.configurable &&
+      (query as Record<string, unknown>).configurable !== false &&
       !query.orphaned,
   )
   return <nav aria-label="应用、菜单与查询接口" className="space-y-3 rounded-xl border bg-card p-3">

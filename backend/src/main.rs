@@ -23,6 +23,7 @@ mod error;
 mod extractors;
 mod grant_policy;
 mod identity_policy;
+mod interface_catalog;
 mod login_limits;
 mod managed_deployments;
 mod membership_lifecycle;

@@ -63,6 +63,12 @@ pub(crate) struct ApplicationPolicy {
     #[serde(deserialize_with = "crate::util::uuid7::deserialize")]
     pub(crate) application_id: Uuid,
     pub(crate) capabilities: Vec<Capability>,
+    /// 获平台明确授权、可维护该应用接口目录资料的服务客户端。空集合表示无外部接入方。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) catalog_maintainers: Vec<Uuid>,
+    /// 获平台明确授权、可登记该应用执行接入核验结果的服务客户端。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) catalog_verifiers: Vec<Uuid>,
     /// 已接入数据权限的业务查询接口，归属菜单路径，配置必须与能力 pair 一致。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) queries: Vec<QueryEndpoint>,
@@ -148,6 +154,18 @@ impl Policy {
                 crate::util::uuid7::is_uuid_v7(app.application_id)
                     && applications.insert(app.application_id),
                 "DATA_GRANT_POLICY application IDs must be non-nil and unique"
+            );
+            anyhow::ensure!(
+                app.catalog_maintainers
+                    .iter()
+                    .all(|id| crate::util::uuid7::is_uuid_v7(*id)),
+                "DATA_GRANT_POLICY catalogMaintainers must be UUIDv7"
+            );
+            anyhow::ensure!(
+                app.catalog_verifiers
+                    .iter()
+                    .all(|id| crate::util::uuid7::is_uuid_v7(*id)),
+                "DATA_GRANT_POLICY catalogVerifiers must be UUIDv7"
             );
             anyhow::ensure!(
                 app.capabilities.len() <= MAX_CAPABILITIES,

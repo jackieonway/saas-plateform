@@ -85,18 +85,16 @@ system 应用开放 ORGANIZATION 域 employee-member/read、employee-member/deta
 
 专项验证：前端 `node --test tests/query-permissions-render.mjs`；后端纯求值验证 `permission_evaluation::tests::list_and_detail_queries_do_not_borrow_each_others_scope`；隔离数据库 `python3 tests/query_permissions_acceptance.py`。脚本只创建任务专用 PostgreSQL 集群，finally 停止并删除集群和日志，不使用 Docker；可传入已编译测试二进制，运行真实快照与 SQL 过滤验证。
 
-## 全平台查询接口目录
+## 独立接口管理
 
-数据权限 → 接口目录是平台级接口维护入口，不受“策略所属组织”下拉框限制。平台根管理员可以维护所有应用的查询接口：
+接口维护入口已迁移到“平台配置 → 接口管理”（`/system/api-catalog`），数据权限页只选择候选项和配置范围。后台 API 以 `/api/interface-catalog` 为前缀：目录读取、菜单权限树、登记、设置、菜单引用与执行核验分别独立授权。普通登记和设置请求不能提交 `integrationStatus=READY`，核验状态仅由授权核验流程写入。
 
-- 内置接口由平台代码注册，不能删除；可以维护显示名称、所属菜单和启停状态，方法和路径不可修改。
-- 后台声明的外部接口可以选择应用已声明 capability，填写实际请求方法和路径后登记到平台目录。
-- 已登记的外部接口可以维护显示名称、所属菜单和启停状态，也可以删除。
-- 删除前必须确认没有草稿规则、发布规则或岗位引用；存在引用时拒绝删除。
-- 请求方法、请求路径、权限键、支持条件和运行时绑定由后台注册表、capability 声明或平台登记快照提供；浏览器不能覆盖已经登记的技术契约。
+目录按“应用 → 目录 → 页面/按钮 → 业务操作”展示。HTTP 端点支持 GET/POST/PUT/PATCH/DELETE；同一应用、方法、规范路由模板及业务变体只登记一次，多页面/按钮通过引用共享。一个操作只有一个“支持数据权限”标识，共享引用沿用同一值。未选择支持的接口不进入新配置候选；支持但处于 `PENDING`/`INVALID` 的接口可以配置草稿，发布、启用和岗位关联统一被拒绝，`READY` 才允许生效。登记、配置和核验事实彼此独立，平台不替第三方证明实际过滤。
 
-平台级接口目录使用 `GET /api/data-policies/query-endpoints/catalog`、`POST /api/data-policies/query-endpoints`、`PUT /api/data-policies/query-endpoints/platform` 和 `DELETE /api/data-policies/query-endpoints`。写入需要 `system:data-policy:write` 及实际平台根范围，并记录审计。
+平台根管理员使用 `system:interface`、`system:interface:write`、`system:interface:verify` 分别读取、维护和核验。获授权的应用接入方在 `DATA_GRANT_POLICY.applications[]` 中通过 `catalogMaintainers` 维护本应用目录，通过 `catalogVerifiers` 提交本应用核验结果；凭证中的应用 ID 必须匹配目标应用，且不能跨应用操作。租户策略管理权限不自动获得接口目录维护权。
 
-目录响应同时标识 `implemented`、`configurable`、`configurationDrift` 和 `orphaned`。配置漂移以后台候选为准，孤儿记录只允许查看或停用，不能继续配置策略。登记不等于自动实现过滤，只有存在运行时绑定且策略发布、启用、岗位关联等门禁均通过后才执行数据范围过滤。目录结构包含在当前 0001 新库基线中。
+```json
+{"applications":[{"applicationId":"019a0000-0000-7000-8000-000000000001","capabilities":[],"catalogMaintainers":["019a0000-0000-7000-8000-000000000002"],"catalogVerifiers":["019a0000-0000-7000-8000-000000000003"]}],"managementScopes":[]}
+```
 
 平台原生通知发布 `notification/publish` 使用同一规范角色、岗位策略与个人收缩；只登记组织关系和指定组织条件。成员查询接口目录仍为列表、详情四个读取键。新建组织关系条件默认含下级，显式本级条件用于收窄；没有公共岗位来源仍不授权。
