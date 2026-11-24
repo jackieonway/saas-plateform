@@ -257,7 +257,7 @@ async fn resource_http_matrix(notifications: bool) -> Result<()> {
         config.resource_proof_service_client_id=Some(crate::util::uuid7::fixture_uuid(99).to_string());config.resource_proof_service_client_secret=Some("b".repeat(64));
         config.data_grant_policy=crate::data_grants::policy::Policy::from_json(&json!({"applications":[{"applicationId":app,"capabilities":[{"resource":"store","action":"read","scopes":["ORG"]},{"resource":"notification","action":"publish","scopes":["ORG"]}],"memberLookups":[{"resource":"store","action":"read"}],"organizationLookups":[{"resource":"store","action":"read","organizationType":"STORE"}]}],"managementScopes":[]}).to_string())?;
         let state=crate::state::AppState::new(db.platform()?.clone(),Arc::new(config));
-        let router=crate::routes::api_router_for_deployment(true).with_state(state);
+        let router=crate::routes::api_router_for_deployment(true).with_state(state.clone());
         let authorization=format!("Basic {}",STANDARD.encode(format!("owned-stores-resource:{}","c".repeat(64))));
         let token="a".repeat(64);
         ensure!(call(&router,&authorization,&token,"store","read").await?.0==StatusCode::UNAUTHORIZED,"pending local selection entered business resource");
@@ -271,7 +271,7 @@ async fn resource_http_matrix(notifications: bool) -> Result<()> {
         if notifications {
             let inbox=recipient_inbox::create(&db.pool,db.platform()?,contact,f.tenant,f.org,contact_member).await?;
             notification_matrix(&router,&db.pool,&authority,&authorization,&token,&baseline,(contact,f.org,f.member,app,&inbox)).await?;
-            let internal=crate::notifications::publish(db.platform()?,crate::notifications::Publisher{user_id:f.user,tenant_id:f.tenant,organization_id:f.org,application_id:app,session_id:f.sessions[0],token_hash:None,token_expires_at:Some(Utc::now()+chrono::Duration::seconds(60))},serde_json::from_value(json!({"idempotencyKey":"phase18-internal-current-source","target":{"kind":"USER","userId":contact,"organizationId":f.org},"type":"INFO","title":"Internal source still publishes","content":"","link":"/micro/stores/owned"}))?,"192.0.2.18","phase18-component").await?;
+            let internal=crate::notifications::publish(&state,crate::notifications::Publisher{user_id:f.user,tenant_id:f.tenant,organization_id:f.org,application_id:app,session_id:f.sessions[0],token_hash:None,token_expires_at:Some(Utc::now()+chrono::Duration::seconds(60))},serde_json::from_value(json!({"idempotencyKey":"phase18-internal-current-source","target":{"kind":"USER","userId":contact,"organizationId":f.org},"type":"INFO","title":"Internal source still publishes","content":"","link":"/micro/stores/owned"}))?,"192.0.2.18","phase18-component").await?;
             ensure!(internal.delivery_count==1 && !internal.duplicate,"current internal canonical parent no longer publishes");
         }
         let directory_params=vec![("token",token.clone()),("resource","store".into()),("action","read".into()),("organizationId",f.org.to_string())];

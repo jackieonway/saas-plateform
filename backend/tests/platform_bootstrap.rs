@@ -69,7 +69,7 @@ async fn platform_bootstrap_is_atomic_complete_and_idempotent() -> Result<()> {
             let invalid_ids:i64=sqlx::query_scalar("SELECT count(*) FROM (SELECT id FROM tenants UNION ALL SELECT id FROM organizations UNION ALL SELECT id FROM users UNION ALL SELECT id FROM memberships UNION ALL SELECT id FROM roles UNION ALL SELECT id FROM applications UNION ALL SELECT id FROM menus) records WHERE NOT is_uuid_v7(id)")
                 .fetch_one(&pool).await?;
             ensure!(invalid_ids==0,"初始化未使用 UUIDv7");
-            let grants:(i64,i64,i64,i64,i64)=sqlx::query_as("SELECT (SELECT count(*) FROM menus), (SELECT count(*) FROM role_menus), (SELECT count(*) FROM tenant_menus), (SELECT count(*) FROM organization_menus), (SELECT count(*) FROM user_roles)")
+            let grants:(i64,i64,i64,i64,i64)=sqlx::query_as("SELECT (SELECT count(*) FROM menus), (SELECT count(*) FROM role_menus), (SELECT count(*) FROM tenant_menus), (SELECT count(*) FROM organization_menus), (SELECT count(*) FROM membership_roles)")
                 .fetch_one(&pool).await?;
             ensure!(grants.0>=32 && grants.0==grants.1 && grants.0==grants.2 && grants.0==grants.3 && grants.4==1,"菜单和角色授权不完整");
             let retired:i64=sqlx::query_scalar("SELECT count(*) FROM menus WHERE permission IN ('system:deployment:read','system:deployment:write','system:distribution:read','system:distribution:write')")
@@ -90,7 +90,7 @@ async fn platform_bootstrap_is_atomic_complete_and_idempotent() -> Result<()> {
             for (path,permission,parent) in [
                 ("/system/regions","system:region","平台配置"),
                 ("/system/sessions","system:session","开放平台"),
-                ("/system/data-grants","system:data-grant:read","组织机构"),
+                ("/system/data-policies","system:data-policy:read","组织机构"),
             ] {
                 let complete:bool=sqlx::query_scalar("SELECT count(*)=1 FROM menus m JOIN menus p ON p.id=m.parent_id WHERE m.path=$1 AND m.permission=$2 AND p.title=$3 AND m.type='MENU' AND m.visible AND m.status='ENABLED' AND EXISTS(SELECT 1 FROM tenant_menus WHERE tenant_id=$4 AND menu_id=m.id) AND EXISTS(SELECT 1 FROM organization_menus WHERE organization_id=$5 AND menu_id=m.id) AND EXISTS(SELECT 1 FROM role_menus rm JOIN roles r ON r.id=rm.role_id WHERE r.code='super_admin' AND r.organization_id=$5 AND rm.menu_id=m.id)")
                     .bind(path).bind(permission).bind(parent).bind(first.tenant_id).bind(first.organization_id).fetch_one(&pool).await?;

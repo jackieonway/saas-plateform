@@ -63,6 +63,9 @@ impl From<sqlx::Error> for AppError {
             return AppError::Unavailable;
         }
         if let sqlx::Error::Database(ref db) = e {
+            if db.constraint() == Some("membership_relation_capacity") {
+                return AppError::BadRequest("该变更会使组织成员的有效关联超过8条".into());
+            }
             if db.code().is_some_and(|code| {
                 code.starts_with("08")
                     || matches!(
@@ -123,7 +126,7 @@ impl IntoResponse for AppError {
         };
         let message = match &self {
             AppError::Server(_) => {
-                tracing::error!(event = "server_error", code = "SERVER_ERROR",
+                tracing::error!(debug_error=?&self,event = "server_error", code = "SERVER_ERROR",
                     request_id = ?crate::observability::request_id());
                 "服务器内部错误，请凭请求编号联系管理员".to_string()
             }

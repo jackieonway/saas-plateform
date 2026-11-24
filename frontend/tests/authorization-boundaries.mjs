@@ -16,8 +16,8 @@ async function compile(file) {
   return compiled.exports
 }
 
-const { roleMenuOptions, assertAuthorizationWritable, refreshAuthorizationViews, canMaintainDataGrants } =
-  await compile('../src/lib/authorization-editor-policy.ts')
+const authorizationPolicy = await compile('../src/lib/authorization-editor-policy.ts')
+const { roleMenuOptions, assertAuthorizationWritable, refreshAuthorizationViews } = authorizationPolicy
 const { routePermission } = await compile('../src/lib/route-permissions.ts')
 
 test('角色候选同时移除未授权应用和未授权菜单，不把租户候选当成组织授权', () => {
@@ -50,17 +50,14 @@ test('提交授权后刷新导航、有效权限和所有关联授权候选', as
   await refreshAuthorizationViews({
     async invalidateQueries({ queryKey }) { keys.push(queryKey) },
   })
-  for (const name of ['profile', 'permissions', 'auth-menus', 'authorizations', 'role-menu-options', 'role-menus', 'role-users', 'user-roles', 'roles']) {
+  for (const name of ['profile', 'permissions', 'auth-menus', 'authorizations', 'role-menu-options', 'role-menus', 'roles']) {
     assert.ok(keys.some(key => key.length === 1 && key[0] === name), `缺少 ${name}`)
   }
 })
 
-test('普通门店即使持有数据授权写权限也只读，平台根仍须独立写权限', () => {
-  const write = new Set(['system:data-grant:read', 'system:data-grant:write'])
-  assert.equal(canMaintainDataGrants(false, write), false)
-  assert.equal(canMaintainDataGrants(undefined, write), false)
-  assert.equal(canMaintainDataGrants(true, new Set(['system:data-grant:read'])), false)
-  assert.equal(canMaintainDataGrants(true, write), true)
+test('退役的直接数据授权不再保留前端写入口', () => {
+  assert.equal(authorizationPolicy.canMaintainDataGrants, undefined)
+  assert.equal(routePermission('/system/data-grants'), undefined)
 })
 
 test('员工与客户页面使用独立权限码，包括路径大小写与尾斜线归一化', () => {

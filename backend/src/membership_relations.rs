@@ -1,5 +1,6 @@
 //! Candidate member relations, deliberately disconnected from HTTP and runtime authorization.
 //! Callers must authorize the exact member and retain their transaction through audit/commit.
+pub mod plan;
 mod store;
 
 use chrono::{DateTime, Utc};
@@ -7,7 +8,8 @@ use sqlx::{Postgres, Transaction};
 use uuid::Uuid;
 
 /// Exact organization member target; a user account is never a substitute.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Target {
     /// Owning tenant, verified through the organization.
     pub tenant_id: Uuid,
@@ -18,7 +20,8 @@ pub struct Target {
 }
 
 /// An interval is half-open; `None` ends at positive infinity.
-#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Department {
     /// Immutable relation identity.
     pub id: Uuid,
@@ -31,28 +34,33 @@ pub struct Department {
     /// Inclusive start.
     pub valid_from: DateTime<Utc>,
     /// Exclusive end.
+    #[serde(deserialize_with = "required_option")]
     pub valid_until: Option<DateTime<Utc>>,
 }
 
 /// A position is bound separately to its own optional assignment department.
-#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PositionAssignment {
     /// Immutable assignment identity.
     pub id: Uuid,
     /// Stable position directory identity, never a position name.
     pub position_id: Uuid,
     /// `None` means an organization-level assignment, with no department match.
+    #[serde(deserialize_with = "required_option")]
     pub department_id: Option<Uuid>,
     /// ENABLED or DISABLED.
     pub status: String,
     /// Inclusive start.
     pub valid_from: DateTime<Utc>,
     /// Exclusive end.
+    #[serde(deserialize_with = "required_option")]
     pub valid_until: Option<DateTime<Utc>>,
 }
 
 /// An explicitly assigned member role; role definitions may belong to valid ancestors.
-#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Role {
     /// Immutable assignment identity.
     pub id: Uuid,
@@ -63,11 +71,13 @@ pub struct Role {
     /// Inclusive start.
     pub valid_from: DateTime<Utc>,
     /// Exclusive end.
+    #[serde(deserialize_with = "required_option")]
     pub valid_until: Option<DateTime<Utc>>,
 }
 
 /// Full persisted relations, including ended history. Not an authorization result.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Snapshot {
     /// Relationship revision, independent of credential identity generation.
     pub version: i64,
@@ -102,6 +112,12 @@ pub enum StoreError {
     Database(#[from] sqlx::Error),
 }
 
+fn required_option<'de, D: serde::Deserializer<'de>, T: serde::Deserialize<'de>>(
+    d: D,
+) -> Result<Option<T>, D::Error> {
+    serde::Deserialize::deserialize(d)
+}
+
 /// Lock the exact enabled employee and compare identity plus relationship revision.
 /// The caller must already have checked management permission and must recheck it
 /// after lock waits. This function neither commits nor activates new authorization.
@@ -121,6 +137,64 @@ pub async fn lock_member(
 }
 
 impl LockedMember {
+    /// Apply a reviewed complete snapshot inside the caller's transaction. Changed
+    /// rows are first disabled so primary swaps do not trip immediate exclusions.
+    pub async fn apply(
+        &mut self,
+        tx: &mut Transaction<'_, Postgres>,
+        before: &Snapshot,
+        after: &Snapshot,
+    ) -> Result<(), StoreError> {
+        for row in &before.departments {
+            if after
+                .departments
+                .iter()
+                .any(|next| next.id == row.id && next != row)
+            {
+                let mut off = row.clone();
+                off.status = "DISABLED".into();
+                self.save_department(tx, &off).await?;
+            }
+        }
+        for row in &before.positions {
+            if after
+                .positions
+                .iter()
+                .any(|next| next.id == row.id && next != row)
+            {
+                let mut off = row.clone();
+                off.status = "DISABLED".into();
+                self.save_position(tx, &off).await?;
+            }
+        }
+        for row in &before.roles {
+            if after
+                .roles
+                .iter()
+                .any(|next| next.id == row.id && next != row)
+            {
+                let mut off = row.clone();
+                off.status = "DISABLED".into();
+                self.save_role(tx, &off).await?;
+            }
+        }
+        for row in &after.departments {
+            if !before.departments.contains(row) {
+                self.save_department(tx, row).await?;
+            }
+        }
+        for row in &after.positions {
+            if !before.positions.contains(row) {
+                self.save_position(tx, row).await?;
+            }
+        }
+        for row in &after.roles {
+            if !before.roles.contains(row) {
+                self.save_role(tx, row).await?;
+            }
+        }
+        Ok(())
+    }
     /// Read every stored relation under the held member lock, retaining history.
     pub async fn snapshot(
         &self,
@@ -130,7 +204,7 @@ impl LockedMember {
     }
 
     /// Insert or replace mutable fields of one department relation; ownership is immutable.
-    /// Full-set replacement, capacity, delegation and audit belong to the next phase.
+    /// The management use case supplies complete-set validation, delegation and audit.
     pub async fn save_department(
         &mut self,
         tx: &mut Transaction<'_, Postgres>,

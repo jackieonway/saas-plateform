@@ -129,6 +129,7 @@ fn settings(lifecycle: bool, customer: bool, dual: bool) -> Result<Config> {
         ),
         ("JWT_SECRET".into(), SECRET.into()),
         ("MEMBERSHIP_LIFECYCLE_ENABLED".into(), lifecycle.to_string()),
+        ("MEMBERSHIP_RELATIONS_ENABLED".into(), lifecycle.to_string()),
         ("CUSTOMER_MEMBERSHIPS_ENABLED".into(), customer.to_string()),
         ("DUAL_MEMBERSHIPS_ENABLED".into(), dual.to_string()),
     ]))
@@ -262,12 +263,16 @@ async fn member(pool: &PgPool, user: Uuid, org: Uuid, kind: &str) -> Result<Uuid
 
 async fn tenant(pool: &PgPool, label: &str) -> Result<(Uuid, Uuid)> {
     let id = new_uuid();
-    sqlx::query("INSERT INTO tenants(id,name,code) VALUES($1,$2,$2)")
+    sqlx::query("INSERT INTO tenants(id,name,code,status) VALUES($1,$2,$2,'DISABLED')")
         .bind(id)
         .bind(label)
         .execute(pool)
         .await?;
     let org = organization(pool, id, None, label).await?;
+    sqlx::query("UPDATE tenants SET status='ENABLED' WHERE id=$1")
+        .bind(id)
+        .execute(pool)
+        .await?;
     Ok((id, org))
 }
 
@@ -345,24 +350,27 @@ impl Harness {
     async fn create(pool: &PgPool) -> Result<Self> {
         let (tenant, root) = tenant(pool, "identity-scope-a").await?;
         let child = organization(pool, tenant, Some(root), "Identity child").await?;
+        let mut fixture_positions = Vec::new();
         for (org, name, code) in [
             (root, "retained disabled employee", "retained"),
             (child, "Employee profile only", "employee"),
             (root, "New employee relationship", "new"),
         ] {
+            let id = new_uuid();
             sqlx::query("INSERT INTO positions(id,organization_id,name,code) VALUES($1,$2,$3,$4)")
-                .bind(new_uuid())
+                .bind(id)
                 .bind(org)
                 .bind(name)
                 .bind(code)
                 .execute(pool)
                 .await?;
+            fixture_positions.push((id, org));
         }
         let sibling = organization(pool, tenant, Some(root), "Identity sibling").await?;
         let (_, foreign) = self::tenant(pool, "identity-scope-b").await?;
         let actor = user(pool, "identity-manager", true).await?;
-        member(pool, actor, root, "EMPLOYEE").await?;
-        member(pool, actor, child, "EMPLOYEE").await?;
+        let actor_root_member = member(pool, actor, root, "EMPLOYEE").await?;
+        let actor_child_member = member(pool, actor, child, "EMPLOYEE").await?;
         let plain = user(pool, "identity-unprivileged", false).await?;
         member(pool, plain, root, "EMPLOYEE").await?;
         let application = new_uuid();
@@ -395,6 +403,7 @@ impl Harness {
             "system:customer",
             "system:customer:write",
             "system:role:assign",
+            "system:role",
         ] {
             let id = new_uuid();
             sqlx::query(
@@ -420,6 +429,119 @@ impl Harness {
                 .await?;
             }
         }
+        let admin_role = new_uuid();
+        sqlx::query(
+            "INSERT INTO roles(id,tenant_id,organization_id,name,code) \
+             VALUES($1,$2,$3,'Identity fixture administrator','identity-fixture-admin')",
+        )
+        .bind(admin_role)
+        .bind(tenant)
+        .bind(root)
+        .execute(pool)
+        .await?;
+        sqlx::query(
+            "INSERT INTO role_menus(role_id,menu_id) \
+             SELECT $1,id FROM menus WHERE application_id=$2",
+        )
+        .bind(admin_role)
+        .bind(application)
+        .execute(pool)
+        .await?;
+        for (membership, organization) in [(actor_root_member, root), (actor_child_member, child)] {
+            sqlx::query(
+                "INSERT INTO membership_roles(\
+                    id,membership_id,organization_id,tenant_id,role_id,valid_from\
+                 ) VALUES($1,$2,$3,$4,$5,now()-interval '1 minute')",
+            )
+            .bind(new_uuid())
+            .bind(membership)
+            .bind(organization)
+            .bind(tenant)
+            .bind(admin_role)
+            .execute(pool)
+            .await?;
+        }
+        for (membership, organization, position) in [
+            (actor_root_member, root, fixture_positions[0].0),
+            (actor_child_member, child, fixture_positions[1].0),
+        ] {
+            let policy = new_uuid();
+            let rules = json!([
+                {
+                    "resource":"employee-member","action":"read",
+                    "allow":{"anyOf":[{"allOf":[{"type":"ORGANIZATION_RELATION","relation":"CURRENT_ORG_SUBTREE"}]}]}
+                },
+                {
+                    "resource":"employee-member","action":"detail",
+                    "allow":{"anyOf":[{"allOf":[{"type":"ORGANIZATION_RELATION","relation":"CURRENT_ORG_SUBTREE"}]}]}
+                },
+                {
+                    "resource":"customer-member","action":"read",
+                    "allow":{"anyOf":[{"allOf":[{"type":"ORGANIZATION_RELATION","relation":"CURRENT_ORG_SUBTREE"}]}]}
+                },
+                {
+                    "resource":"customer-member","action":"detail",
+                    "allow":{"anyOf":[{"allOf":[{"type":"ORGANIZATION_RELATION","relation":"CURRENT_ORG_SUBTREE"}]}]}
+                }
+            ]);
+            sqlx::query(
+                "INSERT INTO data_policies(\
+                    id,organization_id,application_id,name,code,status,draft_version,published_version,revision,draft\
+                 ) VALUES($1,$2,$3,'Identity fixture policy','identity-fixture-policy','ENABLED',1,NULL,1,$4)",
+            )
+            .bind(policy)
+            .bind(organization)
+            .bind(application)
+            .bind(&rules)
+            .execute(pool)
+            .await?;
+            sqlx::query(
+                "INSERT INTO data_policy_revisions(policy_id,version,name,code) \
+                 VALUES($1,1,'Identity fixture policy','identity-fixture-policy')",
+            )
+            .bind(policy)
+            .execute(pool)
+            .await?;
+            for rule in rules.as_array().cloned().unwrap_or_default() {
+                sqlx::query(
+                    "INSERT INTO data_policy_rules(policy_id,version,resource,action,allow) \
+                     VALUES($1,1,$2,$3,$4)",
+                )
+                .bind(policy)
+                .bind(rule["resource"].as_str().unwrap_or_default())
+                .bind(rule["action"].as_str().unwrap_or_default())
+                .bind(&rule["allow"])
+                .execute(pool)
+                .await?;
+            }
+            sqlx::query("UPDATE data_policies SET published_version=1 WHERE id=$1")
+                .bind(policy)
+                .execute(pool)
+                .await?;
+            sqlx::query(
+                "INSERT INTO position_data_policies(position_id,policy_id,organization_id) \
+                 VALUES($1,$2,$3)",
+            )
+            .bind(position)
+            .bind(policy)
+            .bind(organization)
+            .execute(pool)
+            .await?;
+            sqlx::query(
+                "INSERT INTO membership_position_assignments(\
+                    id,membership_id,organization_id,position_id,department_id,status,valid_from\
+                 ) VALUES($1,$2,$3,$4,NULL,'ENABLED',now()-interval '1 minute')",
+            )
+            .bind(new_uuid())
+            .bind(membership)
+            .bind(organization)
+            .bind(position)
+            .execute(pool)
+            .await?;
+        }
+        let mut tx = pool.begin().await?;
+        crate::database::permissions::initialize_in_tx(&mut tx).await?;
+        tx.commit().await?;
         sqlx::raw_sql(
             "CREATE TABLE identity_phase01_audit_fault(enabled boolean NOT NULL); \
             INSERT INTO identity_phase01_audit_fault VALUES(false); \
@@ -485,6 +607,60 @@ impl Harness {
         .await
     }
 
+    async fn assign_roles(&self, membership: Uuid, roles: &[Uuid]) -> Result<Reply> {
+        let current = self
+            .call(
+                Method::GET,
+                &format!("/api/memberships/{membership}/roles"),
+                Value::Null,
+            )
+            .await?;
+        ensure!(
+            current.status == StatusCode::OK,
+            "role relation read failed"
+        );
+        let mut items = current.body["items"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        for role in roles {
+            items.push(json!({
+                "id":new_uuid(),
+                "roleId":role,
+                "status":"ENABLED",
+                "validFrom":"2026-01-01T00:00:00Z",
+                "validUntil":null
+            }));
+        }
+        let request = json!({
+            "expectedVersion":current.body["version"],
+            "operationId":new_uuid(),
+            "reason":"owned role assignment fixture",
+            "items":items
+        });
+        let target = json!({
+            "tenantId":self.tenant,
+            "organizationId":self.root,
+            "membershipId":membership
+        });
+        let preview = self
+            .call(
+                Method::POST,
+                "/api/permission-previews",
+                json!({"kind":"roles","target":target,"request":request}),
+            )
+            .await?;
+        if preview.status != StatusCode::OK {
+            return Ok(preview);
+        }
+        self.call(
+            Method::PUT,
+            &format!("/api/memberships/{membership}/roles"),
+            preview.body["request"].clone(),
+        )
+        .await
+    }
+
     async fn snapshot(&self) -> Result<BTreeMap<String, String>> {
         let mut queries = Vec::new();
         for table in [
@@ -492,8 +668,9 @@ impl Harness {
             "platform_sessions",
             "platform_session_refresh_tokens",
             "platform_app_capabilities",
-            "membership_data_grants",
-            "user_roles",
+            "membership_roles",
+            "membership_position_assignments",
+            "membership_departments",
             "audit_logs",
         ] {
             queries.push(format!("SELECT '{table}'::text,COALESCE(jsonb_agg(to_jsonb(t) ORDER BY to_jsonb(t)::text),'[]'::jsonb)::text FROM {table} t"));
@@ -581,14 +758,16 @@ async fn uuid_baseline(pool: &PgPool) -> Result<(usize, i64, i64)> {
         keys > 0 && unvalidated == 0,
         "foreign keys were not fully validated"
     );
-    let orphaned: i64 = sqlx::query_scalar("SELECT count(*) FROM memberships m \
+    let orphaned: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM memberships m \
         LEFT JOIN users u ON u.id=m.user_id LEFT JOIN organizations o ON o.id=m.organization_id \
-        LEFT JOIN departments d ON d.id=m.department_id WHERE u.id IS NULL OR o.id IS NULL \
-        OR (m.department_id IS NOT NULL AND (d.id IS NULL OR d.organization_id<>m.organization_id))")
-        .fetch_one(pool).await?;
+        WHERE u.id IS NULL OR o.id IS NULL",
+    )
+    .fetch_one(pool)
+    .await?;
     ensure!(
         orphaned == 0,
-        "member/organization/department foreign references are inconsistent"
+        "member/organization foreign references are inconsistent"
     );
     db_reject(pool,"INSERT INTO users(id,username,password_hash) VALUES('019a1163-0000-4000-8000-000000000001','negative-v4-subject','fixture')","23514").await?;
     db_reject(pool,"INSERT INTO users(id,username,password_hash) VALUES('019a1163-0000-7000-c000-000000000001','negative-variant-subject','fixture')","23514").await?;
@@ -1045,9 +1224,9 @@ async fn canonical_api_contract(h: &Harness) -> Result<()> {
         )
         .await?;
     ensure!(
-        bulk.status.is_success(),
-        "legacy employee bulk update failed: {}",
-        bulk.body
+        bulk.status == StatusCode::NOT_FOUND,
+        "retired employee bulk update returned {}",
+        bulk.status
     );
     let stored: (String, i64) =
         sqlx::query_as("SELECT status,identity_version FROM memberships WHERE id=$1")
@@ -1056,7 +1235,7 @@ async fn canonical_api_contract(h: &Harness) -> Result<()> {
             .await?;
     ensure!(
         stored == ("DISABLED".into(), 2),
-        "legacy bulk update silently reenabled or replaced employee"
+        "retired employee bulk update silently reenabled or replaced employee"
     );
     let deletion = format!("/api/memberships/{employee}");
     let missing_version = h.call(Method::DELETE, &deletion, json!({})).await?;
@@ -1103,12 +1282,11 @@ async fn target_schema_contract(h: &Harness) -> Result<()> {
         customer != employee && added.body["memberType"] == "CUSTOMER",
         "second identity reused employee row"
     );
-    db_reject(
-        &h.pool,
-        &format!("UPDATE memberships SET position='Employee-only field' WHERE id='{customer}'"),
-        "23514",
-    )
-    .await?;
+    let legacy_relation_columns:i64=sqlx::query_scalar("SELECT count(*) FROM information_schema.columns WHERE table_schema='public' AND table_name='memberships' AND column_name IN ('department_id','position')").fetch_one(&h.pool).await?;
+    ensure!(
+        legacy_relation_columns == 0,
+        "legacy member relation columns still exist"
+    );
     let source: (String, i64) =
         sqlx::query_as("SELECT status,identity_version FROM memberships WHERE id=$1")
             .bind(employee)
@@ -1178,9 +1356,9 @@ async fn target_schema_contract(h: &Harness) -> Result<()> {
         )
         .await?;
     ensure!(
-        bulk.status.is_success(),
-        "legacy dual-row bulk update failed: {}",
-        bulk.body
+        bulk.status == StatusCode::NOT_FOUND,
+        "retired dual-row bulk update returned {}",
+        bulk.status
     );
     let after_customer: String =
         sqlx::query_scalar("SELECT to_jsonb(m)::text FROM memberships m WHERE id=$1")
@@ -1189,7 +1367,7 @@ async fn target_schema_contract(h: &Harness) -> Result<()> {
             .await?;
     ensure!(
         before_customer == after_customer,
-        "legacy employee bulk update changed customer row"
+        "retired employee bulk update changed customer row"
     );
     let removed = h
         .call(
@@ -1221,22 +1399,22 @@ async fn target_schema_contract(h: &Harness) -> Result<()> {
         "accountBindingConfirmed":true,"bindingSource":"owned explicit replacement fixture"});
     let other_employee = successful(&h.create_member(subject, h.sibling, "EMPLOYEE").await?)?;
     let (_, other_session) = session(&h.pool, subject, h.tenant, h.sibling).await?;
-    let application: Uuid = sqlx::query_scalar("SELECT id FROM applications WHERE code='system'")
-        .fetch_one(&h.pool)
-        .await?;
-    for membership in [employee, other_employee] {
-        sqlx::query("INSERT INTO membership_data_grants(id,membership_id,application_id,resource_code,action_code,scope_type) VALUES($1,$2,$3,'replacement-fixture','read','SELF')")
-            .bind(new_uuid()).bind(membership).bind(application).execute(&h.pool).await?;
-    }
     let ancestor_role = new_uuid();
     let departed_role = new_uuid();
+    let ancestor_membership = member(&h.pool, subject, h.root, "EMPLOYEE").await?;
     for (role, org) in [(ancestor_role, h.root), (departed_role, h.child)] {
         sqlx::query("INSERT INTO roles(id,tenant_id,organization_id,name) VALUES($1,$2,$3,'Replacement role fixture')")
             .bind(role).bind(h.tenant).bind(org).execute(&h.pool).await?;
-        sqlx::query("INSERT INTO user_roles(user_id,role_id,organization_id) VALUES($1,$2,$3)")
-            .bind(subject)
-            .bind(role)
+        sqlx::query("INSERT INTO membership_roles(id,membership_id,organization_id,tenant_id,role_id,valid_from) VALUES($1,$2,$3,$4,$5,now()-interval '1 minute')")
+            .bind(new_uuid())
+            .bind(if org == h.root {
+                ancestor_membership
+            } else {
+                employee
+            })
             .bind(org)
+            .bind(h.tenant)
+            .bind(role)
             .execute(&h.pool)
             .await?;
     }
@@ -1256,21 +1434,24 @@ async fn target_schema_contract(h: &Harness) -> Result<()> {
         source == ("DISABLED".into(), 2, "EMPLOYEE".into()),
         "replacement mutated source type or omitted source disable/version"
     );
-    let grants: Vec<Uuid> = sqlx::query_scalar("SELECT membership_id FROM membership_data_grants WHERE membership_id=ANY($1) ORDER BY membership_id")
-        .bind(vec![employee,other_employee]).fetch_all(&h.pool).await?;
-    ensure!(
-        grants == vec![other_employee],
-        "replacement cleared another member's grant or retained departed source grant"
-    );
     let roles: Vec<Uuid> =
-        sqlx::query_scalar("SELECT role_id FROM user_roles WHERE user_id=$1 AND role_id=ANY($2)")
-            .bind(subject)
+        sqlx::query_scalar("SELECT role_id FROM membership_roles WHERE membership_id=ANY($1) AND role_id=ANY($2) ORDER BY role_id")
+            .bind(vec![ancestor_membership, employee])
             .bind(vec![ancestor_role, departed_role])
             .fetch_all(&h.pool)
             .await?;
     ensure!(
-        roles == vec![ancestor_role],
-        "replacement role cleanup ignored support from the other organization employee"
+        roles == vec![ancestor_role, departed_role],
+        "identity replacement changed canonical role relations"
+    );
+    let other_roles: Vec<Uuid> =
+        sqlx::query_scalar("SELECT role_id FROM membership_roles WHERE membership_id=$1")
+            .bind(other_employee)
+            .fetch_all(&h.pool)
+            .await?;
+    ensure!(
+        other_roles.is_empty(),
+        "identity replacement changed another member's role relations"
     );
     let other_live: bool =
         sqlx::query_scalar("SELECT revoked_at IS NULL FROM platform_sessions WHERE id=$1")
@@ -1290,32 +1471,27 @@ async fn target_schema_contract(h: &Harness) -> Result<()> {
     let closed = app(&h.pool, true, true, false)?;
     let denied = call(&closed, &h.admin, Method::PUT, &old_path, old_body.clone()).await?;
     ensure!(
-        denied.status == StatusCode::FORBIDDEN,
-        "legacy bulk creation bypassed dual identity gate"
+        denied.status == StatusCode::NOT_FOUND,
+        "retired bulk creation returned {}",
+        denied.status
     );
     let allowed = h.call(Method::PUT, &old_path, old_body).await?;
     ensure!(
-        allowed.status.is_success(),
-        "customer-only legacy employee addition failed: {}",
-        allowed.body
+        allowed.status == StatusCode::NOT_FOUND,
+        "retired customer-only employee addition returned {}",
+        allowed.status
     );
     let rows: Vec<(Uuid,String)> = sqlx::query_as("SELECT id,member_type FROM memberships WHERE user_id=$1 AND organization_id=$2 ORDER BY member_type")
         .bind(only_customer).bind(h.root).fetch_all(&h.pool).await?;
     ensure!(
-        rows.len() == 2
-            && rows
-                .iter()
-                .any(|row| row == &(customer_id, "CUSTOMER".into()))
-            && rows
-                .iter()
-                .any(|row| row.0 != customer_id && row.1 == "EMPLOYEE"),
-        "legacy employee addition overwrote customer identity"
+        rows == vec![(customer_id, "CUSTOMER".to_owned())],
+        "retired employee addition changed customer identity"
     );
     let emptied = h.call(Method::PUT, &old_path, json!({"items":[]})).await?;
     ensure!(
-        emptied.status.is_success(),
-        "legacy employee removal failed: {}",
-        emptied.body
+        emptied.status == StatusCode::NOT_FOUND,
+        "retired employee removal returned {}",
+        emptied.status
     );
     let remaining: Vec<Uuid> =
         sqlx::query_scalar("SELECT id FROM memberships WHERE user_id=$1 AND organization_id=$2")
@@ -1335,8 +1511,9 @@ async fn target_schema_contract(h: &Harness) -> Result<()> {
         )
         .await?;
     ensure!(
-        injected.status == StatusCode::BAD_REQUEST,
-        "legacy untyped DTO accepted member type/status injection"
+        injected.status == StatusCode::NOT_FOUND,
+        "retired untyped DTO returned {}",
+        injected.status
     );
     eprintln!("identity_phase01 target_fixture_second_replace_reuse=PASS customer_delete_keeps_employee_session=PASS legacy_bulk_dual=PASS");
     Ok(())
@@ -1453,7 +1630,7 @@ async fn member_management_permissions_are_separated_by_identity_and_action() ->
         let detail = h.call(Method::GET, &format!("/api/memberships/{customer_member}"), json!(null)).await?;
         ensure!(detail.status == StatusCode::OK);
         let denied_detail = h.call(Method::GET, &format!("/api/memberships/{employee_member}"), json!(null)).await?;
-        ensure!(denied_detail.status == StatusCode::FORBIDDEN);
+        ensure!(denied_detail.status == StatusCode::NOT_FOUND);
 
         let target = user(&h.pool, "member-permission-create-target", false).await?;
         sqlx::query("UPDATE users SET phone='13800000123' WHERE id=$1").bind(target).execute(&h.pool).await?;
@@ -1466,6 +1643,20 @@ async fn member_management_permissions_are_separated_by_identity_and_action() ->
             .bind(h.tenant).bind(write_menu).execute(&h.pool).await?;
         sqlx::query("INSERT INTO organization_menus(organization_id,menu_id) VALUES($1,$2)")
             .bind(h.root).bind(write_menu).execute(&h.pool).await?;
+        let admin_role: Uuid = sqlx::query_scalar(
+            "SELECT id FROM roles WHERE tenant_id=$1 AND code='identity-fixture-admin'",
+        )
+        .bind(h.tenant)
+        .fetch_one(&h.pool)
+        .await?;
+        sqlx::query("INSERT INTO role_menus(role_id,menu_id) VALUES($1,$2) ON CONFLICT DO NOTHING")
+            .bind(admin_role)
+            .bind(write_menu)
+            .execute(&h.pool)
+            .await?;
+        let mut tx = h.pool.begin().await?;
+        crate::database::permissions::initialize_in_tx(&mut tx).await?;
+        tx.commit().await?;
         let denied = h.create_member(target, h.root, "EMPLOYEE").await?;
         ensure!(denied.status == StatusCode::FORBIDDEN, "customer write crossed employee identity");
         let denied_status = h.call(Method::PUT, &format!("/api/memberships/{employee_member}/status"),
@@ -1492,8 +1683,47 @@ async fn member_management_permissions_are_separated_by_identity_and_action() ->
             (Method::POST, format!("/api/users/{employee}/reset-password"), json!({"newPassword":"Safe-test-password-123!"})),
         ] {
             let denied = h.call(method, &path, body).await?;
-            ensure!(denied.status == StatusCode::FORBIDDEN, "employee read enabled privileged action {path}: {}", denied.body);
+            let expected = if path.ends_with("/roles") {
+                StatusCode::NOT_FOUND
+            } else {
+                StatusCode::FORBIDDEN
+            };
+            ensure!(denied.status == expected, "retired or unauthorized action returned wrong status for {path}: {}", denied.body);
         }
+        let role_admin_menu: Uuid = sqlx::query_scalar(
+            "SELECT id FROM menus WHERE permission='system:role:assign'",
+        )
+        .fetch_one(&h.pool)
+        .await?;
+        sqlx::query("INSERT INTO organization_menus(organization_id,menu_id) VALUES($1,$2)")
+            .bind(h.root)
+            .bind(role_admin_menu)
+            .execute(&h.pool)
+            .await?;
+        let admin_role: Uuid = sqlx::query_scalar(
+            "SELECT id FROM roles WHERE tenant_id=$1 AND code='identity-fixture-admin'",
+        )
+        .bind(h.tenant)
+        .fetch_one(&h.pool)
+        .await?;
+        sqlx::query("INSERT INTO role_menus(role_id,menu_id) VALUES($1,$2) ON CONFLICT DO NOTHING")
+            .bind(admin_role)
+            .bind(role_admin_menu)
+            .execute(&h.pool)
+            .await?;
+        let role_read_menu: Uuid = sqlx::query_scalar(
+            "SELECT id FROM menus WHERE permission='system:role'",
+        )
+        .fetch_one(&h.pool)
+        .await?;
+        sqlx::query("INSERT INTO role_menus(role_id,menu_id) VALUES($1,$2) ON CONFLICT DO NOTHING")
+            .bind(admin_role)
+            .bind(role_read_menu)
+            .execute(&h.pool)
+            .await?;
+        let mut tx = h.pool.begin().await?;
+        crate::database::permissions::initialize_in_tx(&mut tx).await?;
+        tx.commit().await?;
         let denied = h.create_member(target, h.root, "EMPLOYEE").await?;
         ensure!(denied.status == StatusCode::FORBIDDEN);
         let unchanged: String = sqlx::query_scalar("SELECT status FROM users WHERE id=$1")
@@ -1507,6 +1737,30 @@ async fn member_management_permissions_are_separated_by_identity_and_action() ->
             .bind(h.tenant).bind(assign_menu).execute(&h.pool).await?;
         sqlx::query("INSERT INTO organization_menus(organization_id,menu_id) VALUES($1,$2)")
             .bind(h.root).bind(assign_menu).execute(&h.pool).await?;
+        let role_menu: Uuid = sqlx::query_scalar(
+            "SELECT id FROM menus WHERE permission='system:role'",
+        )
+        .fetch_one(&h.pool)
+        .await?;
+        sqlx::query("INSERT INTO organization_menus(organization_id,menu_id) VALUES($1,$2)")
+            .bind(h.root)
+            .bind(role_menu)
+            .execute(&h.pool)
+            .await?;
+        let mut tx = h.pool.begin().await?;
+        crate::database::permissions::initialize_in_tx(&mut tx).await?;
+        tx.commit().await?;
+        let admin_role: Uuid = sqlx::query_scalar(
+            "SELECT id FROM roles WHERE tenant_id=$1 AND code='identity-fixture-admin'",
+        )
+        .bind(h.tenant)
+        .fetch_one(&h.pool)
+        .await?;
+        sqlx::query("INSERT INTO role_menus(role_id,menu_id) VALUES($1,$2)")
+            .bind(admin_role)
+            .bind(assign_menu)
+            .execute(&h.pool)
+            .await?;
         let ordinary_role = new_uuid();
         let built_in_role = new_uuid();
         let excessive_role = new_uuid();
@@ -1521,19 +1775,26 @@ async fn member_management_permissions_are_separated_by_identity_and_action() ->
         }
         sqlx::query("INSERT INTO role_menus(role_id,menu_id) VALUES($1,$2)")
             .bind(excessive_role).bind(write_menu).execute(&h.pool).await?;
-        let allowed = h.call(Method::PUT, &format!("/api/users/{employee}/roles"),
+        let retired = h.call(Method::PUT, &format!("/api/users/{employee}/roles"),
             json!({"items":[{"roleId":ordinary_role,"organizationId":h.root}]})).await?;
+        ensure!(retired.status == StatusCode::NOT_FOUND, "retired role endpoint returned {}", retired.status);
+        let allowed = h.assign_roles(employee_member, &[ordinary_role]).await?;
         ensure!(allowed.status == StatusCode::OK, "authorized delegation failed: {}", allowed.body);
-        let self_escalation = h.call(Method::PUT, &format!("/api/users/{}/roles", h.actor),
-            json!({"items":[{"roleId":ordinary_role,"organizationId":h.root}]})).await?;
+        let actor_member: Uuid = sqlx::query_scalar(
+            "SELECT id FROM memberships WHERE user_id=$1 AND organization_id=$2 AND member_type='EMPLOYEE'",
+        )
+        .bind(h.actor)
+        .bind(h.root)
+        .fetch_one(&h.pool)
+        .await?;
+        let self_escalation = h.assign_roles(actor_member, &[ordinary_role]).await?;
         ensure!(self_escalation.status == StatusCode::FORBIDDEN, "non-platform actor assigned a new role to self");
         for role in [built_in_role, excessive_role] {
-            let denied = h.call(Method::PUT, &format!("/api/users/{employee}/roles"),
-                json!({"items":[{"roleId":ordinary_role,"organizationId":h.root},{"roleId":role,"organizationId":h.root}]})).await?;
+            let denied = h.assign_roles(employee_member, &[role]).await?;
             ensure!(denied.status == StatusCode::FORBIDDEN, "existing role masked an excessive newly assigned role: {}", denied.body);
         }
-        let retained: Vec<Uuid> = sqlx::query_scalar("SELECT role_id FROM user_roles WHERE user_id=$1 ORDER BY role_id")
-            .bind(employee).fetch_all(&h.pool).await?;
+        let retained: Vec<Uuid> = sqlx::query_scalar("SELECT role_id FROM membership_roles WHERE membership_id=$1 ORDER BY role_id")
+            .bind(employee_member).fetch_all(&h.pool).await?;
         ensure!(retained == vec![ordinary_role], "rejected delegation changed existing assignments");
         Ok(())
     }.await;

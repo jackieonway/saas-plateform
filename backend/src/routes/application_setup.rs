@@ -198,7 +198,7 @@ async fn application(
 }
 
 /// Read fresh permissions through the same transaction after any lock waits.
-/// A super administrator only bypasses role membership, never tenant/org caps.
+/// Use the same member roles, exclusions and dependencies as the outer check.
 pub(crate) async fn actor_permissions(
     tx: &mut Transaction<'_, Postgres>,
     actor: &CurrentUser,
@@ -222,27 +222,13 @@ pub(crate) async fn actor_permissions(
     .bind(actor.org_id)
     .fetch_optional(&mut **tx)
     .await?;
-    let (super_admin, platform) =
-        active.ok_or_else(|| AppError::unauthorized("会话已失效，请重新登录"))?;
+    let (_, platform) = active.ok_or_else(|| AppError::unauthorized("会话已失效，请重新登录"))?;
     if !platform {
         return Err(AppError::forbidden("仅平台根组织可管理应用接入"));
     }
-    let permissions: Vec<String> = sqlx::query_scalar(
-        "WITH RECURSIVE anc AS (SELECT id,parent_id FROM organizations WHERE id=$1 AND tenant_id=$2 \
-         UNION SELECT o.id,o.parent_id FROM organizations o JOIN anc c ON o.id=c.parent_id WHERE o.tenant_id=$2) \
-         SELECT DISTINCT m.permission FROM menus m JOIN applications a ON a.id=m.application_id AND a.status='ENABLED' \
-         JOIN tenant_applications ta ON ta.application_id=a.id AND ta.tenant_id=$2 \
-         JOIN organization_applications oa ON oa.application_id=a.id AND oa.organization_id=$1 \
-         JOIN tenant_menus tm ON tm.menu_id=m.id AND tm.tenant_id=$2 \
-         JOIN organization_menus om ON om.menu_id=m.id AND om.organization_id=$1 \
-         WHERE m.status='ENABLED' AND m.permission=ANY($5) AND ($4 OR EXISTS( \
-         SELECT 1 FROM role_menus rm JOIN roles r ON r.id=rm.role_id AND r.status='ENABLED' \
-         JOIN anc ON anc.id=r.organization_id JOIN user_roles ur ON ur.role_id=r.id AND ur.user_id=$3 \
-         WHERE rm.menu_id=m.id))",
-    )
-    .bind(actor.org_id).bind(actor.tenant_id).bind(actor.user_id).bind(super_admin)
-    .bind(ALL_PERMISSIONS).fetch_all(&mut **tx).await?;
-    let permissions: HashSet<_> = permissions.into_iter().collect();
+    let permissions = crate::authorization::permissions_of(
+        &crate::authorization::context_menu_rows_in_tx(tx, actor, None).await?,
+    );
     if !permissions.contains("system:application") {
         return Err(AppError::forbidden("无操作权限: system:application"));
     }
@@ -341,17 +327,12 @@ async fn access_evidence(
            EXISTS(SELECT 1 FROM organization_entries e JOIN role_menus rm ON rm.menu_id=e.id AND rm.role_id=$4)"
     )).bind(app_id).bind(target.tenant_id).bind(target.organization_id).bind(target.role_id)
         .fetch_one(&mut **tx).await?;
-    let employee_support =
-        super::users::role_employee_support_sql("ur.user_id", "ur.organization_id", "NULL::uuid[]");
-    let assigned_user_count: i64 = sqlx::query_scalar(&format!(
-        "SELECT count(DISTINCT ur.user_id) FROM user_roles ur \
-         JOIN users u ON u.id=ur.user_id AND u.status='ENABLED' \
-         WHERE ur.role_id=$1 AND ur.organization_id=$2 AND {employee_support}",
-    ))
-    .bind(target.role_id)
-    .bind(target.organization_id)
-    .fetch_one(&mut **tx)
-    .await?;
+    let member_count = super::users::active_role_member_count_sql("$1", "ARRAY[$2]::uuid[]");
+    let assigned_user_count: i64 = sqlx::query_scalar(&format!("SELECT {member_count}",))
+        .bind(target.role_id)
+        .bind(target.organization_id)
+        .fetch_one(&mut **tx)
+        .await?;
     Ok(
         json!({"tenantId":target.tenant_id,"organizationId":target.organization_id,"roleId":target.role_id,
         "tenantAuthorized":tenant_authorized,"organizationAuthorized":organization_authorized,

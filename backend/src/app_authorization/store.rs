@@ -1,11 +1,15 @@
-//! One PostgreSQL statement assembles every authorization projection in one
-//! MVCC snapshot. A separate invocation is required for the final fresh check.
+//! Outer employee proof and kernel evaluation share one read-only MVCC snapshot.
+//! A separate transaction is required for the final fresh check.
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use crate::{app_token::AppTokenInfo, authorization, error::AppError, state::ORG_ANCESTORS_SQL};
+use crate::{
+    app_token::AppTokenInfo,
+    error::AppError,
+    permission_evaluation::{self, EmployeeBinding, Principal},
+};
 
 #[derive(Serialize, Deserialize)]
 pub(super) struct ContextRows {
@@ -18,6 +22,10 @@ pub(super) struct ContextRows {
     pub subtree: Vec<Uuid>,
     pub can_manage_platform: bool,
     pub runtime: (String, String, String, Option<String>, Option<Uuid>),
+    #[serde(default)]
+    pub permissions: Vec<String>,
+    #[serde(default)]
+    pub authorization_version: String,
 }
 
 /// All SQL and database row shapes remain in the executable's private adapter.
@@ -25,12 +33,13 @@ pub(super) async fn load(
     pool: &PgPool,
     binding: &AppTokenInfo,
     environment: &str,
+    capabilities: &Value,
 ) -> Result<ContextRows, AppError> {
     if binding.member_type != "EMPLOYEE" {
         return Err(AppError::forbidden("客户身份不能读取员工授权投影"));
     }
     let timer = crate::observability::stages().timer(operational_telemetry::Stage::BusinessSql);
-    let result = load_inner(pool, binding, environment, true).await;
+    let result = load_inner(pool, binding, environment, capabilities, true).await;
     timer.finish(crate::observability::outcome(&result));
     result
 }
@@ -39,29 +48,22 @@ pub(super) async fn load_resource(
     pool: &PgPool,
     binding: &AppTokenInfo,
     environment: &str,
+    capabilities: &Value,
 ) -> Result<ContextRows, AppError> {
     if binding.member_type != "EMPLOYEE" {
         return Err(AppError::forbidden("资源员工上下文拒绝客户身份"));
     }
-    load_inner(pool, binding, environment, false).await
+    load_inner(pool, binding, environment, capabilities, false).await
 }
 
 async fn load_inner(
     pool: &PgPool,
     binding: &AppTokenInfo,
     environment: &str,
+    capabilities: &Value,
     platform_session: bool,
 ) -> Result<ContextRows, AppError> {
-    // The menu query factory is shared with the existing platform menu facade.
-    // Its positional contract is organization/user/tenant/application.
-    let effective = authorization::effective_menu_sql();
-    let granted = authorization::granted_menu_sql()
-        .replace("$1", "$TENANT")
-        .replace("$2", "$ORG")
-        .replace("$3", "$APP")
-        .replace("$TENANT", "$3")
-        .replace("$ORG", "$1")
-        .replace("$APP", "$4");
+    let menu_guard = crate::grant_policy::menu_guard("$1", "m.id");
     let sql = format!(
         r#"
 WITH identity_row AS (
@@ -77,25 +79,28 @@ WITH identity_row AS (
       AND (($10 AND s.id IS NOT NULL) OR (NOT $10 AND identity_binding_active(u.id,t.id,o.id,$8,$6,'EMPLOYEE',$7)))
       AND EXISTS(SELECT 1 FROM tenant_applications WHERE tenant_id=t.id AND application_id=a.id)
       AND EXISTS(SELECT 1 FROM organization_applications WHERE organization_id=o.id AND application_id=a.id)
-), menu_rows(id,parent_id,type,title,path,icon,permission,link_url,link_target,sort_order,visible,created_at) AS (
-    SELECT * FROM ({effective}) ordinary WHERE NOT (SELECT is_super_admin FROM identity_row)
-    UNION ALL
-    SELECT * FROM ({granted}) administrator WHERE (SELECT is_super_admin FROM identity_row)
 ), role_rows(id,name,code) AS (
-    {ORG_ANCESTORS_SQL} SELECT DISTINCT r.id,r.name,COALESCE(r.code,'')
-    FROM user_roles ur JOIN roles r ON r.id=ur.role_id AND r.status='ENABLED' AND r.tenant_id=$3
+    WITH RECURSIVE anc AS (
+      SELECT id,parent_id FROM organizations WHERE id=$1 AND tenant_id=$3
+      UNION SELECT o.id,o.parent_id FROM organizations o JOIN anc ON anc.parent_id=o.id WHERE o.tenant_id=$3
+    ) SELECT DISTINCT r.id,r.name,COALESCE(r.code,'')
+    FROM membership_roles mr JOIN roles r ON r.id=mr.role_id AND r.status='ENABLED' AND r.tenant_id=$3
       JOIN anc ON anc.id=r.organization_id JOIN role_menus rm ON rm.role_id=r.id
       JOIN menus m ON m.id=rm.menu_id AND m.application_id=$4 AND m.status='ENABLED'
       JOIN tenant_menus tm ON tm.menu_id=m.id AND tm.tenant_id=$3
       JOIN organization_menus om ON om.menu_id=m.id AND om.organization_id=$1
-    WHERE ur.user_id=$2 ORDER BY r.id
-), grant_rows(resource,action,scope) AS (
-    SELECT g.resource_code,g.action_code,g.scope_type FROM membership_data_grants g
-      JOIN memberships member ON member.id=g.membership_id
-        AND member.member_type='EMPLOYEE' AND member.status='ENABLED'
-    WHERE member.id=$6 AND member.user_id=$2 AND member.organization_id=$1
-      AND member.identity_version=$7 AND g.application_id=$4
-    ORDER BY g.resource_code,g.action_code
+    WHERE mr.membership_id=$6 AND mr.organization_id=$1 AND mr.tenant_id=$3
+      AND mr.status='ENABLED' AND mr.valid_from<=statement_timestamp()
+      AND (mr.valid_until IS NULL OR mr.valid_until>statement_timestamp())
+      AND ({menu_guard}) ORDER BY r.id
+), menu_rows AS (
+    SELECT DISTINCT m.id,m.parent_id,m.type,m.title,COALESCE(m.path,'') AS path,
+      COALESCE(m.icon,'') AS icon,COALESCE(m.permission,'') AS permission,m.link_url,m.link_target,
+      m.sort_order,m.visible,m.created_at
+    FROM role_rows r JOIN role_menus rm ON rm.role_id=r.id JOIN menus m ON m.id=rm.menu_id
+      JOIN tenant_menus tm ON tm.menu_id=m.id AND tm.tenant_id=$3
+      JOIN organization_menus om ON om.menu_id=m.id AND om.organization_id=$1
+    WHERE m.application_id=$4 AND m.status='ENABLED' AND ({menu_guard})
 ), subtree AS (
     WITH RECURSIVE descendants AS (
       SELECT id,tenant_id FROM organizations WHERE id=$1 AND tenant_id=$3
@@ -113,14 +118,18 @@ SELECT jsonb_build_object(
    'path',path,'icon',icon,'permission',permission,'linkUrl',link_url,'linkTarget',link_target,'sortOrder',sort_order,'visible',visible)
    ORDER BY sort_order,created_at) FROM menu_rows),'[]'::jsonb),
  'roles',COALESCE((SELECT jsonb_agg(jsonb_build_array(id,name,code) ORDER BY id) FROM role_rows),'[]'::jsonb),
- 'grants',COALESCE((SELECT jsonb_agg(jsonb_build_array(resource,action,scope) ORDER BY resource,action) FROM grant_rows),'[]'::jsonb),
+ 'grants','[]'::jsonb,
  'subtree',COALESCE((SELECT jsonb_agg(id ORDER BY id) FROM subtree),'[]'::jsonb),
  'can_manage_platform',EXISTS(SELECT 1 FROM organizations o JOIN tenants t ON t.id=o.tenant_id WHERE o.id=$1 AND t.id=$3 AND t.is_platform AND o.parent_id IS NULL),
  'runtime',(SELECT jsonb_build_array(runtime_mode,entry_type,entry_url,version,id) FROM runtime))
  FROM identity_row
 "#
     );
-    let mut connection = crate::observability::acquire(pool).await?;
+    let mut tx = pool.begin().await.map_err(|_| AppError::Unavailable)?;
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        .execute(&mut *tx)
+        .await
+        .map_err(|_| AppError::Unavailable)?;
     let value: Value = sqlx::query_scalar(&sql)
         .bind(binding.organization_id)
         .bind(binding.user_id)
@@ -132,10 +141,59 @@ SELECT jsonb_build_object(
         .bind(binding.account_version)
         .bind(binding.session_id)
         .bind(platform_session)
-        .fetch_optional(&mut *connection)
+        .fetch_optional(&mut *tx)
         .await?
         .ok_or_else(|| AppError::unauthorized("应用成员身份已在授权计算期间失效"))?;
-    drop(connection);
-    serde_json::from_value(value)
-        .map_err(|_| AppError::Server(anyhow::anyhow!("AUTHORIZATION_SNAPSHOT_INVALID")))
+    let mut rows: ContextRows = serde_json::from_value(value)
+        .map_err(|_| AppError::Server(anyhow::anyhow!("AUTHORIZATION_SNAPSHOT_INVALID")))?;
+    let evaluation = if platform_session {
+        permission_evaluation::load_in_tx(
+            &mut tx,
+            Principal::Employee(EmployeeBinding {
+                user: binding.user_id,
+                tenant: binding.tenant_id,
+                organization: binding.organization_id,
+                member: binding.membership_id,
+                identity_version: binding.identity_version,
+                account_version: binding.account_version,
+                session: binding.session_id,
+                credential_expires: binding.expires_at,
+            }),
+            binding.application_id,
+            capabilities,
+        )
+        .await?
+    } else {
+        // The caller already verified the canonical resource proof. Its global
+        // session is not a platform session and must never enter that loader.
+        permission_evaluation::load_subject_in_tx(
+            &mut tx,
+            saas_platform_backend::membership_relations::Target {
+                tenant_id: binding.tenant_id,
+                organization_id: binding.organization_id,
+                membership_id: binding.membership_id,
+            },
+            binding.application_id,
+            capabilities,
+            &None,
+            binding.expires_at,
+        )
+        .await?
+    };
+    rows.permissions = evaluation.allowed_functions().into_iter().collect();
+    rows.menu_rows.retain(|row| {
+        row["permission"].as_str().is_some_and(|code| {
+            code.is_empty() || rows.permissions.iter().any(|allowed| allowed == code)
+        })
+    });
+    rows.grants = evaluation.resource_grants(chrono::Utc::now())?;
+    rows.authorization_version = evaluation.version().to_owned();
+    rows.business_expires_at = Some(
+        rows.business_expires_at
+            .map_or(evaluation.expires_at(), |end| {
+                end.min(evaluation.expires_at())
+            }),
+    );
+    tx.commit().await.map_err(|_| AppError::Unavailable)?;
+    Ok(rows)
 }

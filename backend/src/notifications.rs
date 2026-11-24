@@ -1,5 +1,5 @@
 //! Publication and delivery persistence. All persistent new notifications have an explicit owner.
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -221,15 +221,23 @@ fn normalize(body: &mut PublishBody, app_code: &str) -> Result<Value, AppError> 
     )
 }
 
-// Data authorization is attached to this direct membership, never to ancestor roles.
+enum PublicationScope {
+    Resource(String),
+    Policy {
+        organizations: BTreeSet<Uuid>,
+        tenant_broadcast: bool,
+    },
+}
+
 async fn publisher_access(
+    state: &crate::state::AppState,
     tx: &mut Transaction<'_, Postgres>,
     actor: &Publisher,
     private: Option<(
         &crate::state::AppState,
         &crate::directory_authorization::PrivateAccess,
     )>,
-) -> Result<(String, String, String, String), AppError> {
+) -> Result<(String, String, String, PublicationScope), AppError> {
     if let Some((_, access)) = private {
         let checked = access.initial();
         let binding = &checked.binding;
@@ -275,7 +283,7 @@ async fn publisher_access(
             username.into(),
             app_name.into(),
             binding.audience.clone(),
-            scope.into(),
+            PublicationScope::Resource(scope.into()),
         ));
     }
     if actor
@@ -315,40 +323,28 @@ async fn publisher_access(
         }
         return Err(AppError::forbidden("当前上下文未授权该应用"));
     };
-    let permission: bool = sqlx::query_scalar(
-        "WITH RECURSIVE anc AS (SELECT id,parent_id FROM organizations WHERE id=$3 \
-         UNION ALL SELECT o.id,o.parent_id FROM organizations o JOIN anc ON o.id=anc.parent_id) \
-         SELECT EXISTS(SELECT 1 FROM menus menu WHERE menu.application_id=$4 \
-          AND menu.status='ENABLED' AND menu.permission='notification:publish' AND \
-          (EXISTS(SELECT 1 FROM tenant_menus tm WHERE tm.menu_id=menu.id AND tm.tenant_id=$2) \
-           AND EXISTS(SELECT 1 FROM organization_menus om WHERE om.menu_id=menu.id AND om.organization_id=$3) \
-           AND ($5 OR EXISTS(SELECT 1 FROM role_menus rm JOIN roles r ON r.id=rm.role_id AND r.status='ENABLED' \
-           JOIN anc ON anc.id=r.organization_id JOIN user_roles ur ON ur.role_id=r.id AND ur.user_id=$1 \
-           WHERE rm.menu_id=menu.id))))"
-    ).bind(actor.user_id).bind(actor.tenant_id).bind(actor.organization_id)
-        .bind(actor.application_id).bind(super_admin)
-        .fetch_one(&mut **tx).await?;
-    if !permission {
-        return Err(AppError::forbidden(
-            "无当前应用 notification:publish 操作权限",
-        ));
-    }
-    let scope: Option<String> = sqlx::query_scalar(
-        "SELECT g.scope_type FROM membership_data_grants g JOIN memberships m ON m.id=g.membership_id \
-         JOIN platform_sessions s ON s.membership_id=m.id AND s.id=$4 \
-         WHERE m.user_id=$1 AND m.organization_id=$2 AND g.application_id=$3 \
-         AND m.member_type='EMPLOYEE' AND m.status='ENABLED' AND s.member_type='EMPLOYEE' \
-         AND m.identity_version=s.identity_version AND platform_session_active(s.id) \
-         AND g.resource_code='notification' AND g.action_code='publish'"
-    ).bind(actor.user_id).bind(actor.organization_id).bind(actor.application_id).bind(actor.session_id)
-        .fetch_optional(&mut **tx).await?;
-    let scope = scope.ok_or_else(|| AppError::forbidden("缺少 notification/publish 数据授权"))?;
-    // A direct TENANT grant cannot expand the active organization's data boundary.
-    // This also applies to global administrators who enter a platform child.
-    let scope = if scope == "TENANT" && !platform_root {
-        "ORG_SUBTREE".to_owned()
-    } else {
-        scope
+    let current = crate::extractors::CurrentUser {
+        user_id: actor.user_id,
+        username: username.clone(),
+        real_name: String::new(),
+        is_super_admin: super_admin,
+        tenant_id: actor.tenant_id,
+        org_id: actor.organization_id,
+        session_id: actor.session_id,
+    };
+    let binding = crate::permission_evaluation::binding_in_tx(tx, &current).await?;
+    let evaluation = crate::permission_evaluation::load_in_tx(
+        tx,
+        crate::permission_evaluation::Principal::Employee(binding),
+        actor.application_id,
+        &serde_json::to_value(&state.config.data_grant_policy)
+            .map_err(|_| AppError::Unavailable)?,
+    )
+    .await?;
+    let (organizations, tenant_broadcast) = evaluation.notification_organizations(Utc::now())?;
+    let scope = PublicationScope::Policy {
+        organizations,
+        tenant_broadcast: tenant_broadcast && platform_root,
     };
     Ok((username, app_name, app_code, scope))
 }
@@ -357,8 +353,29 @@ async fn target_scope(
     tx: &mut Transaction<'_, Postgres>,
     actor: &Publisher,
     target: &Target,
-    scope: &str,
+    scope: &PublicationScope,
 ) -> Result<(), AppError> {
+    if let PublicationScope::Policy {
+        organizations,
+        tenant_broadcast,
+    } = scope
+    {
+        let allowed = match target {
+            Target::Tenant {} => *tenant_broadcast,
+            Target::User {
+                organization_id, ..
+            }
+            | Target::Organization { organization_id } => organizations.contains(organization_id),
+        };
+        return if allowed {
+            Ok(())
+        } else {
+            Err(AppError::forbidden("通知目标不在当前岗位数据权限内"))
+        };
+    }
+    let PublicationScope::Resource(scope) = scope else {
+        return Err(AppError::Unavailable);
+    };
     let org_id = match target {
         Target::Tenant {} if scope == "TENANT" => return Ok(()),
         Target::Tenant {} => return Err(AppError::forbidden("数据授权不允许租户广播")),
@@ -393,13 +410,13 @@ async fn target_scope(
 }
 
 pub async fn publish(
-    pool: &sqlx::PgPool,
+    state: &crate::state::AppState,
     actor: Publisher,
     body: PublishBody,
     ip: &str,
     ua: &str,
 ) -> Result<Publication, AppError> {
-    publish_bound(pool, actor, body, ip, ua, None, false).await
+    publish_bound(state, actor, body, ip, ua, None, false).await
 }
 
 /// Private service authority is retained as such; no synthetic platform session
@@ -434,7 +451,7 @@ pub(crate) async fn publish_private(
         token_expires_at: Some(binding.expires_at),
     };
     publish_bound(
-        &state.pool,
+        state,
         actor,
         body,
         ip,
@@ -446,7 +463,7 @@ pub(crate) async fn publish_private(
 }
 
 async fn publish_bound(
-    pool: &sqlx::PgPool,
+    state: &crate::state::AppState,
     actor: Publisher,
     mut body: PublishBody,
     ip: &str,
@@ -457,8 +474,9 @@ async fn publish_bound(
     )>,
     recovery_only: bool,
 ) -> Result<Publication, AppError> {
-    let mut tx = pool.begin().await?;
-    let (username, app_name, app_code, scope) = publisher_access(&mut tx, &actor, private).await?;
+    let mut tx = state.pool.begin().await?;
+    let (username, app_name, app_code, scope) =
+        publisher_access(state, &mut tx, &actor, private).await?;
     let publisher_member: MemberProof = if let Some((_, access)) = private {
         let binding = &access.initial().binding;
         MemberProof {
@@ -501,7 +519,7 @@ async fn publish_bound(
         .execute(&mut *tx)
         .await?;
     // Recheck after a competing publication finishes waiting for the same namespace.
-    let (_, _, _, current_scope) = publisher_access(&mut tx, &actor, private).await?;
+    let (_, _, _, current_scope) = publisher_access(state, &mut tx, &actor, private).await?;
     target_scope(&mut tx, &actor, &body.target, &current_scope).await?;
     let prior: Option<(Uuid, String, i32, i32, DateTime<Utc>)> = sqlx::query_as(
         "SELECT id,request_hash,recipient_count,delivery_count,created_at FROM notification_publications \
@@ -516,7 +534,7 @@ async fn publish_bound(
         if prior_hash.trim_end() != request_hash {
             return Err(AppError::conflict("幂等键已用于不同通知内容"));
         }
-        let (_, _, _, final_scope) = publisher_access(&mut tx, &actor, private).await?;
+        let (_, _, _, final_scope) = publisher_access(state, &mut tx, &actor, private).await?;
         target_scope(&mut tx, &actor, &body.target, &final_scope).await?;
         if let Some((state, access)) = private {
             access.revalidate_local(state).await?;
@@ -628,7 +646,7 @@ async fn publish_bound(
     // Recipient/publication FKs and audit writes can wait after the earlier
     // advisory barrier. Recheck the publisher after those waits so revocation
     // rolls back the complete publication and its transactional notify hints.
-    let (_, _, _, final_scope) = publisher_access(&mut tx, &actor, private).await?;
+    let (_, _, _, final_scope) = publisher_access(state, &mut tx, &actor, private).await?;
     target_scope(&mut tx, &actor, &body.target, &final_scope).await?;
     if let Some((state, access)) = private {
         access.revalidate_local(state).await?;

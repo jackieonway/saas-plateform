@@ -95,7 +95,7 @@ pub async fn initialize(pool: &PgPool, config: &crate::config::Config) -> anyhow
         true,
     )
     .await?;
-    grant_user_role(&mut tx, administrator, role, root).await?;
+    grant_member_role(&mut tx, administrator, role, root).await?;
     for app in [system, hermes] {
         grant_tenant_app(&mut tx, tenant, app).await?;
         grant_org_app(&mut tx, root, app).await?;
@@ -253,6 +253,7 @@ pub async fn initialize(pool: &PgPool, config: &crate::config::Config) -> anyhow
             "/system/users" => &[
                 ("维护员工成员", "system:user:write"),
                 ("分配员工角色", "system:role:assign"),
+                ("维护岗位任职", "system:position:assign"),
                 ("管理全局账号", "system:account:write"),
                 ("重置账号密码", "system:account:reset-password"),
             ],
@@ -868,15 +869,13 @@ pub async fn run(pool: &PgPool) -> anyhow::Result<()> {
     }
 
     // ===== 用户角色 =====
-    grant_user_role(&mut tx, admin, super_role, root).await?;
-    grant_user_role(&mut tx, zhangsan, org_admin_role, east).await?;
-    grant_user_role(&mut tx, lisi, common_role, root).await?;
-    grant_user_role(&mut tx, wangwu, common_role, root).await?;
-    grant_candidate_member_role(&mut tx, wangwu, common_role, north).await?;
-    grant_user_role(&mut tx, tianqi, common_role, root).await?;
-    // The legacy fixture stores this ancestor role at its definition org. The
-    // candidate source explicitly targets the employee's actual Shanghai member.
-    grant_candidate_member_role(&mut tx, tianqi, common_role, shanghai).await?;
+    grant_member_role(&mut tx, admin, super_role, root).await?;
+    grant_member_role(&mut tx, zhangsan, org_admin_role, east).await?;
+    grant_member_role(&mut tx, lisi, common_role, root).await?;
+    grant_member_role(&mut tx, wangwu, common_role, root).await?;
+    grant_member_role(&mut tx, wangwu, common_role, north).await?;
+    // 祖先角色明确分配给该账号在上海的员工身份。
+    grant_member_role(&mut tx, tianqi, common_role, shanghai).await?;
 
     // ===== 租户授权: 全部应用 + 全部菜单 =====
     for a in [sys, athena, hermes] {
@@ -1021,7 +1020,7 @@ pub async fn run(pool: &PgPool) -> anyhow::Result<()> {
     for m in star_menus {
         grant_role_menu(&mut tx, star_admin, m).await?;
     }
-    grant_user_role(&mut tx, chenjiu, star_admin, star_root).await?;
+    grant_member_role(&mut tx, chenjiu, star_admin, star_root).await?;
     for a in [sys, hermes] {
         grant_tenant_app(&mut tx, star, a).await?;
         grant_org_app(&mut tx, star_root, a).await?;
@@ -1098,8 +1097,12 @@ async fn initialize_data_grant_permissions(
     administrator_role: Uuid,
 ) -> anyhow::Result<()> {
     for (sort, (title, permission)) in [
-        ("查询数据授权", "system:data-grant:read"),
-        ("维护数据授权", "system:data-grant:write"),
+        ("维护公共策略", "system:data-policy:write"),
+        ("发布公共策略", "system:data-policy:publish"),
+        ("关联岗位策略", "system:position:data-policy"),
+        ("读取个人收缩", "system:member-customization:read"),
+        ("维护个人收缩", "system:member-customization:write"),
+        ("读取有效授权", "system:effective-authorization:read"),
     ]
     .into_iter()
     .enumerate()
@@ -1122,26 +1125,23 @@ async fn initialize_data_grant_permissions(
         grant_tenant_menu(tx, tenant, button).await?;
         grant_org_menu(tx, root, button).await?;
     }
-    // A separate root MENU lets grant readers reach the page without acquiring
-    // broad user/application/authorization management permissions. The existing
-    // two independent BUTTON registrations remain unchanged.
-    let page = insert_menu(
+    let policy_page = insert_menu(
         tx,
         system,
         None,
         "MENU",
-        "数据授权",
-        "/system/data-grants",
+        "数据权限",
+        "/system/data-policies",
         "ShieldCheck",
         "",
-        "system:data-grant:read",
-        20,
+        "system:data-policy:read",
+        19,
         true,
     )
     .await?;
-    grant_role_menu(tx, administrator_role, page).await?;
-    grant_tenant_menu(tx, tenant, page).await?;
-    grant_org_menu(tx, root, page).await?;
+    grant_role_menu(tx, administrator_role, policy_page).await?;
+    grant_tenant_menu(tx, tenant, policy_page).await?;
+    grant_org_menu(tx, root, policy_page).await?;
     Ok(())
 }
 
@@ -1275,11 +1275,9 @@ async fn insert_membership(
     position: &str,
 ) -> anyhow::Result<()> {
     let membership = crate::util::uuid7::new_uuid();
-    sqlx::query("INSERT INTO memberships (user_id, organization_id, department_id, position, member_type, id) VALUES ($1, $2, $3, $4, 'EMPLOYEE', $5)")
+    sqlx::query("INSERT INTO memberships (user_id, organization_id, member_type, id) VALUES ($1, $2, 'EMPLOYEE', $3)")
         .bind(user)
         .bind(org)
-        .bind(dept)
-        .bind(position)
         .bind(membership).execute(&mut **tx)
         .await?;
     if let Some(department) = dept {
@@ -1351,23 +1349,7 @@ async fn grant_role_menu(
     Ok(())
 }
 
-async fn grant_user_role(
-    tx: &mut Transaction<'_, Postgres>,
-    user: Uuid,
-    role: Uuid,
-    org: Uuid,
-) -> anyhow::Result<()> {
-    sqlx::query("INSERT INTO user_roles (user_id, role_id, organization_id) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING")
-        .bind(user)
-        .bind(role)
-        .bind(org)
-        .execute(&mut **tx)
-        .await?;
-    grant_candidate_member_role(tx, user, role, org).await?;
-    Ok(())
-}
-
-async fn grant_candidate_member_role(
+async fn grant_member_role(
     tx: &mut Transaction<'_, Postgres>,
     user: Uuid,
     role: Uuid,
@@ -1378,6 +1360,9 @@ async fn grant_candidate_member_role(
         WHERE m.user_id=$3 AND m.organization_id=$4 AND m.member_type='EMPLOYEE' \
         AND NOT EXISTS(SELECT 1 FROM membership_roles assigned WHERE assigned.membership_id=m.id AND assigned.role_id=$2)")
         .bind(Uuid::now_v7()).bind(role).bind(user).bind(org).execute(&mut **tx).await?;
+    let assigned: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM membership_roles mr JOIN memberships m ON m.id=mr.membership_id WHERE m.user_id=$1 AND mr.role_id=$2 AND mr.organization_id=$3 AND m.member_type='EMPLOYEE' AND m.status='ENABLED' AND mr.status='ENABLED' AND mr.valid_from<=statement_timestamp() AND (mr.valid_until IS NULL OR mr.valid_until>statement_timestamp()))")
+        .bind(user).bind(role).bind(org).fetch_one(&mut **tx).await?;
+    anyhow::ensure!(assigned, "种子角色未分配给有效员工成员");
     Ok(())
 }
 

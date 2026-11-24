@@ -8,9 +8,6 @@ use std::collections::HashSet;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-pub(crate) const READ_PERMISSION: &str = "system:data-grant:read";
-pub(crate) const WRITE_PERMISSION: &str = "system:data-grant:write";
-
 const MAX_POLICY_BYTES: usize = 4 * 1024 * 1024;
 const MAX_APPLICATIONS: usize = 64;
 const MAX_CAPABILITIES: usize = 128;
@@ -66,6 +63,9 @@ pub(crate) struct ApplicationPolicy {
     #[serde(deserialize_with = "crate::util::uuid7::deserialize")]
     pub(crate) application_id: Uuid,
     pub(crate) capabilities: Vec<Capability>,
+    /// 已接入数据权限的业务查询接口，归属菜单路径，配置必须与能力 pair 一致。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) queries: Vec<QueryEndpoint>,
     /// Assignment lookup is an explicit additional use of a registered pair.
     /// It does not grant directory access to every data-grant capability.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -73,6 +73,17 @@ pub(crate) struct ApplicationPolicy {
     /// Organization discovery is a separate, explicitly registered purpose.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) organization_lookups: Vec<OrganizationLookup>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct QueryEndpoint {
+    pub(crate) menu_path: String,
+    pub(crate) name: String,
+    pub(crate) method: String,
+    pub(crate) path: String,
+    pub(crate) resource: String,
+    pub(crate) action: String,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -170,6 +181,34 @@ impl Policy {
                 (&left.resource, &left.action).cmp(&(&right.resource, &right.action))
             });
             anyhow::ensure!(
+                app.queries.len() <= MAX_CAPABILITIES,
+                "查询接口登记超过128项"
+            );
+            let mut queries = HashSet::new();
+            for query in &app.queries {
+                anyhow::ensure!(
+                    query.menu_path.starts_with('/')
+                        && !query.menu_path.contains(['?', '#'])
+                        && query.path.starts_with('/')
+                        && !query.path.starts_with("//")
+                        && query.name.chars().count() <= 100
+                        && !query.name.trim().is_empty()
+                        && matches!(query.method.as_str(), "GET" | "POST")
+                        && queries.insert((
+                            &query.menu_path,
+                            &query.method,
+                            &query.path,
+                            &query.resource,
+                            &query.action
+                        ))
+                        && app
+                            .capabilities
+                            .iter()
+                            .any(|c| c.resource == query.resource && c.action == query.action),
+                    "查询接口必须属于同应用已登记的数据权限能力，名称、菜单及方法须有效"
+                );
+            }
+            anyhow::ensure!(
                 app.member_lookups.len() <= MAX_MEMBER_LOOKUPS,
                 "DATA_GRANT_POLICY permits at most 128 assignment member lookups per application"
             );
@@ -222,7 +261,25 @@ impl Policy {
         Ok(policy)
     }
 
-    /// Resolve only an explicitly registered resource/action in this app.
+    /// Only exact registered organization scopes are available to new policies.
+    /// TENANT_WITHIN_CEILING is clipped to the selected organization's subtree;
+    /// existing legacy SELF/TENANT grants keep their independent old contract.
+    pub(crate) fn organization_policy_scope(
+        &self,
+        application: Uuid,
+        resource: &str,
+        action: &str,
+        scope: &str,
+    ) -> Option<GrantScope> {
+        let capability = self.operation(application, resource, action)?;
+        let projected = match scope {
+            "ORG" => GrantScope::Org,
+            "ORG_SUBTREE" => GrantScope::OrgSubtree,
+            _ => return None,
+        };
+        capability.scopes.contains(&projected).then_some(projected)
+    }
+
     pub(crate) fn operation(
         &self,
         application: Uuid,
@@ -301,6 +358,17 @@ mod tests {
     use super::*;
     use serde_json::{json, Value};
 
+    #[test]
+    fn query_registration_rejects_unregistered_resource_or_unsafe_routes() {
+        let mut value = fixture();
+        value["applications"][0]["queries"] = json!([{"menuPath":"/tickets","name":"工单列表查询","method":"GET","path":"/api/tickets","resource":"ticket","action":"read"}]);
+        assert!(parse(&value).is_ok());
+        value["applications"][0]["queries"][0]["action"] = json!("missing");
+        assert!(parse(&value).is_err());
+        value["applications"][0]["queries"][0]["action"] = json!("read");
+        value["applications"][0]["queries"][0]["path"] = json!("//outside.example/path");
+        assert!(parse(&value).is_err());
+    }
     fn fixture() -> Value {
         json!({
             "applications": [{

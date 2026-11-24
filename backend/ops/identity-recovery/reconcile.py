@@ -11,7 +11,7 @@ import json
 import re
 import uuid
 
-from inventory import TABLES, project_row, row_key, validate_inventory
+from inventory import PERMISSION_TABLES, TABLES, project_row, row_key, validate_inventory
 
 
 class ReconcileError(RuntimeError):
@@ -153,7 +153,7 @@ JOB_STATE = ("state", "available_at", "attempt_count", "lease_id", "lease_until"
 POLICY_IGNORE = frozenset(("updated_at", "projected_at", "version", "policy_version",
                            "projection_version", "access_policy_version", "credential_version"))
 SET_POLICIES = ("auth_client_permissions", "auth_consent_group_clients", "auth_consent_scopes",
-                "membership_data_grants", "user_roles", "role_menus", "tenant_applications",
+                "role_menus", "tenant_applications",
                 "tenant_menus", "organization_applications", "organization_menus",
                 "platform_auth_application_operators")
 STATUS_POLICIES = {
@@ -765,6 +765,12 @@ def plan(restored, latest, recovery_epoch, raw_latest=None, external_highwater=N
     validate_inventory(restored)
     validate_inventory(latest)
     require(restored["schema_sha256"] == latest["schema_sha256"], "SCHEMA_CONTRACT_CHANGED")
+    # A stale checkpoint must never restore removed roles or personal restrictions.
+    for table in PERMISSION_TABLES:
+        require(indexed("platform", table, restored["databases"]["platform"][table])
+                == indexed("platform", table, latest["databases"]["platform"][table]),
+                "PERMISSION_POLICY_CHANGED")
+
     try:
         parsed = uuid.UUID(recovery_epoch)
     except (ValueError, TypeError, AttributeError):
@@ -1045,6 +1051,20 @@ def verify_sql(restored, latest, recovery_epoch, allowed_rearmed_users=(),
                                       + literal(row[column], field.pg_type))
             predicates["platform"].append("EXISTS(SELECT 1 FROM public." + identifier(table) + " WHERE "
                                           + " AND ".join(conditions) + ")")
+    for table in PERMISSION_TABLES:
+        rows = latest["databases"]["platform"][table]
+        predicates["platform"].append("(SELECT count(*) FROM public." + identifier(table) + ")=" + str(len(rows)))
+        for row in rows:
+            spec = TABLES["platform"][table]
+            raw = _raw_original("platform", table, row, raw_latest) if any(
+                field.redacted for field in spec.fields.values()) else None
+            conditions = [
+                identifier(field.source) + " IS NOT DISTINCT FROM "
+                + literal(raw[field.source] if field.redacted else row[column], field.pg_type)
+                for column, field in spec.fields.items()
+            ]
+            predicates["platform"].append("EXISTS(SELECT 1 FROM public." + identifier(table)
+                                          + " WHERE " + " AND ".join(conditions) + ")")
     predicates["platform"].extend((
         "NOT EXISTS(SELECT 1 FROM auth_delivery_jobs WHERE state IN('PENDING','LEASED'))",
         "NOT EXISTS(SELECT 1 FROM platform_account_command_intents WHERE state IN('PENDING_SECRET','UNKNOWN'))",

@@ -16,6 +16,7 @@ mod context_selection_http;
 mod credential_binding;
 mod customer_portal;
 mod data_grants;
+mod data_policies;
 mod directory_authorization;
 use saas_platform_backend::database;
 mod error;
@@ -25,12 +26,14 @@ mod identity_policy;
 mod login_limits;
 mod managed_deployments;
 mod membership_lifecycle;
+mod membership_relation_management;
 mod micro_proxy;
 mod notification_context;
 mod notifications;
 mod observability;
 mod oidc;
 mod organization_rules;
+mod permission_evaluation;
 mod platform_accounts;
 mod platform_settings;
 mod public_contract;
@@ -108,12 +111,6 @@ mod platform_session_refresh_tests;
 
 #[cfg(test)]
 mod management_audit_tests;
-
-#[cfg(test)]
-mod data_grant_tests;
-
-#[cfg(test)]
-mod data_grant_discovery_tests;
 
 #[cfg(test)]
 mod platform_admin_cli_tests;

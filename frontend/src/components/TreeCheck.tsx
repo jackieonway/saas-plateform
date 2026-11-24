@@ -194,7 +194,8 @@ export function TreeCheckToolbar({
   disabled?: boolean
 }) {
   const allIds = React.useMemo(() => collectIds(nodes), [nodes])
-  const allChecked = allIds.length > 0 && allIds.every((id) => checked.has(id))
+  const selectedCount = allIds.filter((id) => checked.has(id)).length
+  const allChecked = allIds.length > 0 && selectedCount === allIds.length
   return (
     <div className="flex items-center gap-2">
       <button
@@ -207,7 +208,7 @@ export function TreeCheckToolbar({
       </button>
       <button
         type="button"
-        disabled={disabled || checked.size === 0}
+        disabled={disabled || selectedCount === 0}
         className="rounded-md border bg-background px-2 py-1 text-xs text-muted-foreground transition-colors hover:bg-accent hover:text-accent-foreground disabled:pointer-events-none disabled:opacity-50"
         onClick={() => {
           const next = new Set(checked)
@@ -218,7 +219,7 @@ export function TreeCheckToolbar({
         清空
       </button>
       <span className="text-xs text-muted-foreground tabular-nums">
-        已选 {checked.size} / {allIds.length}
+        已选 {selectedCount} / {allIds.length}
       </span>
     </div>
   )

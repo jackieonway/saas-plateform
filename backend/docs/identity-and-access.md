@@ -6,7 +6,7 @@
 
 会话证明绑定 user、tenant、organization、membership、memberType、identityVersion、accountVersion 和原始认证来源。账号或成员代际变化、组织停用、来源 RP 策略变化、会话撤销和上下文切换都会使旧证明失效。
 
-平台菜单和功能权限按租户许可、组织完整祖先链授权、组织类型适用能力及角色求交集，业务资源权限还要核对动作和 SELF/ORG/ORG_SUBTREE/TENANT 范围。前端过滤用于交互；服务端每次请求重新检查权威状态。
+平台功能先对当前成员有效角色取并集，再与租户许可、组织完整祖先链和应用上限相交并减去该成员功能排除。数据按resource/action逐任职绑定后取岗位公共并集，与组织硬边界及retain相交再扣exclude，disabled优先拒绝。对外旧scope只能是完整等价投影。前端过滤用于交互，服务端每次请求重新检查权威版本与最早截止。
 
 员工与客户分别使用 `system:user`、`system:customer` 读取权限，对应成员维护使用 `system:user:write`、`system:customer:write`。成员启停只作用于具体成员关系。角色分配另需 `system:role:assign` 与可委派角色校验；全局账号资料、启停及删除需要平台根上下文和 `system:account:write`，密码重置另需 `system:account:reset-password`。完整组织矩阵、上限管理及候选接口见[组织层级与授权委派](organization-and-delegation.md)。
 

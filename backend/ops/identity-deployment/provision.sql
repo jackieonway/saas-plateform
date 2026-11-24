@@ -126,6 +126,8 @@ BEGIN
             END IF;
         ELSIF item.relname IN ('auth_delivery_jobs','auth_consent_revocation_outbox','auth_security_notification_outbox') THEN
             EXECUTE pg_catalog.format('GRANT SELECT,INSERT,UPDATE ON public.%I TO %I',item.relname,identity_runtime);
+        ELSIF item.relname='data_query_endpoints' THEN
+            EXECUTE pg_catalog.format('GRANT SELECT,INSERT,UPDATE,DELETE ON public.%I TO %I',item.relname,platform_runtime);
         ELSIF item.relname IN ('platform_backchannel_logout_receipts','platform_backchannel_logout_sources') THEN
             EXECUTE pg_catalog.format('GRANT SELECT,INSERT ON public.%I TO %I',item.relname,platform_runtime);
         ELSIF item.relname='platform_auth_release_bindings' THEN
@@ -152,7 +154,7 @@ BEGIN
     auth_functions:=ARRAY['bump_session_version_on_user_disable','revoke_sso_on_account_generation',
         'auth_key_material_immutable',
         'auth_user_grant_source_active','bff_auth_proof_active','identity_admin_assurance','bff_context_member_matches','identity_credential_digest_in_use','identity_context_source_service_active','customer_portal_account_source_active','auth_console_source_active','identity_lock_auth_source',
-        'identity_delivery_target_active','identity_invitation_verification_active']||phase20_internal_functions;
+        'identity_delivery_target_active','identity_invitation_verification_active','authorization_identity_deadline']||phase20_internal_functions;
     bridge_functions:=ARRAY['revoke_sessions_on_user_disable','revoke_credentials_on_account_generation'];
     fence_functions:=ARRAY['platform_password_context_active','platform_account_command_intent_active','identity_auth_command_intent_active','identity_auth_review_intent_active','identity_auth_invitation_intent_active'];
     FOR item IN SELECT p.oid,p.proname,pg_catalog.pg_get_function_identity_arguments(p.oid) AS args
@@ -181,10 +183,10 @@ BEGIN
         ELSIF item.proname=ANY(bridge_functions) THEN
             NULL; -- Trigger invocation, never a callable arbitrary-target API.
         ELSIF item.proname=ANY(auth_functions) THEN
-            IF item.proname<>'identity_lock_auth_source' THEN
+            IF item.proname NOT IN ('identity_lock_auth_source','authorization_identity_deadline') THEN
                 EXECUTE pg_catalog.format('GRANT EXECUTE ON FUNCTION public.%I(%s) TO %I',item.proname,item.args,identity_runtime);
             END IF;
-            IF item.proname IN ('bff_auth_proof_active','identity_admin_assurance','bff_context_member_matches','identity_credential_digest_in_use','customer_portal_account_source_active','auth_console_source_active','identity_lock_auth_source') THEN
+            IF item.proname IN ('bff_auth_proof_active','identity_admin_assurance','bff_context_member_matches','identity_credential_digest_in_use','customer_portal_account_source_active','auth_console_source_active','identity_lock_auth_source','authorization_identity_deadline') THEN
                 EXECUTE pg_catalog.format('GRANT EXECUTE ON FUNCTION public.%I(%s) TO %I,%I',item.proname,item.args,platform_runtime,platform_owner);
             END IF;
         ELSE

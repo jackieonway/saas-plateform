@@ -16,6 +16,8 @@ const doubles = {
   '@/hooks/use-synced-keyword': 'export const useSyncedKeyword = () => ["", () => {}];',
   '@/hooks/use-page-recovery': 'export const usePageRecovery = () => {};',
   '@/lib/api': 'export const asArray = value => value; export const asPage = value => value;',
+  './MemberCustomizationsDialog': 'export const MemberCustomizationsDialog = () => null;',
+  './EmployeeRelationsDialog': 'export const EmployeeRelationsDialog = () => null;',
   './MembershipDirectory': 'export const MembershipDirectory = () => null;',
 }
 for (const name of ['users', 'roles', 'tenants', 'organizations', 'departments', 'memberships', 'positions']) {

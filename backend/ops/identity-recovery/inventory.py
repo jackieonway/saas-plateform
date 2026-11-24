@@ -118,7 +118,7 @@ TABLES['platform']['auth_client_credentials'] = _spec('id',
 TABLES['platform']['auth_client_permissions'] = _spec('client_id resource_id scope_id',
     'client_id:uuid:! resource_id:uuid:! scope_id:uuid:! expires_at:timestamptz:? version:int8:!')
 TABLES['platform']['auth_clients'] = _spec('id',
-    'id:uuid:! client_id:text:! display_name:text:! application_id:uuid:! environment:text:! client_type:text:! runtime_kind:text:! subject_mode:text:! context_mode:text:? allowed_member_types:_text:! grant_types:_text:! token_endpoint_auth_method:text:! redirect_uris:_text:! post_logout_redirect_uris:_text:! status:text:! version:int8:! policy_version:int8:! created_at:timestamptz:! updated_at:timestamptz:! logout_mode:text:! backchannel_logout_uri:text:? backchannel_target_id:uuid:?')
+    'id:uuid:! client_id:text:! display_name:text:! application_id:uuid:! environment:text:! client_type:text:! runtime_kind:text:! subject_mode:text:! context_mode:text:? allowed_member_types:_text:! grant_types:_text:! token_endpoint_auth_method:text:! redirect_uris:_text:! post_logout_redirect_uris:_text:! status:text:! version:int8:! policy_version:int8:! created_at:timestamptz:! updated_at:timestamptz:! logout_mode:text:! backchannel_logout_uri:text:? backchannel_target_id:uuid:? auto_authorize:bool:! access_token_ttl_seconds:int8:? refresh_token_ttl_seconds:int8:? client_token_ttl_seconds:int8:?')
 TABLES['platform']['auth_consent_group_clients'] = _spec('group_id client_id',
     'group_id:uuid:! client_id:uuid:! application_id:uuid:! environment:text:! subject_mode:text:! context_mode:text:!')
 TABLES['platform']['auth_consent_groups'] = _spec('id',
@@ -203,10 +203,8 @@ TABLES['platform']['identity_auth_command_receipts'] = _spec('operation_id',
     'operation_id:uuid:! service_id:uuid:! request_digest:text:! service_secret_hash:text:! method:text:! path:text:! result_json:jsonb:! returns_secret:bool:! created_at:timestamptz:!')
 TABLES['platform']['identity_service_clients'] = _spec('id',
     'id:uuid:! secret_hash:text:! purpose:text:! status:text:! created_at:timestamptz:! allowed_auth_clients:_uuid:! allowed_auth_resources:_uuid:!')
-TABLES['platform']['membership_data_grants'] = _spec('id',
-    'id:uuid:! membership_id:uuid:! application_id:uuid:! resource_code:varchar:! action_code:varchar:! scope_type:varchar:! created_at:timestamptz:! updated_at:timestamptz:!')
 TABLES['platform']['memberships'] = _spec('id',
-    'id:uuid:! user_id:uuid:! organization_id:uuid:! department_id:uuid:? position:varchar:? created_at:timestamptz:! member_type:varchar:! status:varchar:! identity_version:int8:! updated_at:timestamptz:!')
+    'id:uuid:! user_id:uuid:! organization_id:uuid:! created_at:timestamptz:! member_type:varchar:! status:varchar:! identity_version:int8:! updated_at:timestamptz:! relationship_version:int8:!')
 TABLES['platform']['menus'] = _spec('id',
     'id:uuid:! application_id:uuid:! parent_id:uuid:? type:varchar:! title:varchar:! path:varchar:? component:varchar:? icon:varchar:? permission:varchar:? sort_order:int4:! visible:bool:! status:varchar:! created_at:timestamptz:! updated_at:timestamptz:! link_url:varchar:! link_target:varchar:!')
 TABLES['platform']['auth_provider_settings'] = _spec('singleton',
@@ -265,8 +263,6 @@ TABLES['platform']['tenant_menus'] = _spec('tenant_id menu_id',
     'tenant_id:uuid:! menu_id:uuid:! created_at:timestamptz:!')
 TABLES['platform']['tenants'] = _spec('id',
     'id:uuid:! name:varchar:! code:varchar:! description:text:? status:varchar:! created_at:timestamptz:! updated_at:timestamptz:! is_platform:bool:! expires_at:timestamptz:? province:varchar:! city:varchar:! district:varchar:! address:varchar:! longitude:float8:? latitude:float8:? township:varchar:! village:varchar:! tenant_type:varchar:! contact_name:varchar:! contact_phone:varchar:! contact_email:varchar:!')
-TABLES['platform']['user_roles'] = _spec('user_id role_id',
-    'user_id:uuid:! role_id:uuid:! organization_id:uuid:! created_at:timestamptz:!')
 TABLES['platform']['users'] = _spec('id',
     'id:uuid:! username:varchar:! password_hash:text:! real_name:varchar:? email:varchar:? phone:varchar:? avatar:text:? gender:varchar:? status:varchar:! is_super_admin:bool:! last_login_at:timestamptz:? created_at:timestamptz:! updated_at:timestamptz:! session_version:int8:!')
 TABLES['portal']['portal_backchannel_logout_receipts'] = _spec('id',
@@ -279,6 +275,42 @@ TABLES['portal']['portal_login_flows'] = _spec('id',
     'context_selection_required:bool:! switch_session_id:uuid:? switch_version:int8:? id:uuid:! browser_id:uuid:! browser_generation:int8:! state_hash:text:! binder_hash:text:! nonce_hash:text:! verifier_ciphertext:text:! return_path:text:! created_at:timestamptz:! expires_at:timestamptz:! consumed_at:timestamptz:?')
 TABLES['portal']['portal_sessions'] = _spec('id',
     'pending_selection_ciphertext:text:? id:uuid:! browser_id:uuid:! token_hash:text:! user_id:uuid:! account_version:int8:! global_session_id:uuid:! oidc_client_id:uuid:! oidc_grant_id:uuid:! oidc_client_policy_version:int8:! issuer:text:! auth_time:int8:! nonce_hash:text:! access_ciphertext:text:! refresh_ciphertext:text:! access_expires_at:timestamptz:! version:int8:! membership_id:uuid:? organization_id:uuid:? identity_version:int8:? customer_ciphertext:text:? customer_expires_at:timestamptz:? customer_needs_renewal:bool:! refresh_lease_id:uuid:? refresh_started_at:timestamptz:? refresh_uncertain:bool:! context_lease_id:uuid:? context_started_at:timestamptz:? logout_request_id:uuid:? logout_scope:text:? logout_confirmed_at:timestamptz:? created_at:timestamptz:! expires_at:timestamptz:! revoked_at:timestamptz:? oidc_public_sid:text:! oidc_public_sub:text:!')
+
+
+# Current authorization snapshot. Recovery requires an identical policy snapshot;
+# it never synthesizes an assignment or translates a retired authority.
+PERMISSION_TABLES = (
+    "membership_departments", "membership_position_assignments", "membership_roles",
+    "positions", "application_permissions", "application_permission_dependencies",
+    "data_policies", "data_policy_revisions", "data_policy_rules", "position_data_policies",
+    "membership_customizations", "membership_function_exclusions", "membership_data_restrictions",
+)
+TABLES['platform']['membership_departments'] = _spec('id',
+    'id:uuid:! membership_id:uuid:! organization_id:uuid:! department_id:uuid:! is_primary:bool:! status:text:! valid_from:timestamptz:! valid_until:timestamptz:? created_at:timestamptz:! updated_at:timestamptz:!')
+TABLES['platform']['membership_position_assignments'] = _spec('id',
+    'id:uuid:! membership_id:uuid:! organization_id:uuid:! position_id:uuid:! department_id:uuid:? status:text:! valid_from:timestamptz:! valid_until:timestamptz:? created_at:timestamptz:! updated_at:timestamptz:!')
+TABLES['platform']['membership_roles'] = _spec('id',
+    'id:uuid:! membership_id:uuid:! organization_id:uuid:! tenant_id:uuid:! role_id:uuid:! status:text:! valid_from:timestamptz:! valid_until:timestamptz:? created_at:timestamptz:! updated_at:timestamptz:!')
+TABLES['platform']['positions'] = _spec('id',
+    'id:uuid:! organization_id:uuid:! name:varchar:! code:varchar:! description:varchar:! sort_order:int4:! status:varchar:! created_at:timestamptz:! updated_at:timestamptz:!')
+TABLES['platform']['application_permissions'] = _spec('id',
+    'id:uuid:! application_id:uuid:! code:varchar:! kind:text:! status:text:! created_at:timestamptz:!')
+TABLES['platform']['application_permission_dependencies'] = _spec('permission_id required_permission_id',
+    'application_id:uuid:! permission_id:uuid:! required_permission_id:uuid:!')
+TABLES['platform']['data_policies'] = _spec('id',
+    'id:uuid:! organization_id:uuid:! application_id:uuid:! name:text:! code:text:! status:text:! draft_version:int8:! published_version:int8:? revision:int8:! draft:jsonb:!')
+TABLES['platform']['data_policy_revisions'] = _spec('policy_id version',
+    'policy_id:uuid:! version:int8:! name:text:! code:text:! created_at:timestamptz:!')
+TABLES['platform']['data_policy_rules'] = _spec('policy_id version resource action',
+    'policy_id:uuid:! version:int8:! resource:text:! action:text:! allow:jsonb:!')
+TABLES['platform']['position_data_policies'] = _spec('position_id policy_id',
+    'position_id:uuid:! policy_id:uuid:! organization_id:uuid:!')
+TABLES['platform']['membership_customizations'] = _spec('membership_id',
+    'membership_id:uuid:! organization_id:uuid:! revision:int8:!')
+TABLES['platform']['membership_function_exclusions'] = _spec('membership_id application_id permission_id',
+    'membership_id:uuid:! application_id:uuid:! permission_id:uuid:!')
+TABLES['platform']['membership_data_restrictions'] = _spec('membership_id application_id resource action',
+    'membership_id:uuid:! application_id:uuid:! resource:text:! action:text:! disabled:bool:! retain:jsonb:? exclude:jsonb:?')
 
 
 APPEND_ONLY = frozenset((

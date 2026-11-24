@@ -1,6 +1,6 @@
 # 本地开发
 
-先按[全新安装](fresh-installation.md)准备平台共享库、门店库、工单库和客户门户库。平台唯一结构文件为 `0001_init.sql`，不运行旧升级链。数据库结构初始化与账号/RP/业务授权登记分开处理。
+按[全新安装](fresh-installation.md)准备本次实际参与项目的数据库；仅验证平台权限时只准备任务自有平台共享库，不创建下游业务库。平台唯一结构文件为 `0001_init.sql`，不运行旧升级链。数据库结构初始化与账号/RP/业务授权登记分开处理。
 
 平台与身份服务使用准确且不同的 HTTPS origin，由本机网关与可信 CA 提供 TLS。身份服务负责账号认证与 OIDC；平台和客户门户分别登记 WEB_BFF / USER / PLATFORM_CONTEXT RP，成员类型分别限定 EMPLOYEE 和 CUSTOMER。准备精确 callback、独立 secret、RS256 keyset 和 BFF AEAD keyring，不能复用凭据。
 
@@ -20,9 +20,11 @@
 
 员工／客户创建和绑定由 `MEMBERSHIP_LIFECYCLE_ENABLED=true` 控制；客户成员和同组织双身份分别需要 `CUSTOMER_MEMBERSHIPS_ENABLED=true`、`DUAL_MEMBERSHIPS_ENABLED=true`。新账号由认证中心执行账号命令，平台通过同一持久操作记录完成成员关系；结果未知时前端保留原操作编号并查询恢复，不重新创建账号。已存在账号的自动关联使用成员生命周期事务及审计。
 
+多部门、多任职和成员角色的候选管理另由 `MEMBERSHIP_RELATIONS_ENABLED` 控制，默认关闭，只允许在 `APP_ENV=test` 且成员生命周期开关开启的隔离新库使用。完整请求、预览和结果恢复见[成员关联候选管理 API](member-relation-management.md)。此开关不激活新运行授权读取。
+
 当前 `0001_init.sql` 为非空邮箱和电话建立全局唯一索引。邮箱比较忽略首尾空格及大小写，电话比较忽略空白、括号和短横线；停用／退役账号仍保留联系方式占用。唯一约束同时覆盖创建和资料修改，并发重复写入会被数据库拒绝。初始化超管可暂不填写电话，之后新增业务员工／客户及为旧账号创建成员时必须具有有效电话。结构变化使用当前空库基线，不改写旧库 SQLx checksum。
 
-数据授权页的目标应用来自 `DATA_GRANT_POLICY` 中的应用白名单和管理边界，未配置时返回空列表。必须使用当前环境的应用、租户和组织 UUID，并让 capability 与该应用的有效菜单权限相交；参见[数据授权配置](data-grant-management.md)。修改启动策略后需重启平台，菜单管理权限本身不会自动填充目标应用。
+数据权限菜单使用公共策略、岗位引用和成员持续收缩；原生system资源由当前catalog登记，外部应用还须显式配置capability。`DATA_GRANT_POLICY.managementScopes` 必须精确匹配本环境租户和组织，管理功能本身不授予管理范围；未配置保持拒绝，见[数据权限配置](data-grant-management.md)和[操作指南](data-grant-user-guide.md)。修改启动策略需按环境授权重启相关平台进程，不自动更换已有预览。
 
 修改后运行[工具链与验证](engineering-baseline.md)中的相应门禁。数据库测试要使用任务自有空库，记录实际通过范围，并清理本次运行资源；旧阶段报告不作为当前通过证据。
 

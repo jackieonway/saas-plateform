@@ -193,6 +193,14 @@ pub(super) async fn attach_contact_administrator(
         created,
         initial_password,
     } = account;
+    // Parent/account locks may already be held by onboarding. Do not wait for
+    // a member editor that holds the relationship lock and is waiting for them.
+    let locked: bool = sqlx::query_scalar("SELECT pg_try_advisory_xact_lock(764351204988214)")
+        .fetch_one(&mut **tx)
+        .await?;
+    if !locked {
+        return Err(AppError::conflict("成员授权正在变更，请重试管理员初始化"));
+    }
     let account_enabled: Option<Uuid> = sqlx::query_scalar(
         "SELECT id FROM users WHERE id=$1 AND status='ENABLED' AND is_super_admin=false FOR NO KEY UPDATE",
     )
@@ -203,7 +211,7 @@ pub(super) async fn attach_contact_administrator(
         return Err(AppError::conflict("联系人账号不可用，请重新确认"));
     }
     let (role_id, role_name): (Uuid, String) = sqlx::query_as(
-        "SELECT id,name FROM roles WHERE tenant_id=$1 AND organization_id=$2 AND code=$3 AND built_in=true",
+        "SELECT id,name FROM roles WHERE tenant_id=$1 AND organization_id=$2 AND code=$3 AND built_in=true AND status='ENABLED'",
     ).bind(tenant_id).bind(org_id).bind(role_code).fetch_one(&mut **tx).await?;
     crate::membership_lifecycle::ensure_employee_creation_allowed_in_tx(
         tx,
@@ -212,12 +220,8 @@ pub(super) async fn attach_contact_administrator(
         config.dual_memberships_enabled,
     )
     .await?;
-    sqlx::query("INSERT INTO positions(id,organization_id,name,code) VALUES($1,$2,$3,$4) ON CONFLICT DO NOTHING")
-        .bind(crate::util::uuid7::new_uuid()).bind(org_id).bind(&role_name).bind(format!("role-{role_code}")).execute(&mut **tx).await?;
-    let position: Option<String> = sqlx::query_scalar("SELECT name FROM positions WHERE organization_id=$1 AND name=$2 AND status='ENABLED' FOR SHARE")
-        .bind(org_id).bind(&role_name).fetch_optional(&mut **tx).await?;
-    sqlx::query("INSERT INTO memberships(user_id,organization_id,position,member_type, id) VALUES($1,$2,$3,'EMPLOYEE', $4) ON CONFLICT(user_id,organization_id,member_type) DO NOTHING")
-        .bind(user_id).bind(org_id).bind(position.unwrap_or_default()).bind(crate::util::uuid7::new_uuid()).execute(&mut **tx).await?;
+    sqlx::query("INSERT INTO memberships(user_id,organization_id,member_type,id) VALUES($1,$2,'EMPLOYEE',$3) ON CONFLICT(user_id,organization_id,member_type) DO NOTHING")
+        .bind(user_id).bind(org_id).bind(crate::util::uuid7::new_uuid()).execute(&mut **tx).await?;
     let employee_enabled: bool = sqlx::query_scalar(
         "SELECT status='ENABLED' FROM memberships \
          WHERE user_id=$1 AND organization_id=$2 AND member_type='EMPLOYEE'",
@@ -231,17 +235,23 @@ pub(super) async fn attach_contact_administrator(
             "员工身份已停用，请通过成员生命周期接口显式启用",
         ));
     }
-    sqlx::query("INSERT INTO user_roles(user_id,role_id,organization_id) VALUES($1,$2,$3) ON CONFLICT DO NOTHING")
-        .bind(user_id).bind(role_id).bind(org_id).execute(&mut **tx).await?;
-    if config.identity_remote_enabled {
-        // Zero inserted rows is valid for an existing exact binding, but a
-        // trigger may also silently suppress a missing assignment. Completion
-        // must prove the role that this particular follow-up promised.
-        let assigned:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM user_roles WHERE user_id=$1 AND role_id=$2 AND organization_id=$3)")
-            .bind(user_id).bind(role_id).bind(org_id).fetch_one(&mut **tx).await?;
-        if !assigned {
-            return Err(AppError::Unavailable);
-        }
+    sqlx::query("INSERT INTO membership_roles(id,membership_id,organization_id,tenant_id,role_id,valid_from) \
+        SELECT $1,m.id,m.organization_id,$4,$3,statement_timestamp() FROM memberships m \
+        WHERE m.user_id=$2 AND m.organization_id=$5 AND m.member_type='EMPLOYEE' AND m.status='ENABLED' \
+        AND NOT EXISTS(SELECT 1 FROM membership_roles mr WHERE mr.membership_id=m.id AND mr.role_id=$3 \
+          AND mr.status='ENABLED' AND mr.valid_from<=statement_timestamp() \
+          AND (mr.valid_until IS NULL OR mr.valid_until>statement_timestamp()))")
+        .bind(crate::util::uuid7::new_uuid()).bind(user_id).bind(role_id).bind(tenant_id).bind(org_id)
+        .execute(&mut **tx).await?;
+    // Prove the exact member binding even if an INSERT trigger skipped a row.
+    let assigned: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM membership_roles mr \
+        JOIN memberships m ON m.id=mr.membership_id AND m.organization_id=mr.organization_id \
+        WHERE m.user_id=$1 AND mr.role_id=$2 AND mr.organization_id=$3 AND mr.tenant_id=$4 \
+          AND m.member_type='EMPLOYEE' AND m.status='ENABLED' AND mr.status='ENABLED' \
+          AND mr.valid_from<=statement_timestamp() AND (mr.valid_until IS NULL OR mr.valid_until>statement_timestamp()))")
+        .bind(user_id).bind(role_id).bind(org_id).bind(tenant_id).fetch_one(&mut **tx).await?;
+    if !assigned {
+        return Err(AppError::Unavailable);
     }
     Ok(ContactAdministrator {
         user_id,
@@ -979,13 +989,15 @@ pub(super) async fn existing_administrator(
         .await?;
     let existing: Option<(Uuid, String, String, String, String, bool, bool)> = sqlx::query_as(
         "SELECT u.id,u.username,r.name,u.status,r.status,r.built_in AND r.code=$2, \
-         EXISTS(SELECT 1 FROM memberships m WHERE m.user_id=u.id AND m.organization_id=ur.organization_id \
-         AND m.member_type='EMPLOYEE' AND m.status='ENABLED') \
-         FROM user_roles ur JOIN roles r ON r.id=ur.role_id JOIN users u ON u.id=ur.user_id \
-         WHERE ur.organization_id=$1 AND r.organization_id=$1 \
+         m.member_type='EMPLOYEE' AND m.status='ENABLED' \
+         FROM membership_roles mr JOIN roles r ON r.id=mr.role_id \
+         JOIN memberships m ON m.id=mr.membership_id AND m.organization_id=mr.organization_id \
+         JOIN users u ON u.id=m.user_id \
+         WHERE mr.organization_id=$1 AND r.organization_id=$1 AND mr.status='ENABLED' \
+         AND mr.valid_from<=statement_timestamp() AND (mr.valid_until IS NULL OR mr.valid_until>statement_timestamp()) \
          AND (r.code IN ('tenant_admin','org_admin','super_admin','star_admin') \
               OR r.name IN ('租户管理员','组织管理员','平台管理员','超级管理员')) \
-         ORDER BY ur.created_at,u.id LIMIT 1",
+         ORDER BY mr.created_at,u.id LIMIT 1",
     ).bind(org_id).bind(role_code).fetch_optional(&mut **tx).await?;
     if let Some((user_id, username, role_name, user_status, role_status, managed, member)) =
         existing

@@ -54,11 +54,12 @@ async fn fetch_memberships(
 ) -> Result<Vec<MembershipRow>, AppError> {
     let rows = sqlx::query_as::<_, MembershipRow>(
         "SELECT m.id AS membership_id, m.user_id, m.member_type, m.status, m.identity_version, m.organization_id, o.name AS organization_name, org_path(o.id) AS organization_path, \
-         o.tenant_id, t.name AS tenant_name, m.department_id, d.name AS department_name \
+         o.tenant_id, t.name AS tenant_name, \
+         (SELECT md.department_id FROM membership_departments md WHERE md.membership_id=m.id AND md.organization_id=m.organization_id AND md.status='ENABLED' AND md.is_primary AND md.valid_from<=statement_timestamp() AND (md.valid_until IS NULL OR md.valid_until>statement_timestamp()) ORDER BY md.valid_from DESC,md.id LIMIT 1) AS department_id, \
+         (SELECT d.name FROM membership_departments md JOIN departments d ON d.id=md.department_id AND d.organization_id=md.organization_id WHERE md.membership_id=m.id AND md.organization_id=m.organization_id AND md.status='ENABLED' AND md.is_primary AND md.valid_from<=statement_timestamp() AND (md.valid_until IS NULL OR md.valid_until>statement_timestamp()) ORDER BY md.valid_from DESC,md.id LIMIT 1) AS department_name \
          FROM memberships m \
          JOIN organizations o ON o.id = m.organization_id \
          JOIN tenants t ON t.id = o.tenant_id \
-         LEFT JOIN departments d ON d.id = m.department_id \
          WHERE m.user_id = $1 AND m.member_type = 'EMPLOYEE' \
          AND org_chain_active(o.id) AND t.status = 'ENABLED' \
          AND (o.expires_at IS NULL OR o.expires_at > now()) \
@@ -200,7 +201,7 @@ async fn profile(
     })))
 }
 
-/// GET /api/auth/menus?applicationId= — 角色 ∩ 组织授权 ∩ 租户授权 的可见菜单树
+/// GET /api/auth/menus?applicationId= — 成员角色与阶段8有效功能共同过滤的菜单树
 async fn menus(
     State(state): State<AppState>,
     user: CurrentUser,
@@ -211,7 +212,7 @@ async fn menus(
         .and_then(|v| crate::util::uuid7::parse_uuid(v).ok())
         .ok_or_else(|| AppError::bad_request("缺少 applicationId 参数"))?;
 
-    let rows = authorization::context_menu_rows(&state.pool, &user, Some(app_id)).await?;
+    let rows = authorization::context_menu_rows(&state, &user, Some(app_id)).await?;
     Ok(Json(json!({"menus": authorization::menu_tree(rows)})))
 }
 
@@ -220,13 +221,15 @@ async fn permissions(
     State(state): State<AppState>,
     user: CurrentUser,
 ) -> Result<Json<Value>, AppError> {
-    let roles = state.context_roles(&user).await?;
-    let mut perms: Vec<String> = state
-        .context_permissions(&user)
-        .await?
-        .into_iter()
-        .collect();
+    let mut tx = state.pool.begin().await?;
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+        .execute(&mut *tx)
+        .await?;
+    let roles = state.context_roles_in_tx(&mut tx, &user).await?;
+    let rows = authorization::context_menu_rows_in_tx(&mut tx, &user, None).await?;
+    let mut perms: Vec<String> = authorization::permissions_of(&rows).into_iter().collect();
     perms.sort();
+    tx.commit().await?;
     Ok(Json(json!({"permissions": perms, "roles": roles})))
 }
 

@@ -156,9 +156,7 @@ impl AppState {
 
     /// 从与菜单展示相同的授权结果计算权限码，逐请求读取以保证多实例下一请求一致。
     ///
-    /// 权限口径与 GET /api/auth/menus 的非超管分支完全一致:
-    /// 角色 ∩ 组织授权 ∩ 租户授权 —— 菜单(含 BUTTON 型操作权限码)必须同时被
-    /// 当前组织与所属租户授权, 角色菜单才生效, 保证「组织只能看到/操作被授权的菜单与按钮」。
+    /// 所有员工均使用阶段8内核的有效功能，受成员角色、个人排除、依赖和菜单上限约束。
     pub async fn require(&self, user: &CurrentUser, perm: &'static str) -> Result<(), AppError> {
         // These catalogs are global platform resources; a tenant or child
         // organization menu grant cannot turn them into scoped resources.
@@ -263,7 +261,7 @@ impl AppState {
         &self,
         user: &CurrentUser,
     ) -> Result<HashSet<String>, AppError> {
-        let rows = authorization::context_menu_rows(&self.pool, user, None).await?;
+        let rows = authorization::context_menu_rows(self, user, None).await?;
         Ok(authorization::permissions_of(&rows))
     }
 
@@ -281,32 +279,50 @@ impl AppState {
         }
     }
 
-    /// 用户在指定组织上下文中的生效角色 (角色所属组织 ∈ 组织祖先链)
+    /// 指定组织员工成员的有效期内角色；角色所属组织必须位于祖先链。
     pub async fn effective_roles(
         &self,
         user_id: Uuid,
         org_id: Uuid,
     ) -> Result<Vec<RoleBrief>, AppError> {
+        let mut tx = self.pool.begin().await?;
+        let roles = Self::effective_roles_in_tx(&mut tx, user_id, org_id, None).await?;
+        tx.commit().await?;
+        Ok(roles)
+    }
+
+    async fn effective_roles_in_tx(
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        user_id: Uuid,
+        org_id: Uuid,
+        membership_id: Option<Uuid>,
+    ) -> Result<Vec<RoleBrief>, AppError> {
         let sql = format!(
-            "{} SELECT DISTINCT r.id, r.name, COALESCE(r.code, '') FROM user_roles ur \
-             JOIN roles r ON r.id = ur.role_id \
+            "{} SELECT DISTINCT r.id, r.name, COALESCE(r.code, '') FROM membership_roles mr \
+             JOIN roles r ON r.id=mr.role_id AND r.tenant_id=mr.tenant_id \
              JOIN anc ON anc.id = r.organization_id \
-             WHERE ur.user_id = $2 AND r.status = 'ENABLED' \
-             AND EXISTS(SELECT 1 FROM memberships employee JOIN users subject ON subject.id=employee.user_id \
-                 JOIN organizations selected ON selected.id=employee.organization_id \
-                 JOIN tenants tenant ON tenant.id=selected.tenant_id \
-                 WHERE employee.user_id=$2 AND employee.organization_id=$1 \
+             JOIN memberships employee ON employee.id=mr.membership_id \
+                 AND employee.organization_id=mr.organization_id \
+             JOIN users subject ON subject.id=employee.user_id \
+             JOIN organizations selected ON selected.id=employee.organization_id AND selected.tenant_id=mr.tenant_id \
+             JOIN tenants tenant ON tenant.id=selected.tenant_id \
+             WHERE employee.user_id=$2 AND employee.organization_id=$1 \
+                 AND ($3::uuid IS NULL OR employee.id=$3) \
                  AND employee.member_type='EMPLOYEE' AND employee.status='ENABLED' \
-                 AND subject.status='ENABLED' AND tenant.status='ENABLED' AND r.tenant_id=tenant.id \
+                 AND mr.status='ENABLED' AND r.status='ENABLED' \
+                 AND mr.valid_from<=statement_timestamp() \
+                 AND (mr.valid_until IS NULL OR mr.valid_until>statement_timestamp()) \
+                 AND subject.status='ENABLED' AND tenant.status='ENABLED' \
                  AND (tenant.expires_at IS NULL OR tenant.expires_at>clock_timestamp()) \
-                 AND org_chain_active(selected.id)) \
+                 AND org_chain_active(selected.id) \
              ORDER BY r.name",
             ORG_ANCESTORS_SQL
         );
         let rows: Vec<(Uuid, String, String)> = sqlx::query_as(&sql)
             .bind(org_id)
             .bind(user_id)
-            .fetch_all(&self.pool)
+            .bind(membership_id)
+            .fetch_all(&mut **tx)
             .await?;
         Ok(rows
             .into_iter()
@@ -319,9 +335,24 @@ impl AppState {
         &self,
         user: &CurrentUser,
     ) -> Result<Vec<RoleBrief>, AppError> {
-        let before = authorization::require_employee_context(&self.pool, user).await?;
-        let roles = self.effective_roles(user.user_id, user.org_id).await?;
-        if authorization::require_employee_context(&self.pool, user).await? != before {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+            .execute(&mut *tx)
+            .await?;
+        let roles = self.context_roles_in_tx(&mut tx, user).await?;
+        tx.commit().await?;
+        Ok(roles)
+    }
+
+    pub(crate) async fn context_roles_in_tx(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        user: &CurrentUser,
+    ) -> Result<Vec<RoleBrief>, AppError> {
+        let before = crate::permission_evaluation::binding_in_tx(tx, user).await?;
+        let roles =
+            Self::effective_roles_in_tx(tx, user.user_id, user.org_id, Some(before.member)).await?;
+        if crate::permission_evaluation::binding_in_tx(tx, user).await? != before {
             return Err(AppError::unauthorized("员工身份已在角色计算期间变更"));
         }
         Ok(roles)

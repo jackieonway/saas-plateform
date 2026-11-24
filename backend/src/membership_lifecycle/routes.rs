@@ -67,6 +67,11 @@ async fn capabilities(
             "canRead": permissions.contains("system:customer"),
             "canWrite": state.config.membership_lifecycle_enabled && state.config.customer_memberships_enabled && permissions.contains("system:customer:write"),
         },
+        "employeeRelations": {
+            "enabled": state.config.membership_relations_enabled,
+            "canReadDepartments": permissions.contains("system:user") && permissions.contains("system:user:write"),
+            "canReadPositions": permissions.contains("system:user") && permissions.contains("system:position:assign"),
+        },
         "canAssignRoles": permissions.contains("system:role:assign"),
         "canManageAccount": platform && permissions.contains("system:account:write"),
         "canResetPassword": platform && permissions.contains("system:account:reset-password"),

@@ -13,7 +13,7 @@ use uuid::Uuid;
 
 use crate::authorization;
 use crate::error::AppError;
-use crate::extractors::{ApiJson, CurrentUser, RequirePermission};
+use crate::extractors::{ApiJson, CurrentUser};
 use crate::identity_policy::MemberType;
 use crate::membership_lifecycle::access;
 use crate::notifications::system_in_tx;
@@ -35,11 +35,6 @@ pub fn routes() -> Router<AppState> {
         .route("/api/users/{id}/status", put(update_status))
         .route("/api/users/batch-status", post(batch_status))
         .route("/api/users/{id}/reset-password", post(reset_password))
-        .route(
-            "/api/users/{id}/memberships",
-            get(get_memberships).put(put_memberships),
-        )
-        .route("/api/users/{id}/roles", get(get_roles).put(put_roles))
 }
 
 #[derive(sqlx::FromRow, serde::Serialize)]
@@ -69,24 +64,24 @@ type UserMembershipRow = (
     i64,
 );
 
-/// Correlated proof for a role's ancestor scope. Arguments are fixed SQL
-/// expressions supplied by these internal adapters, never request values.
-/// The supporting employee must itself be inside the administrator's scope.
-pub(super) fn role_employee_support_sql(user: &str, role_org: &str, scope: &str) -> String {
+/// Count active organization members, including assignments of ancestor-defined roles.
+/// Expressions are fixed by the calling SQL adapters, never supplied by clients.
+pub(super) fn active_role_member_count_sql(role: &str, scope: &str) -> String {
     format!(
-        "EXISTS (WITH RECURSIVE employee_ancestors AS ( \
-         SELECT o.id,o.parent_id,o.tenant_id FROM memberships em \
-         JOIN users eu ON eu.id=em.user_id JOIN organizations o ON o.id=em.organization_id \
-         JOIN tenants et ON et.id=o.tenant_id \
-         WHERE em.user_id={user} AND em.member_type='EMPLOYEE' AND em.status='ENABLED' \
-         AND eu.status='ENABLED' AND et.status='ENABLED' \
-         AND (et.expires_at IS NULL OR et.expires_at>clock_timestamp()) \
-         AND org_chain_active(o.id) \
-         AND (org_chain_expires_at(o.id) IS NULL OR org_chain_expires_at(o.id)>clock_timestamp()) \
-         AND ({scope}::uuid[] IS NULL OR em.organization_id=ANY({scope})) \
-         UNION SELECT p.id,p.parent_id,p.tenant_id FROM organizations p \
-         JOIN employee_ancestors a ON a.parent_id=p.id AND a.tenant_id=p.tenant_id) \
-         SELECT 1 FROM employee_ancestors WHERE id={role_org})"
+        "(SELECT count(*) FROM membership_roles mr \
+         JOIN memberships cm ON cm.id=mr.membership_id AND cm.organization_id=mr.organization_id \
+           AND cm.member_type='EMPLOYEE' AND cm.status='ENABLED' \
+         JOIN users cu ON cu.id=cm.user_id AND cu.status='ENABLED' \
+         JOIN organizations co ON co.id=cm.organization_id AND co.tenant_id=mr.tenant_id \
+         JOIN tenants ct ON ct.id=co.tenant_id AND ct.status='ENABLED' \
+         JOIN roles cr ON cr.id=mr.role_id AND cr.status='ENABLED' \
+         WHERE mr.role_id={role} AND mr.status='ENABLED' \
+           AND mr.valid_from<=statement_timestamp() \
+           AND (mr.valid_until IS NULL OR mr.valid_until>statement_timestamp()) \
+           AND (ct.expires_at IS NULL OR ct.expires_at>statement_timestamp()) \
+           AND org_chain_active(co.id) \
+           AND (org_chain_expires_at(co.id) IS NULL OR org_chain_expires_at(co.id)>statement_timestamp()) \
+           AND ({scope}::uuid[] IS NULL OR EXISTS(              WITH RECURSIVE scope_tree AS (                SELECT id FROM organizations WHERE id=ANY({scope}::uuid[])                UNION SELECT child.id FROM organizations child JOIN scope_tree parent ON child.parent_id=parent.id              ) SELECT 1 FROM scope_tree WHERE id=mr.organization_id)))"
     )
 }
 
@@ -104,7 +99,7 @@ pub(super) async fn require_employee_permission_in_tx(
 
 /// Rebuild the managed subtree after lock waits and before commit. A stale
 /// pre-transaction array cannot authorize an organization moved out of scope.
-pub(super) async fn require_scope_unchanged_in_tx(
+pub(crate) async fn require_scope_unchanged_in_tx(
     tx: &mut Transaction<'_, Postgres>,
     actor: &CurrentUser,
     expected: Option<&[Uuid]>,
@@ -143,27 +138,6 @@ pub(super) async fn require_scope_unchanged_in_tx(
 }
 
 /// 非平台根组织仅管理当前组织及其下级组织的成员。
-async fn ensure_user_in_scope(
-    state: &AppState,
-    user: &CurrentUser,
-    target: Uuid,
-) -> Result<(), AppError> {
-    if let Some(org_ids) = state.scoped_org_ids(user).await? {
-        let belongs: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM memberships WHERE user_id = $1 AND organization_id = ANY($2))",
-        )
-        .bind(target)
-        .bind(&org_ids)
-        .fetch_one(&state.pool)
-        .await?;
-        if !belongs {
-            return Err(AppError::not_found("用户不存在"));
-        }
-    }
-    Ok(())
-}
-
-/// 锁住全局用户行并在同一事务内校验成员归属，避免成员关系并发变更与账号修改交错。
 async fn lock_global_user_mutation(
     state: &AppState,
     user: &CurrentUser,
@@ -199,8 +173,9 @@ async fn lock_global_user_mutation(
             ));
         }
         let outside_roles: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM user_roles ur JOIN roles r ON r.id = ur.role_id \
-             WHERE ur.user_id = $1 AND (NOT (r.organization_id = ANY($2)) OR NOT (ur.organization_id = ANY($2))))",
+            "SELECT EXISTS(SELECT 1 FROM membership_roles mr JOIN roles r ON r.id=mr.role_id \
+              JOIN memberships m ON m.id=mr.membership_id \
+              WHERE m.user_id=$1 AND (NOT (r.organization_id=ANY($2)) OR NOT (mr.organization_id=ANY($2))))",
         )
         .bind(target)
         .bind(&org_ids)
@@ -215,34 +190,6 @@ async fn lock_global_user_mutation(
     Ok(tenants)
 }
 
-async fn user_tenant_ids_in_tx(
-    tx: &mut Transaction<'_, Postgres>,
-    target: Uuid,
-) -> Result<Vec<Uuid>, AppError> {
-    Ok(sqlx::query_scalar(
-        "SELECT DISTINCT o.tenant_id FROM memberships m \
-         JOIN organizations o ON o.id = m.organization_id WHERE m.user_id = $1",
-    )
-    .bind(target)
-    .fetch_all(&mut **tx)
-    .await?)
-}
-
-async fn user_role_tenant_ids_in_tx(
-    tx: &mut Transaction<'_, Postgres>,
-    target: Uuid,
-) -> Result<Vec<Uuid>, AppError> {
-    Ok(sqlx::query_scalar(
-        "SELECT DISTINCT r.tenant_id FROM user_roles ur \
-         JOIN roles r ON r.id = ur.role_id WHERE ur.user_id = $1",
-    )
-    .bind(target)
-    .fetch_all(&mut **tx)
-    .await?)
-}
-
-/// 全局账号事件只投递到明确受影响租户中的有效直接成员上下文。
-/// 没有有效成员关系时返回空集合，保留业务操作与审计而不猜测接收组织。
 async fn system_recipient_contexts(
     tx: &mut Transaction<'_, Postgres>,
     target: Uuid,
@@ -266,15 +213,6 @@ async fn system_recipient_contexts(
     .await?)
 }
 
-fn merge_tenant_ids(mut before: Vec<Uuid>, after: Vec<Uuid>) -> Vec<Uuid> {
-    before.extend(after);
-    before.sort_unstable();
-    before.dedup();
-    before
-}
-
-/// Read identity summaries only after the caller has locked the target user.
-/// Contact values and credentials are excluded from the durable audit payload.
 async fn user_summary_in_tx(
     tx: &mut Transaction<'_, Postgres>,
     target: Uuid,
@@ -286,46 +224,6 @@ async fn user_summary_in_tx(
          FROM users WHERE id=$1",
     )
     .bind(target)
-    .fetch_one(&mut **tx)
-    .await?)
-}
-
-async fn memberships_summary_in_tx(
-    tx: &mut Transaction<'_, Postgres>,
-    target: Uuid,
-    scoped_orgs: Option<&[Uuid]>,
-) -> Result<Value, AppError> {
-    Ok(sqlx::query_scalar(
-        "SELECT COALESCE(jsonb_agg(jsonb_build_object( \
-         'organizationId', m.organization_id, 'organizationName', o.name, \
-         'membershipId', m.id, 'memberType', m.member_type, 'status', m.status, \
-         'identityVersion', m.identity_version, 'departmentId', m.department_id, 'positionSet', m.position<>'') \
-         ORDER BY m.organization_id), '[]'::jsonb) \
-         FROM memberships m JOIN organizations o ON o.id=m.organization_id \
-         WHERE m.user_id=$1 AND m.member_type='EMPLOYEE' \
-         AND ($2::uuid[] IS NULL OR m.organization_id=ANY($2))",
-    )
-    .bind(target)
-    .bind(scoped_orgs)
-    .fetch_one(&mut **tx)
-    .await?)
-}
-
-async fn roles_summary_in_tx(
-    tx: &mut Transaction<'_, Postgres>,
-    target: Uuid,
-    scoped_orgs: Option<&[Uuid]>,
-) -> Result<Value, AppError> {
-    Ok(sqlx::query_scalar(
-        "SELECT COALESCE(jsonb_agg(jsonb_build_object('roleId', ur.role_id, \
-         'roleName', r.name, 'organizationId', ur.organization_id) \
-         ORDER BY ur.role_id, ur.organization_id), '[]'::jsonb) \
-         FROM user_roles ur JOIN roles r ON r.id=ur.role_id \
-         WHERE ur.user_id=$1 AND ($2::uuid[] IS NULL OR \
-         (r.organization_id=ANY($2) AND ur.organization_id=ANY($2)))",
-    )
-    .bind(target)
-    .bind(scoped_orgs)
     .fetch_one(&mut **tx)
     .await?)
 }
@@ -406,29 +304,26 @@ async fn list(
         Some(user.tenant_id)
     };
 
-    let where_clause = "NOT EXISTS(SELECT 1 FROM identity_account_tombstones tomb WHERE tomb.user_id=u.id) AND ($1 = '' OR u.username ILIKE '%' || $1 || '%' OR u.real_name ILIKE '%' || $1 || '%' \
+    let (mut tx, member_filter, read_proof) =
+        access::member_read(&state, &user, crate::data_policies::query_catalog::LIST).await?;
+    let where_clause = format!("NOT EXISTS(SELECT 1 FROM identity_account_tombstones tomb WHERE tomb.user_id=u.id) AND ($1 = '' OR u.username ILIKE '%' || $1 || '%' OR u.real_name ILIKE '%' || $1 || '%' \
      OR u.email ILIKE '%' || $1 || '%' OR u.phone ILIKE '%' || $1 || '%') \
-     AND ($2::uuid IS NULL OR u.id IN (SELECT user_id FROM memberships WHERE organization_id = $2)) \
-     AND ($3::uuid IS NULL OR u.id IN (SELECT m.user_id FROM memberships m JOIN organizations o ON o.id = m.organization_id WHERE o.tenant_id = $3)) \
-     AND ($4::uuid[] IS NULL OR EXISTS(SELECT 1 FROM memberships m WHERE m.user_id = u.id AND m.organization_id = ANY($4))) \
-     AND EXISTS(SELECT 1 FROM memberships typed_m JOIN organizations typed_o ON typed_o.id=typed_m.organization_id \
-       WHERE typed_m.user_id=u.id AND typed_m.member_type=ANY($5::text[]) \
-       AND ($2::uuid IS NULL OR typed_m.organization_id=$2) \
-       AND ($3::uuid IS NULL OR typed_o.tenant_id=$3) \
-       AND ($4::uuid[] IS NULL OR typed_m.organization_id=ANY($4))) AND ($6::uuid IS NULL OR u.id=$6)";
+     AND EXISTS(SELECT 1 FROM memberships m JOIN organizations o ON o.id=m.organization_id \
+       WHERE m.user_id=u.id AND m.member_type=ANY($5::text[]) AND ({member_filter}) \
+       AND ($2::uuid IS NULL OR m.organization_id=$2) \
+       AND ($3::uuid IS NULL OR o.tenant_id=$3) \
+       AND ($4::uuid[] IS NULL OR m.organization_id=ANY($4))) AND ($6::uuid IS NULL OR u.id=$6)");
 
-    let employee_support = role_employee_support_sql(
-        "ur.user_id",
-        "ur.organization_id",
-        "(CASE WHEN $2::uuid IS NULL THEN $4::uuid[] ELSE ARRAY[$2::uuid] END)",
-    );
     let rows: Vec<UserListRow> = sqlx::query_as(&format!(
         "SELECT u.id, u.username, COALESCE(u.real_name,'') AS real_name, COALESCE(u.email,'') AS email, \
          COALESCE(u.phone,'') AS phone, COALESCE(u.gender,'UNKNOWN') AS gender, u.status, u.last_login_at, u.created_at, \
-         (SELECT count(*) FROM user_roles ur JOIN roles r ON r.id = ur.role_id \
-          WHERE ur.user_id = u.id AND ur.organization_id=r.organization_id AND {employee_support} \
-          AND ($3::uuid IS NULL OR r.tenant_id = $3) \
-          AND ($4::uuid[] IS NULL OR (r.organization_id = ANY($4) AND ur.organization_id = ANY($4)))) AS role_count \
+         (SELECT count(*) FROM membership_roles mr JOIN roles r ON r.id=mr.role_id \
+          JOIN memberships m ON m.id=mr.membership_id JOIN organizations o ON o.id=m.organization_id \
+          WHERE m.user_id=u.id AND m.member_type='EMPLOYEE' AND m.member_type=ANY($5::text[]) \
+          AND ({member_filter}) AND mr.status='ENABLED' AND r.status='ENABLED' \
+          AND mr.valid_from<=statement_timestamp() AND (mr.valid_until IS NULL OR mr.valid_until>statement_timestamp()) \
+          AND ($2::uuid IS NULL OR m.organization_id=$2) AND ($3::uuid IS NULL OR o.tenant_id=$3) \
+          AND ($4::uuid[] IS NULL OR m.organization_id=ANY($4))) AS role_count \
          FROM users u WHERE {where_clause} ORDER BY u.created_at, u.id LIMIT $7 OFFSET $8"
     ))
     .bind(&kw)
@@ -439,7 +334,7 @@ async fn list(
     .bind(user_filter)
     .bind(size)
     .bind(offset)
-    .fetch_all(&state.pool)
+    .fetch_all(&mut *tx)
     .await?;
     let total: i64 = sqlx::query_scalar(&format!(
         "SELECT count(*) FROM users u WHERE {where_clause}"
@@ -450,26 +345,29 @@ async fn list(
     .bind(&scoped_orgs)
     .bind(&readable_types)
     .bind(user_filter)
-    .fetch_one(&state.pool)
+    .fetch_one(&mut *tx)
     .await?;
 
     let user_ids: Vec<Uuid> = rows.iter().map(|r| r.id).collect();
     let mut memberships_map: HashMap<Uuid, Vec<Value>> = HashMap::new();
     if !user_ids.is_empty() {
-        let mrows: Vec<UserMembershipRow> = sqlx::query_as(
-            "SELECT m.user_id, m.organization_id, o.name, m.department_id, d.name, \
+        let mrows: Vec<UserMembershipRow> = sqlx::query_as(&format!(
+            "SELECT m.user_id, m.organization_id, o.name, \
+             (SELECT md.department_id FROM membership_departments md WHERE md.membership_id=m.id AND md.organization_id=m.organization_id AND md.status='ENABLED' AND md.is_primary AND md.valid_from<=statement_timestamp() AND (md.valid_until IS NULL OR md.valid_until>statement_timestamp()) ORDER BY md.valid_from DESC,md.id LIMIT 1), \
+             (SELECT d.name FROM membership_departments md JOIN departments d ON d.id=md.department_id AND d.organization_id=md.organization_id WHERE md.membership_id=m.id AND md.organization_id=m.organization_id AND md.status='ENABLED' AND md.is_primary AND md.valid_from<=statement_timestamp() AND (md.valid_until IS NULL OR md.valid_until>statement_timestamp()) ORDER BY md.valid_from DESC,md.id LIMIT 1), \
              m.id, m.member_type, m.status, m.identity_version \
              FROM memberships m JOIN organizations o ON o.id = m.organization_id \
-             LEFT JOIN departments d ON d.id = m.department_id \
              WHERE m.user_id = ANY($1) AND ($2::uuid IS NULL OR o.tenant_id = $2) \
              AND ($3::uuid[] IS NULL OR m.organization_id = ANY($3)) \
-             AND m.member_type=ANY($4::text[])",
-        )
+             AND m.member_type=ANY($4::text[]) AND ({member_filter}) \
+             AND ($5::uuid IS NULL OR m.organization_id=$5)",
+        ))
         .bind(&user_ids)
         .bind(tenant_filter)
         .bind(&scoped_orgs)
         .bind(&readable_types)
-        .fetch_all(&state.pool)
+        .bind(org_filter)
+        .fetch_all(&mut *tx)
         .await?;
         for (
             uid,
@@ -491,6 +389,8 @@ async fn list(
             }));
         }
     }
+    tx.commit().await?;
+    read_proof.revalidate_native(&state).await?;
     let records: Vec<Value> = rows
         .iter()
         .map(|r| {
@@ -583,7 +483,6 @@ async fn create(
         crate::membership_lifecycle::NewAccountMembership {
             organization_id: user.org_id,
             member_type: MemberType::Employee,
-            position: String::new(),
             reason: "管理员创建员工账号".into(),
         }
     });
@@ -622,9 +521,15 @@ async fn create(
     };
     let row = (created.id, created.username);
     if let Some(input) = &body.membership {
-        sqlx::query("INSERT INTO memberships (id,user_id,organization_id,member_type,position) VALUES($1,$2,$3,$4,$5)")
-            .bind(crate::util::uuid7::new_uuid()).bind(row.0).bind(input.organization_id)
-            .bind(input.member_type.as_str()).bind(input.position.trim()).execute(&mut *tx).await?;
+        sqlx::query(
+            "INSERT INTO memberships (id,user_id,organization_id,member_type) VALUES($1,$2,$3,$4)",
+        )
+        .bind(crate::util::uuid7::new_uuid())
+        .bind(row.0)
+        .bind(input.organization_id)
+        .bind(input.member_type.as_str())
+        .execute(&mut *tx)
+        .await?;
     }
     if let Some(welcome_title) = welcome_title {
         sqlx::query("INSERT INTO memberships (user_id, organization_id, member_type, id) VALUES ($1, $2, 'EMPLOYEE', $3)")
@@ -1079,738 +984,4 @@ async fn reset_password(
     access::require_account_in_tx(&mut tx, &user, access::PASSWORD_RESET).await?;
     tx.commit().await?;
     Ok(Json(json!({"ok": true})))
-}
-
-type MembershipTuple = (Uuid, Uuid, Option<Uuid>, String, String, Uuid, String, i64);
-
-/// GET /api/users/{id}/memberships
-async fn get_memberships(
-    State(state): State<AppState>,
-    user: CurrentUser,
-    Path(id): Path<String>,
-) -> Result<Json<Value>, AppError> {
-    RequirePermission("system:user")
-        .check(&state, &user)
-        .await?;
-    let id: Uuid = id
-        .parse_uuid7()
-        .map_err(|_| AppError::bad_request("ID 格式错误"))?;
-    ensure_user_in_scope(&state, &user, id).await?;
-    let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM users WHERE id = $1)")
-        .bind(id)
-        .fetch_one(&state.pool)
-        .await?;
-    if !exists {
-        return Err(AppError::not_found("用户不存在"));
-    }
-    let rows: Vec<MembershipTuple> = sqlx::query_as(
-        "SELECT m.organization_id, o.tenant_id, m.department_id, m.position, o.name, m.id, m.status, m.identity_version \
-         FROM memberships m JOIN organizations o ON o.id = m.organization_id \
-         WHERE m.user_id = $1 AND m.member_type='EMPLOYEE' \
-         AND ($2::uuid[] IS NULL OR m.organization_id = ANY($2)) ORDER BY m.created_at",
-    )
-    .bind(id)
-    .bind(state.scoped_org_ids(&user).await?)
-    .fetch_all(&state.pool)
-    .await?;
-    let dept_ids: Vec<Uuid> = rows.iter().filter_map(|r| r.2).collect();
-    let mut dept_names: std::collections::HashMap<Uuid, String> = std::collections::HashMap::new();
-    if !dept_ids.is_empty() {
-        let named: Vec<(Uuid, String)> =
-            sqlx::query_as("SELECT id, name FROM departments WHERE id = ANY($1)")
-                .bind(&dept_ids)
-                .fetch_all(&state.pool)
-                .await
-                .unwrap_or_default();
-        for (did, name) in named {
-            dept_names.insert(did, name);
-        }
-    }
-    let items: Vec<Value> = rows
-        .into_iter()
-        .map(|(organization_id, tenant_id, department_id, position, org_name, membership_id, status, identity_version)| {
-            json!({
-                "membershipId": membership_id,
-                "memberType": "EMPLOYEE", "status": status, "identityVersion": identity_version,
-                "organizationId": organization_id, "tenantId": tenant_id,
-                "departmentId": department_id, "position": position, "organizationName": org_name,
-                "departmentName": department_id.and_then(|d| dept_names.get(&d).cloned()),
-            })
-        })
-        .collect();
-    Ok(Json(Value::Array(items)))
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct MembershipsBody {
-    #[serde(default)]
-    items: Vec<MembershipItem>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct MembershipItem {
-    organization_id: String,
-    #[serde(default)]
-    department_id: Option<String>,
-    #[serde(default)]
-    position: String,
-}
-
-/// PUT /api/users/{id}/memberships — 仅替换管理范围内员工关系，保留客户及范围外关系。
-async fn put_memberships(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    user: CurrentUser,
-    Path(id): Path<String>,
-    ApiJson(body): ApiJson<MembershipsBody>,
-) -> Result<Json<Value>, AppError> {
-    RequirePermission("system:user:write")
-        .check(&state, &user)
-        .await?;
-    let uid: Uuid = id
-        .parse_uuid7()
-        .map_err(|_| AppError::bad_request("ID 格式错误"))?;
-    ensure_user_in_scope(&state, &user, uid).await?;
-    let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM users WHERE id = $1)")
-        .bind(uid)
-        .fetch_one(&state.pool)
-        .await?;
-    if !exists {
-        return Err(AppError::not_found("用户不存在"));
-    }
-    let scoped_orgs = state.scoped_org_ids(&user).await?;
-    let platform = scoped_orgs.is_none();
-    let mut org_ids: Vec<Uuid> = Vec::new();
-    let mut dept_ids: Vec<Option<Uuid>> = Vec::new();
-    let mut positions: Vec<String> = Vec::new();
-    for item in &body.items {
-        let org: Uuid = item
-            .organization_id
-            .parse_uuid7()
-            .map_err(|_| AppError::bad_request("organizationId 格式错误"))?;
-        org_ids.push(org);
-        let dept: Option<Uuid> = match &item.department_id {
-            Some(d) if !d.trim().is_empty() => Some(
-                d.parse_uuid7()
-                    .map_err(|_| AppError::bad_request("departmentId 格式错误"))?,
-            ),
-            _ => None,
-        };
-        dept_ids.push(dept);
-        positions.push(item.position.trim().to_owned());
-    }
-    if !org_ids.is_empty() {
-        let unique_count = org_ids
-            .iter()
-            .collect::<std::collections::HashSet<_>>()
-            .len();
-        let n: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM organizations WHERE id = ANY($1) \
-                                        AND ($2::uuid[] IS NULL OR id = ANY($2))",
-        )
-        .bind(&org_ids)
-        .bind(&scoped_orgs)
-        .fetch_one(&state.pool)
-        .await?;
-        if n != unique_count as i64 {
-            return Err(AppError::not_found("组织不存在"));
-        }
-    }
-    let flat_depts: Vec<Uuid> = dept_ids.iter().filter_map(|d| *d).collect();
-    if !flat_depts.is_empty() {
-        let n: i64 = sqlx::query_scalar("SELECT count(*) FROM departments WHERE id = ANY($1)")
-            .bind(&flat_depts)
-            .fetch_one(&state.pool)
-            .await?;
-        if n != flat_depts
-            .iter()
-            .collect::<std::collections::HashSet<_>>()
-            .len() as i64
-        {
-            return Err(AppError::not_found("部门不存在"));
-        }
-    }
-    for (org, dept) in org_ids.iter().zip(&dept_ids) {
-        if let Some(dept) = dept {
-            let valid: bool = sqlx::query_scalar(
-                "SELECT EXISTS(SELECT 1 FROM departments WHERE id = $1 AND organization_id = $2)",
-            )
-            .bind(dept)
-            .bind(org)
-            .fetch_one(&state.pool)
-            .await?;
-            if !valid {
-                return Err(AppError::not_found("部门不存在"));
-            }
-        }
-    }
-    // Duplicate employee identities are a conflict, never an implicit merge.
-    if org_ids
-        .iter()
-        .collect::<std::collections::HashSet<_>>()
-        .len()
-        != org_ids.len()
-    {
-        return Err(AppError::conflict("同一组织只能提交一条员工身份"));
-    }
-    let mut seen = std::collections::HashSet::new();
-    let mut tx = state.pool.begin().await?;
-    lock_scoped_member(&mut tx, &user, uid, scoped_orgs.as_deref()).await?;
-    require_employee_permission_in_tx(&mut tx, &user, "system:user:write").await?;
-    require_scope_unchanged_in_tx(&mut tx, &user, scoped_orgs.as_deref()).await?;
-    let deferred_self_departure = if uid == user.user_id && !org_ids.contains(&user.org_id) {
-        let proof = authorization::require_employee_context_in_tx(&mut tx, &user).await?;
-        // This exact member remains the authority for the operation until the
-        // last proof. Lock it now, before taking its credential/cascade locks.
-        sqlx::query_scalar::<_, Uuid>(
-            "SELECT id FROM memberships WHERE id=$1 AND user_id=$2 \
-             AND organization_id=$3 AND member_type='EMPLOYEE' FOR UPDATE",
-        )
-        .bind(proof.membership_id)
-        .bind(uid)
-        .bind(user.org_id)
-        .fetch_optional(&mut *tx)
-        .await?
-        .ok_or_else(|| AppError::unauthorized("当前员工身份已失效"))?;
-        Some(proof.membership_id)
-    } else {
-        None
-    };
-    let before_tenants = if platform {
-        user_tenant_ids_in_tx(&mut tx, uid).await?
-    } else {
-        vec![user.tenant_id]
-    };
-    let username: String = sqlx::query_scalar("SELECT username FROM users WHERE id=$1")
-        .bind(uid)
-        .fetch_one(&mut *tx)
-        .await?;
-    let before = memberships_summary_in_tx(&mut tx, uid, scoped_orgs.as_deref()).await?;
-    let before_items: Vec<(Uuid, Option<Uuid>, String)> = sqlx::query_as(
-        "SELECT organization_id, department_id, position FROM memberships WHERE user_id=$1 AND member_type='EMPLOYEE' \
-         AND ($2::uuid[] IS NULL OR organization_id=ANY($2)) ORDER BY organization_id",
-    )
-    .bind(uid)
-    .bind(&scoped_orgs)
-    .fetch_all(&mut *tx)
-    .await?;
-    // Preserve retained membership IDs, data grants and active sessions. The
-    // membership deletion trigger revokes only contexts actually removed.
-    let mut departed_orgs: Vec<Uuid> = sqlx::query_scalar(
-        "DELETE FROM memberships m USING organizations o \
-                 WHERE m.organization_id = o.id AND m.user_id = $1 AND m.member_type='EMPLOYEE' \
-                 AND ($2::uuid[] IS NULL OR m.organization_id = ANY($2)) \
-                 AND NOT (m.organization_id = ANY($3)) \
-                 AND ($4::uuid IS NULL OR m.id<>$4) RETURNING m.organization_id",
-    )
-    .bind(uid)
-    .bind(&scoped_orgs)
-    .bind(&org_ids)
-    .bind(deferred_self_departure)
-    .fetch_all(&mut *tx)
-    .await?;
-    for (i, org) in org_ids.iter().enumerate() {
-        if !seen.insert(*org) {
-            continue;
-        }
-        let retained = before_items
-            .iter()
-            .find(|(existing, _, _)| existing == org)
-            .map(|(_, _, position)| position.as_str());
-        super::positions::validate_assignment(&mut tx, *org, &positions[i], retained).await?;
-        crate::membership_lifecycle::ensure_employee_creation_allowed_in_tx(
-            &mut tx,
-            uid,
-            *org,
-            state.config.dual_memberships_enabled,
-        )
-        .await?;
-        if !before_items.iter().any(|(existing, _, _)| existing == org) {
-            let phone: String =
-                sqlx::query_scalar("SELECT COALESCE(phone,'') FROM users WHERE id=$1")
-                    .bind(uid)
-                    .fetch_one(&mut *tx)
-                    .await?;
-            crate::membership_lifecycle::validate_member_phone(&phone)?;
-        }
-        sqlx::query(
-            "INSERT INTO memberships (user_id, organization_id, department_id, position, member_type, id) VALUES ($1, $2, $3, $4, 'EMPLOYEE', $5) \
-             ON CONFLICT(user_id,organization_id,member_type) DO UPDATE \
-             SET department_id=EXCLUDED.department_id, position=EXCLUDED.position",
-        )
-        .bind(uid)
-        .bind(org)
-        .bind(dept_ids[i])
-        .bind(&positions[i])
-        .bind(crate::util::uuid7::new_uuid()).execute(&mut *tx)
-        .await?;
-    }
-    if deferred_self_departure.is_some() {
-        departed_orgs.push(user.org_id);
-    } else {
-        crate::membership_lifecycle::cleanup_employee_roles_after_departure_in_tx(
-            &mut tx,
-            uid,
-            &departed_orgs,
-        )
-        .await?;
-    }
-    let after_tenants = if platform {
-        user_tenant_ids_in_tx(&mut tx, uid).await?
-    } else {
-        vec![user.tenant_id]
-    };
-    let mut after = memberships_summary_in_tx(&mut tx, uid, scoped_orgs.as_deref()).await?;
-    if let Some(deferred) = deferred_self_departure {
-        // Audit the requested final employee set while the last self-removal
-        // is deliberately pending, so audit rejection can still roll it back.
-        if let Some(items) = after.as_array_mut() {
-            items.retain(|item| item["membershipId"] != json!(deferred));
-        }
-    }
-    let after_items: Vec<(Uuid, Option<Uuid>, String)> = sqlx::query_as(
-        "SELECT organization_id, department_id, position FROM memberships WHERE user_id=$1 AND member_type='EMPLOYEE' \
-         AND ($2::uuid[] IS NULL OR organization_id=ANY($2)) \
-         AND ($3::uuid IS NULL OR id<>$3) ORDER BY organization_id",
-    )
-    .bind(uid)
-    .bind(&scoped_orgs)
-    .bind(deferred_self_departure)
-    .fetch_all(&mut *tx)
-    .await?;
-    if before_items != after_items {
-        let before_by_org: HashMap<_, _> = before_items
-            .iter()
-            .map(|(org, dept, position)| (*org, (*dept, position.as_str())))
-            .collect();
-        let after_by_org: HashMap<_, _> = after_items
-            .iter()
-            .map(|(org, dept, position)| (*org, (*dept, position.as_str())))
-            .collect();
-        let mut changed_organizations: Vec<Uuid> = before_by_org
-            .keys()
-            .chain(after_by_org.keys())
-            .copied()
-            .filter(|org| before_by_org.get(org) != after_by_org.get(org))
-            .collect();
-        changed_organizations.sort_unstable();
-        changed_organizations.dedup();
-        audit_user_change_in_tx(
-            &mut tx,
-            &headers,
-            &user,
-            &merge_tenant_ids(before_tenants, after_tenants),
-            "UPDATE_USER",
-            &audit::change_detail(
-                "user_memberships",
-                uid,
-                json!({"username": username, "items": before}),
-                json!({"username": username, "items": after,
-                    "changedOrganizationIds": changed_organizations}),
-            ),
-        )
-        .await?;
-    }
-    if let Some(deferred) = deferred_self_departure {
-        lock_self_departure_children_in_tx(&mut tx, uid, deferred).await?;
-    }
-    require_scope_unchanged_in_tx(&mut tx, &user, scoped_orgs.as_deref()).await?;
-    require_employee_permission_in_tx(&mut tx, &user, "system:user:write").await?;
-    if let Some(deferred) = deferred_self_departure {
-        let removed = sqlx::query(
-            "DELETE FROM memberships WHERE id=$1 AND user_id=$2 AND member_type='EMPLOYEE'",
-        )
-        .bind(deferred)
-        .bind(uid)
-        .execute(&mut *tx)
-        .await?;
-        if removed.rows_affected() != 1 {
-            return Err(AppError::conflict("当前员工身份已变更，请重新读取后重试"));
-        }
-        crate::membership_lifecycle::cleanup_employee_roles_after_departure_in_tx(
-            &mut tx,
-            uid,
-            &departed_orgs,
-        )
-        .await?;
-    }
-    tx.commit().await?;
-    state.invalidate_perm_cache();
-    Ok(Json(json!({"ok": true})))
-}
-
-/// Put every runtime row-lock wait before the final self-removal authority
-/// proof. The caller already holds the account and exact membership locks:
-/// issuers/role writers cannot add rows, and the member FK blocks new grants.
-async fn lock_self_departure_children_in_tx(
-    tx: &mut Transaction<'_, Postgres>,
-    user_id: Uuid,
-    membership_id: Uuid,
-) -> Result<(), AppError> {
-    for query in [
-        // Application deletion cascades grant rows before token rows. Keep
-        // that same child order without acquiring an application parent lock.
-        "SELECT id FROM membership_data_grants WHERE membership_id=$1 ORDER BY id FOR UPDATE",
-        "SELECT id FROM platform_sessions WHERE membership_id=$1 ORDER BY id FOR UPDATE",
-        "SELECT r.id FROM platform_session_refresh_tokens r JOIN platform_sessions s ON s.id=r.session_id \
-         WHERE s.membership_id=$1 ORDER BY r.id FOR UPDATE OF r",
-    ] {
-        sqlx::query_scalar::<_, Uuid>(query).bind(membership_id).fetch_all(&mut **tx).await?;
-    }
-    // Final ancestor cleanup can affect several departed employee relations.
-    sqlx::query("SELECT user_id FROM user_roles WHERE user_id=$1 ORDER BY role_id,organization_id FOR UPDATE")
-        .bind(user_id).execute(&mut **tx).await?;
-    Ok(())
-}
-
-type UserRoleTuple = (Uuid, Uuid);
-
-/// 成员与角色维护先锁账号，再重查可管理成员关系，防止并发移出范围后继续写入。
-async fn lock_scoped_member(
-    tx: &mut Transaction<'_, Postgres>,
-    actor: &CurrentUser,
-    target: Uuid,
-    scoped_orgs: Option<&[Uuid]>,
-) -> Result<(), AppError> {
-    let mut ids = vec![actor.user_id, target];
-    ids.sort_unstable();
-    ids.dedup();
-    let locked: Vec<Uuid> =
-        sqlx::query_scalar("SELECT id FROM users WHERE id = ANY($1) ORDER BY id FOR NO KEY UPDATE")
-            .bind(&ids)
-            .fetch_all(&mut **tx)
-            .await?;
-    if !locked.contains(&target) {
-        return Err(AppError::not_found("用户不存在"));
-    }
-    if let Some(org_ids) = scoped_orgs {
-        let belongs: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM memberships WHERE user_id = $1 AND organization_id = ANY($2))",
-        )
-        .bind(target)
-        .bind(org_ids)
-        .fetch_one(&mut **tx)
-        .await?;
-        if !belongs {
-            return Err(AppError::not_found("用户不存在"));
-        }
-    }
-    Ok(())
-}
-
-/// The caller holds the user's row lock, shared with membership maintenance.
-/// Validate after taking it so a member move cannot leave a newly assigned
-/// role outside every remaining membership's ancestor chain.
-pub(super) async fn ensure_role_membership_in_tx(
-    tx: &mut Transaction<'_, Postgres>,
-    user_id: Uuid,
-    role_org: Uuid,
-) -> Result<(), AppError> {
-    let valid: bool = sqlx::query_scalar(&format!(
-        "SELECT {}",
-        role_employee_support_sql("$1", "$2", "NULL::uuid[]")
-    ))
-    .bind(user_id)
-    .bind(role_org)
-    .fetch_one(&mut **tx)
-    .await?;
-    if !valid {
-        return Err(AppError::bad_request(
-            "角色所属组织必须有有效员工身份或其后代员工身份支持",
-        ));
-    }
-    Ok(())
-}
-
-/// GET /api/users/{id}/roles
-async fn get_roles(
-    State(state): State<AppState>,
-    user: CurrentUser,
-    Path(id): Path<String>,
-) -> Result<Json<Value>, AppError> {
-    RequirePermission("system:role:assign")
-        .check(&state, &user)
-        .await?;
-    let id: Uuid = id
-        .parse_uuid7()
-        .map_err(|_| AppError::bad_request("ID 格式错误"))?;
-    ensure_user_in_scope(&state, &user, id).await?;
-    let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM users WHERE id = $1)")
-        .bind(id)
-        .fetch_one(&state.pool)
-        .await?;
-    if !exists {
-        return Err(AppError::not_found("用户不存在"));
-    }
-    let employee_support = role_employee_support_sql("ur.user_id", "ur.organization_id", "$2");
-    let rows: Vec<UserRoleTuple> = sqlx::query_as(&format!(
-        "SELECT ur.role_id, ur.organization_id FROM user_roles ur \
-         JOIN roles r ON r.id = ur.role_id WHERE ur.user_id = $1 \
-         AND ur.organization_id=r.organization_id AND {employee_support} \
-         AND ($2::uuid[] IS NULL OR (r.organization_id = ANY($2) AND ur.organization_id = ANY($2)))",
-    ))
-    .bind(id)
-    .bind(state.scoped_org_ids(&user).await?)
-    .fetch_all(&state.pool)
-    .await?;
-    // 附带角色/组织名称(用户详情抽屉使用; 旧字段保持不变)
-    let named: Vec<(Uuid, Uuid, String, String, String)> = sqlx::query_as(&format!(
-        "SELECT ur.role_id, ur.organization_id, COALESCE(r.name,''), COALESCE(r.code,''), COALESCE(o.name,'') \
-         FROM user_roles ur \
-         LEFT JOIN roles r ON r.id = ur.role_id \
-         LEFT JOIN organizations o ON o.id = ur.organization_id \
-         WHERE ur.user_id = $1 AND ur.organization_id=r.organization_id AND {employee_support} \
-         AND ($2::uuid[] IS NULL OR (r.organization_id = ANY($2) AND ur.organization_id = ANY($2))) ORDER BY r.name",
-    ))
-    .bind(id)
-    .bind(state.scoped_org_ids(&user).await?)
-    .fetch_all(&state.pool)
-    .await?;
-    let name_map: std::collections::HashMap<Uuid, (String, String, String)> = named
-        .into_iter()
-        .map(|(rid, _, rname, rcode, oname)| (rid, (rname, rcode, oname)))
-        .collect();
-    let items: Vec<Value> = rows
-        .into_iter()
-        .map(|(role_id, organization_id)| {
-            let extra = name_map.get(&role_id);
-            json!({
-                "roleId": role_id, "organizationId": organization_id,
-                "roleName": extra.map(|e| e.0.clone()).unwrap_or_default(),
-                "roleCode": extra.map(|e| e.1.clone()).unwrap_or_default(),
-                "organizationName": extra.map(|e| e.2.clone()).unwrap_or_default(),
-            })
-        })
-        .collect();
-    Ok(Json(Value::Array(items)))
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct RolesBody {
-    #[serde(default)]
-    items: Vec<RoleItem>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct RoleItem {
-    role_id: String,
-    #[serde(default)]
-    organization_id: String,
-}
-
-/// PUT /api/users/{id}/roles — 角色所属组织需在用户 membership 组织(或其祖先)内
-async fn put_roles(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    user: CurrentUser,
-    Path(id): Path<String>,
-    ApiJson(body): ApiJson<RolesBody>,
-) -> Result<Json<Value>, AppError> {
-    RequirePermission("system:role:assign")
-        .check(&state, &user)
-        .await?;
-    let uid: Uuid = id
-        .parse_uuid7()
-        .map_err(|_| AppError::bad_request("ID 格式错误"))?;
-    ensure_user_in_scope(&state, &user, uid).await?;
-    let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM users WHERE id = $1)")
-        .bind(uid)
-        .fetch_one(&state.pool)
-        .await?;
-    if !exists {
-        return Err(AppError::not_found("用户不存在"));
-    }
-    let scoped_orgs = state.scoped_org_ids(&user).await?;
-    let platform = scoped_orgs.is_none();
-    let mut parsed: Vec<(Uuid, Uuid)> = Vec::new();
-    for item in &body.items {
-        let role: Uuid = item
-            .role_id
-            .parse_uuid7()
-            .map_err(|_| AppError::bad_request("roleId 格式错误"))?;
-        let org: Uuid = if item.organization_id.trim().is_empty() {
-            let (role_org,): (Uuid,) =
-                sqlx::query_as("SELECT organization_id FROM roles WHERE id = $1")
-                    .bind(role)
-                    .fetch_optional(&state.pool)
-                    .await?
-                    .ok_or_else(|| AppError::bad_request("角色不存在"))?;
-            role_org
-        } else {
-            item.organization_id
-                .parse_uuid7()
-                .map_err(|_| AppError::bad_request("organizationId 格式错误"))?
-        };
-        parsed.push((role, org));
-    }
-    let mut tx = state.pool.begin().await?;
-    lock_scoped_member(&mut tx, &user, uid, scoped_orgs.as_deref()).await?;
-    require_employee_permission_in_tx(&mut tx, &user, "system:role:assign").await?;
-    require_scope_unchanged_in_tx(&mut tx, &user, scoped_orgs.as_deref()).await?;
-    if !parsed.is_empty() {
-        let mut role_ids: Vec<Uuid> = parsed.iter().map(|(r, _)| *r).collect();
-        role_ids.sort_unstable();
-        role_ids.dedup();
-        // Take requested parent locks before changing any child rows. A role
-        // delete locks its parent before cascading; deleting children first and
-        // acquiring their parent only on reinsert would reverse that order.
-        let locked_roles: Vec<(Uuid, Uuid)> = sqlx::query_as(
-            "SELECT id,organization_id FROM roles WHERE id = ANY($1) \
-             AND ($2::uuid[] IS NULL OR organization_id = ANY($2)) \
-             ORDER BY id FOR KEY SHARE",
-        )
-        .bind(&role_ids)
-        .bind(&scoped_orgs)
-        .fetch_all(&mut *tx)
-        .await?;
-        if locked_roles.len() != role_ids.len() {
-            return Err(AppError::bad_request("存在无效的角色"));
-        }
-        require_employee_permission_in_tx(&mut tx, &user, "system:role:assign").await?;
-        require_scope_unchanged_in_tx(&mut tx, &user, scoped_orgs.as_deref()).await?;
-        let locked_roles: HashMap<Uuid, Uuid> = locked_roles.into_iter().collect();
-        // 校验角色组织 ∈ (membership 组织 ∪ 其祖先)
-        for (role, org) in &parsed {
-            if locked_roles.get(role) != Some(org) {
-                return Err(AppError::bad_request(
-                    "角色授权上下文组织与角色所属组织不一致",
-                ));
-            }
-            ensure_role_membership_in_tx(&mut tx, uid, *org).await?;
-        }
-    }
-    let employee_support = role_employee_support_sql("ur.user_id", "ur.organization_id", "$2");
-    let current: Vec<(Uuid, Uuid)> = sqlx::query_as(&format!(
-        "SELECT ur.role_id, ur.organization_id FROM user_roles ur JOIN roles r ON r.id=ur.role_id \
-         WHERE ur.user_id=$1 AND ur.organization_id=r.organization_id AND {employee_support} \
-         AND ($2::uuid[] IS NULL OR \
-         (r.organization_id=ANY($2) AND ur.organization_id=ANY($2))) \
-         ORDER BY ur.role_id, ur.organization_id",
-    ))
-    .bind(uid)
-    .bind(&scoped_orgs)
-    .fetch_all(&mut *tx)
-    .await?;
-    let mut requested = parsed.clone();
-    requested.sort_unstable();
-    requested.dedup();
-    let added_roles: Vec<Uuid> = requested
-        .iter()
-        .filter(|entry| !current.contains(entry))
-        .map(|(role, _)| *role)
-        .collect();
-    access::require_role_assignment_in_tx(&mut tx, &user, uid, &added_roles).await?;
-    if current == requested {
-        require_scope_unchanged_in_tx(&mut tx, &user, scoped_orgs.as_deref()).await?;
-        require_employee_permission_in_tx(&mut tx, &user, "system:role:assign").await?;
-        tx.commit().await?;
-        return Ok(Json(json!({"ok": true})));
-    }
-    let before_tenants = if platform {
-        user_role_tenant_ids_in_tx(&mut tx, uid).await?
-    } else {
-        vec![user.tenant_id]
-    };
-    let username: String = sqlx::query_scalar("SELECT username FROM users WHERE id=$1")
-        .bind(uid)
-        .fetch_one(&mut *tx)
-        .await?;
-    let before = roles_summary_in_tx(&mut tx, uid, scoped_orgs.as_deref()).await?;
-    sqlx::query(&format!(
-        "DELETE FROM user_roles ur USING roles r \
-                 WHERE ur.role_id = r.id AND ur.user_id = $1 \
-                 AND ur.organization_id=r.organization_id AND {employee_support} \
-                 AND ($2::uuid[] IS NULL OR (r.organization_id = ANY($2) AND ur.organization_id = ANY($2)))",
-    ))
-    .bind(uid)
-    .bind(&scoped_orgs)
-    .execute(&mut *tx)
-    .await?;
-    for (role, org) in &parsed {
-        sqlx::query(
-            "INSERT INTO user_roles (user_id, role_id, organization_id) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING",
-        )
-        .bind(uid)
-        .bind(role)
-        .bind(org)
-        .execute(&mut *tx)
-        .await?;
-    }
-    let after_tenants = if platform {
-        user_role_tenant_ids_in_tx(&mut tx, uid).await?
-    } else {
-        vec![user.tenant_id]
-    };
-    let affected_tenants = merge_tenant_ids(before_tenants, after_tenants);
-    let mut contexts = system_recipient_contexts(&mut tx, uid, &affected_tenants).await?;
-    if let Some(org_ids) = &scoped_orgs {
-        contexts.retain(|(_, _, org)| org_ids.contains(org));
-    }
-    system_in_tx(
-        &mut tx,
-        &contexts,
-        "INFO",
-        "您的角色分配已更新",
-        &format!(
-            "管理员 {} 更新了您的角色分配(共 {} 项)。新角色将在下次进入相应组织上下文时生效。",
-            user.username,
-            parsed.len()
-        ),
-        "/profile",
-    )
-    .await?;
-    let after = roles_summary_in_tx(&mut tx, uid, scoped_orgs.as_deref()).await?;
-    audit_user_change_in_tx(
-        &mut tx,
-        &headers,
-        &user,
-        &affected_tenants,
-        "UPDATE_USER",
-        &audit::change_detail(
-            "user_roles",
-            uid,
-            json!({"username": username, "items": before}),
-            json!({"username": username, "items": after}),
-        ),
-    )
-    .await?;
-    for (_, org) in &parsed {
-        ensure_role_membership_in_tx(&mut tx, uid, *org).await?;
-    }
-    require_scope_unchanged_in_tx(&mut tx, &user, scoped_orgs.as_deref()).await?;
-    require_employee_permission_in_tx(&mut tx, &user, "system:role:assign").await?;
-    access::require_role_assignment_in_tx(&mut tx, &user, uid, &added_roles).await?;
-    tx.commit().await?;
-    state.invalidate_perm_cache();
-    Ok(Json(json!({"ok": true})))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::MembershipsBody;
-    use serde_json::json;
-
-    #[test]
-    fn legacy_membership_request_cannot_smuggle_identity_or_status_changes() {
-        let organization_id = crate::util::uuid7::new_uuid().to_string();
-        let request = json!({"items": [{"organizationId": organization_id}]});
-        assert!(serde_json::from_value::<MembershipsBody>(request).is_ok());
-        for (field, value) in [
-            ("memberType", json!("CUSTOMER")),
-            ("status", json!("ENABLED")),
-            ("identityVersion", json!(2)),
-            ("membershipId", json!(crate::util::uuid7::new_uuid())),
-        ] {
-            let mut request = json!({"items": [{"organizationId": organization_id}]});
-            request["items"][0][field] = value;
-            assert!(
-                serde_json::from_value::<MembershipsBody>(request).is_err(),
-                "legacy membership update accepted {field}"
-            );
-        }
-    }
 }

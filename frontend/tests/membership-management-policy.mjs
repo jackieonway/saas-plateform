@@ -15,6 +15,7 @@ const {
   parseMembershipCapabilities, parseMembershipRecord, parseMembershipPage,
   membershipWriteBlockedReason, buildMembershipStatusChange, buildMembershipDelete,
   buildIdentityTransition, currentEmployeeMutationBlockedReason,
+  canonicalCreateMembershipBody,
 } = compiled.exports
 
 const employeeId = '019a0000-0000-7000-8000-000000000001'
@@ -37,6 +38,13 @@ const toCustomer = {
   target: null, accountBindingConfirmed: true, bindingSource: '管理员核验账号归属',
 }
 const toEmployee = { mode: 'replaceIdentity', memberType: 'EMPLOYEE', reason: '入职建立员工身份', target: null }
+
+test('member creation rejects retired department and position write fields', () => {
+  const base = { userId, organizationId, memberType: 'EMPLOYEE', reason: '创建员工' }
+  assert.deepEqual(canonicalCreateMembershipBody(base), { ...base })
+  assert.throws(() => canonicalCreateMembershipBody({ ...base, departmentId: employee.departmentId }), /数据无效/)
+  assert.throws(() => canonicalCreateMembershipBody({ ...base, position: '店员' }), /数据无效/)
+})
 
 test('capabilities keep employee, customer, role assignment and global account actions separate', () => {
   const parsed = parseMembershipCapabilities({ ...capabilities,

@@ -33,19 +33,24 @@ impl Access<'_> {
         state: &AppState,
         code: &str,
     ) -> Result<RequestContext, AppError> {
-        match self {
+        let checked = match self {
             Self::Internal(headers) => {
-                app_authorization::request_context(state, code, headers).await
+                app_authorization::request_context(state, code, headers).await?
             }
             Self::Private(access) => {
                 access.live(code)?;
-                Ok(RequestContext {
+                RequestContext {
                     context: access.initial.context.clone(),
                     revision: access.initial.revision,
                     binding: access.initial.binding.clone(),
-                })
+                }
             }
+        };
+        context_deadline(&checked)?;
+        if checked.binding.audience != code {
+            return Err(invalid());
         }
+        Ok(checked)
     }
 
     pub(crate) async fn revalidate(
@@ -103,12 +108,36 @@ fn employee(checked: &RequestContext, caller: &Caller) -> Result<(), AppError> {
     Ok(())
 }
 
-fn context_deadline(checked: &RequestContext) -> Result<DateTime<Utc>, AppError> {
-    checked.context["expiresAt"]
+pub(crate) fn context_deadline(checked: &RequestContext) -> Result<DateTime<Utc>, AppError> {
+    let context = &checked.context;
+    let binding = &checked.binding;
+    if binding.member_type != "EMPLOYEE"
+        || context["contractVersion"] != "1.0"
+        || context["appCode"].as_str() != Some(binding.audience.as_str())
+        || !context["contextVersion"].as_str().is_some_and(|version| {
+            version.len() == 64
+                && version
+                    .bytes()
+                    .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+        })
+        || context["application"]["id"].as_str()
+            != Some(binding.application_id.to_string().as_str())
+        || context["user"]["id"].as_str() != Some(binding.user_id.to_string().as_str())
+        || context["tenant"]["id"].as_str() != Some(binding.tenant_id.to_string().as_str())
+        || context["organization"]["id"].as_str()
+            != Some(binding.organization_id.to_string().as_str())
+    {
+        return Err(invalid());
+    }
+    let deadline = context["expiresAt"]
         .as_str()
         .and_then(|value| DateTime::parse_from_rfc3339(value).ok())
         .map(|value| value.with_timezone(&Utc).min(checked.binding.expires_at))
-        .ok_or(AppError::Unavailable)
+        .ok_or(AppError::Unavailable)?;
+    if deadline <= Utc::now() {
+        return Err(AppError::Unavailable);
+    }
+    Ok(deadline)
 }
 
 impl PrivateAccess {

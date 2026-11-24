@@ -202,8 +202,10 @@ struct Harness {
 
 impl Harness {
     async fn create(pool: &PgPool) -> Result<Self> {
+        // The deferred root constraint fires per autocommit statement, so create
+        // the tenant disabled and enable it only after its actual root exists.
         let platform: Uuid = sqlx::query_scalar(
-            "INSERT INTO tenants(name,code,is_platform,id) VALUES('创建测试平台','admin-tenant',true,$1) RETURNING id")
+            "INSERT INTO tenants(name,code,is_platform,status,id) VALUES('创建测试平台','admin-tenant',true,'DISABLED',$1) RETURNING id")
             .bind(crate::util::uuid7::new_uuid()).fetch_one(pool).await?;
         let org: Uuid = sqlx::query_scalar(
             "INSERT INTO organizations(tenant_id,name,id) VALUES($1,'创建测试平台',$2) RETURNING id",
@@ -211,6 +213,10 @@ impl Harness {
         .bind(platform)
         .bind(crate::util::uuid7::new_uuid()).fetch_one(pool)
         .await?;
+        sqlx::query("UPDATE tenants SET status='ENABLED' WHERE id=$1")
+            .bind(platform)
+            .execute(pool)
+            .await?;
         let admin: Uuid = sqlx::query_scalar(
             "INSERT INTO users(username,password_hash,is_super_admin,id) \
              VALUES('entity-test-platform-admin','unused-test-hash',true,$1) RETURNING id",
@@ -1007,11 +1013,12 @@ async fn initial_schema_entity_types_default_and_enforce_database_constraints() 
     let result = async {
         let pool = &database.pool;
         let tenant: Uuid = sqlx::query_scalar(
-            "INSERT INTO tenants(name,code,id) VALUES('历史租户','legacy-types',$1) RETURNING id")
+            "INSERT INTO tenants(name,code,status,id) VALUES('历史租户','legacy-types','DISABLED',$1) RETURNING id")
             .bind(crate::util::uuid7::new_uuid()).fetch_one(pool).await?;
         let org: Uuid = sqlx::query_scalar(
             "INSERT INTO organizations(tenant_id,name,id) VALUES($1,'历史根组织',$2) RETURNING id")
             .bind(tenant).bind(crate::util::uuid7::new_uuid()).fetch_one(pool).await?;
+        sqlx::query("UPDATE tenants SET status='ENABLED' WHERE id=$1").bind(tenant).execute(pool).await?;
         let defaults: (String, String) = sqlx::query_as(
             "SELECT t.tenant_type,o.organization_type FROM tenants t \
              JOIN organizations o ON o.tenant_id=t.id WHERE t.id=$1 AND o.id=$2")
@@ -1027,12 +1034,13 @@ async fn initial_schema_entity_types_default_and_enforce_database_constraints() 
                 "database accepted an invalid entity type");
         }
         let new_tenant: Uuid = sqlx::query_scalar(
-            "INSERT INTO tenants(name,code,id) VALUES('历史客户端新租户','legacy-new-types',$1) RETURNING id")
+            "INSERT INTO tenants(name,code,status,id) VALUES('历史客户端新租户','legacy-new-types','DISABLED',$1) RETURNING id")
             .bind(crate::util::uuid7::new_uuid()).fetch_one(pool).await?;
         let new_defaults: (String, String) = sqlx::query_as(
             "INSERT INTO organizations(tenant_id,name,id) VALUES($1,'历史客户端新组织',$2) \
              RETURNING (SELECT tenant_type FROM tenants WHERE id=$1), organization_type")
             .bind(new_tenant).bind(crate::util::uuid7::new_uuid()).fetch_one(pool).await?;
+        sqlx::query("UPDATE tenants SET status='ENABLED' WHERE id=$1").bind(new_tenant).execute(pool).await?;
         ensure!(new_defaults == ("COMPANY".into(), "COMPANY".into()),
             "inserts omitting entity types do not retain database defaults");
         Ok(())

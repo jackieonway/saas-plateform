@@ -13,7 +13,6 @@ import {
   Settings2,
   Shield,
   Trash2,
-  Users,
 } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
@@ -107,9 +106,6 @@ const ROLE_COLUMNS: ColumnDef[] = [
 export default function RolesPage() {
   const queryClient = useQueryClient()
   const permissionsQuery = usePermissionsQuery()
-  const canManageMembers = permissionsQuery.isSuccess &&
-    permissionsQuery.data.permissions.includes("system:role:assign") &&
-    permissionsQuery.data.permissions.includes("system:user")
   const [params] = useSearchParams()
   const requestedTenantId = params.get("tenantId")
   const requestedOrganizationId = params.get("organizationId")
@@ -214,7 +210,6 @@ export default function RolesPage() {
 
   /* ---- 菜单权限 / 成员 弹窗 ---- */
   const [menusRole, setMenusRole] = React.useState<RoleRecord | null>(null)
-  const [usersRole, setUsersRole] = React.useState<RoleRecord | null>(null)
 
   /* ---- 表格密度 ---- */
   const { density } = useTableDensity()
@@ -399,14 +394,6 @@ export default function RolesPage() {
                         </TooltipTrigger>
                         <TooltipContent>{r.builtIn && ["tenant_admin", "org_admin"].includes(r.code) ? "默认角色菜单随授权自动同步" : "菜单权限"}</TooltipContent>
                       </Tooltip>
-                      {canManageMembers && <Tooltip>
-                        <TooltipTrigger asChild>
-                          <Button variant="ghost" size="icon" className="size-8" aria-label="成员管理" onClick={() => setUsersRole(r)}>
-                            <Users className="size-4" />
-                          </Button>
-                        </TooltipTrigger>
-                        <TooltipContent>成员管理</TooltipContent>
-                      </Tooltip>}
                       <Tooltip>
                         <TooltipTrigger asChild>
                           <Button
@@ -544,7 +531,6 @@ export default function RolesPage() {
 
       {/* 菜单权限 / 成员 */}
       {menusRole && <RoleMenusDialog key={menusRole.id} role={menusRole} onClose={() => setMenusRole(null)} onSaved={invalidate} />}
-      {usersRole && canManageMembers && <RoleUsersDialog key={usersRole.id} role={usersRole} onClose={() => setUsersRole(null)} onSaved={invalidate} />}
 
       <ConfirmDialog
         open={!!deleting}
@@ -777,142 +763,6 @@ function RoleMenusDialog({
           <Button disabled={saveMutation.isPending || !ready || !dirty} onClick={() => saveMutation.mutate()}>
             {saveMutation.isPending && <Loader2 className="size-4 animate-spin" />}
             保存权限
-          </Button>
-        </DialogFooter>
-      </DialogContent>
-    </Dialog>
-  )
-}
-
-/* ============ 成员弹窗 ============ */
-
-function RoleUsersDialog({
-  role,
-  onClose,
-  onSaved,
-}: {
-  role: RoleRecord | null
-  onClose: () => void
-  onSaved: () => void
-}) {
-  const queryClient = useQueryClient()
-  const [checked, setChecked] = React.useState<Set<string>>(new Set())
-  const [keyword, setKeyword] = React.useState("")
-  const [initialized, setInitialized] = React.useState(false)
-
-  const roleUsersQuery = useQuery({
-    queryKey: ["role-users", role?.id],
-    queryFn: async () => asArray<{ userId: string; username: string; realName: string }>(
-      await rolesApi.users(role!.id)
-    ),
-    enabled: !!role,
-    staleTime: 30_000,
-    retry: 1,
-  })
-
-  const usersQuery = useQuery({
-    queryKey: ["users", "role-org", role?.organizationId, keyword],
-    queryFn: async () =>
-      asPage<UserRecord>(await usersApi.list({ organizationId: role!.organizationId, memberType: "EMPLOYEE", keyword, page: 1, size: 200 })).records,
-    enabled: !!role,
-    staleTime: 30_000,
-    retry: 1,
-  })
-
-  React.useEffect(() => {
-    if (!initialized && roleUsersQuery.isSuccess && roleUsersQuery.data) {
-      setChecked(new Set(roleUsersQuery.data.map((u) => u.userId)))
-      setInitialized(true)
-    }
-  }, [initialized, roleUsersQuery.isSuccess, roleUsersQuery.data])
-
-  const ready = initialized && roleUsersQuery.isSuccess && usersQuery.isSuccess
-  const saveMutation = useMutation({
-    mutationFn: () => {
-      if (!role || !ready) throw new Error("请先成功加载当前角色及组织成员")
-      return rolesApi.saveUsers(role.id, [...checked])
-    },
-    onSuccess: async () => {
-      toast.success("角色成员已保存")
-      onSaved()
-      await refreshAuthorizationViews(queryClient)
-      onClose()
-    },
-    onError: (e: Error) => toast.error(e.message || "保存失败"),
-  })
-
-  if (!role) return null
-
-  const users = (usersQuery.data ?? []).filter(
-    (u) => !keyword || u.username.toLowerCase().includes(keyword.toLowerCase()) || (u.realName ?? "").includes(keyword)
-  )
-
-  return (
-    <Dialog open={!!role} onOpenChange={(o) => !o && onClose()}>
-      <DialogContent className="sm:max-w-md">
-        <DialogHeader>
-          <DialogTitle>角色成员 · {role.name}</DialogTitle>
-          <DialogDescription>勾选「{role.organizationName}」下拥有该角色的用户</DialogDescription>
-        </DialogHeader>
-
-        <div className="relative">
-          <Search className="pointer-events-none absolute left-3 top-1/2 size-4 -translate-y-1/2 text-muted-foreground" />
-          <Input
-            value={keyword}
-            onChange={(e) => setKeyword(e.target.value)}
-            placeholder="搜索用户"
-            className="pl-9"
-          />
-        </div>
-
-        {roleUsersQuery.isLoading || usersQuery.isLoading ? (
-          <div className="space-y-2">
-            {Array.from({ length: 5 }).map((_, i) => (
-              <div key={i} className="h-10 animate-pulse rounded-lg bg-muted" />
-            ))}
-          </div>
-        ) : roleUsersQuery.isError || usersQuery.isError ? (
-          <ErrorState
-            message={(roleUsersQuery.error ?? usersQuery.error)?.message}
-            onRetry={() => { void roleUsersQuery.refetch(); void usersQuery.refetch() }}
-          />
-        ) : users.length === 0 ? (
-          <EmptyState className="py-8" title="该组织暂无用户" description="请先在「用户管理」中创建用户" />
-        ) : (
-          <ScrollArea className="h-72 pr-3">
-            <div className="space-y-1">
-              {users.map((u) => (
-                <label
-                  key={u.id}
-                  className="flex cursor-pointer items-center gap-3 rounded-lg border px-3 py-2 transition-colors hover:bg-muted/50"
-                >
-                  <Checkbox
-                    checked={checked.has(u.id)}
-                    onCheckedChange={(v) =>
-                      setChecked((prev) => {
-                        const next = new Set(prev)
-                        if (v) next.add(u.id)
-                        else next.delete(u.id)
-                        return next
-                      })
-                    }
-                    aria-label={`用户 ${u.realName || u.username}`}
-                  />
-                  <span className="min-w-0 flex-1 truncate text-sm font-medium">{u.realName || u.username}</span>
-                  <code className="shrink-0 font-mono text-xs text-muted-foreground">@{u.username}</code>
-                </label>
-              ))}
-            </div>
-          </ScrollArea>
-        )}
-        <DialogFooter>
-          <span className="mr-auto text-xs text-muted-foreground">已选 {checked.size} 位成员</span>
-          <Button variant="outline" onClick={onClose} disabled={saveMutation.isPending}>
-            取消
-          </Button>
-          <Button disabled={saveMutation.isPending || !ready} onClick={() => saveMutation.mutate()}>
-            {saveMutation.isPending && <Loader2 className="size-4 animate-spin" />}
-            保存成员
           </Button>
         </DialogFooter>
       </DialogContent>

@@ -33,6 +33,7 @@ export interface MembershipCapabilities {
   dualMembershipsEnabled: boolean
   employee: { canRead: boolean; canWrite: boolean }
   customer: { canRead: boolean; canWrite: boolean }
+  employeeRelations?: { enabled: boolean; canReadDepartments: boolean; canReadPositions: boolean }
   canAssignRoles: boolean
   canManageAccount: boolean
   canResetPassword: boolean
@@ -61,8 +62,6 @@ export interface CreateMembershipBody {
   organizationId: string
   memberType: MembershipMemberType
   reason: string
-  departmentId?: string | null
-  position?: string
   accountBindingConfirmed?: boolean
   bindingSource?: string
 }

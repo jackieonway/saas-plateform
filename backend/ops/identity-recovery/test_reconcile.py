@@ -58,6 +58,20 @@ def registration_fixture():
 
 
 class ReconcileTests(unittest.TestCase):
+    def test_current_permissions_cannot_be_restored_from_a_stale_checkpoint(self):
+        for table in inv.PERMISSION_TABLES:
+            with self.subTest(table=table):
+                before = baseline()
+                row = put(before, table, sample("platform", table))
+                # An identical snapshot is supported; changed or removed source is refused.
+                rec.plan(before, copy.deepcopy(before), EPOCH)
+                latest = copy.deepcopy(before)
+                latest["databases"]["platform"][table] = []
+                with self.assertRaisesRegex(rec.ReconcileError, "PERMISSION_POLICY_CHANGED"):
+                    rec.plan(before, latest, EPOCH)
+                with self.assertRaisesRegex(rec.ReconcileError, "PERMISSION_POLICY_CHANGED"):
+                    rec.plan(latest, before, EPOCH)
+
     def test_registrations_start_disabled_and_only_exact_selected_client_consumer_can_advance(self):
         before, latest = registration_fixture()
         result = rec.plan(before, latest, EPOCH)

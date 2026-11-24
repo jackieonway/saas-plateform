@@ -28,16 +28,12 @@ import { toast } from "sonner"
 import { cn } from "@/lib/utils"
 import { useAuthStore } from "@/stores/auth"
 import { usePermissionsQuery } from "@/hooks/use-auth-data"
-import { useAuthorizedPaths } from "@/hooks/use-authorized-paths"
 import { hasPlatformContext } from "@/lib/platform-context"
 import { assertAuthorizationWritable, refreshAuthorizationViews } from "@/lib/authorization-editor-policy"
 import type { AuthorizationMenu, AuthorizationResp, OrgNode, TenantRecord } from "@/api/types"
 
 export default function AuthorizationsPage() {
   const [params, setParams] = useSearchParams()
-  const grantAccess = useAuthorizedPaths()
-  const canReadDataGrants = grantAccess.access("/system/data-grants").status === "allowed"
-
   /* 「租户授权」为平台根组织职能，并且需要 system:tenant 权限。 */
   const isPlatformTenant = useAuthStore((s) => hasPlatformContext(s.profile))
   const permissionsQuery = usePermissionsQuery()
@@ -110,11 +106,6 @@ export default function AuthorizationsPage() {
             : "在上级可转授范围内配置下属组织；本组织权限上限由上级维护"
         }
         icon={<ShieldCheck className="size-5" />}
-        actions={canReadDataGrants ? (
-          <Button asChild variant="outline">
-            <Link to="/system/data-grants">{isPlatformTenant && permissions.has("system:data-grant:write") ? "管理成员数据范围" : "查看成员数据范围"}</Link>
-          </Button>
-        ) : undefined}
       />
 
       <p className="mb-4 text-sm text-muted-foreground">

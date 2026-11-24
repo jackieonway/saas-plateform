@@ -26,8 +26,30 @@ pub async fn initialize_in_tx(tx: &mut Transaction<'_, Postgres>) -> Result<()> 
         .execute(&mut **tx)
         .await?;
     }
-    // The dependency table is a storage foundation only in this phase. The
-    // unified evaluator phase registers the actual operation/page contracts;
-    // menu parentage alone cannot decide dependencies for multi-entry actions.
+    // 显式登记最小功能合同；多入口按钮的菜单父级不能决定其依赖。
+    // 两端必须已在同一系统应用中登记；保留已有依赖及逻辑功能身份。
+    sqlx::query(
+        "INSERT INTO application_permission_dependencies(application_id,permission_id,required_permission_id) \
+         SELECT operation.application_id,operation.id,required.id \
+         FROM (VALUES \
+             ('system:user:write','system:user'), \
+             ('system:customer:write','system:customer'), \
+             ('system:role:assign','system:role'), \
+             ('system:position:assign','system:user'), \
+             ('system:position:assign','system:position'), \
+             ('system:data-policy:write','system:data-policy:read'), \
+             ('system:data-policy:publish','system:data-policy:read'), \
+             ('system:position:data-policy','system:data-policy:read'), \
+             ('system:member-customization:write','system:member-customization:read') \
+         ) AS dependency(operation_code,required_code) \
+         JOIN applications app ON app.code='system' \
+         JOIN application_permissions operation ON operation.application_id=app.id \
+             AND operation.code=dependency.operation_code \
+         JOIN application_permissions required ON required.application_id=operation.application_id \
+             AND required.code=dependency.required_code \
+         ON CONFLICT(permission_id,required_permission_id) DO NOTHING",
+    )
+    .execute(&mut **tx)
+    .await?;
     Ok(())
 }

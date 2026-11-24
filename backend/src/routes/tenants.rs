@@ -152,7 +152,7 @@ async fn tenant_audit_snapshot(
         "SELECT (SELECT count(*) FROM organizations WHERE tenant_id=$1), \
          (SELECT count(*) FROM memberships m JOIN organizations o ON o.id=m.organization_id WHERE o.tenant_id=$1), \
          (SELECT count(*) FROM roles WHERE tenant_id=$1), \
-         (SELECT count(*) FROM user_roles ur JOIN roles r ON r.id=ur.role_id WHERE r.tenant_id=$1), \
+         (SELECT count(*) FROM membership_roles WHERE tenant_id=$1), \
          (SELECT count(*) FROM tenant_applications WHERE tenant_id=$1), \
          (SELECT count(*) FROM tenant_menus WHERE tenant_id=$1)",
     ).bind(id).fetch_one(&mut **tx).await?;

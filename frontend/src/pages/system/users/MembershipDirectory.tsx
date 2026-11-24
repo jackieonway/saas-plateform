@@ -1,5 +1,4 @@
 import * as React from "react"
-import { Link } from "react-router-dom"
 import { useQueries, useQuery, useQueryClient } from "@tanstack/react-query"
 import { Database, Eye, Loader2, Pencil, Plus, RefreshCw, Search, Shield, Trash2, UserCheck, UserX } from "lucide-react"
 import { membershipsApi } from "@/api/memberships"
@@ -9,8 +8,8 @@ import { tenantsApi } from "@/api/tenants"
 import { organizationsApi } from "@/api/organizations"
 import { asArray, asPage } from "@/lib/api"
 import { formatDateTime, useDebounced } from "@/lib/format"
+import { usePermissionsQuery } from "@/hooks/use-auth-data"
 import { useAuthStore } from "@/stores/auth"
-import { useAuthorizedPaths } from "@/hooks/use-authorized-paths"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription } from "@/components/ui/dialog"
@@ -24,12 +23,13 @@ import { EmptyState, ErrorState, TableSkeleton } from "@/components/states"
 import { MembershipActionDialog, type MembershipAction } from "./MembershipActionDialog"
 import { currentEmployeeMutationBlockedReason, membershipWriteBlockedReason } from "./membership-model"
 
-export function MembershipDirectory({ memberType, onManageEmployee }: { memberType: MembershipMemberType; onManageEmployee: (member: MembershipRecord, action: "assignment" | "roles", organizations: PickerNode[]) => void }) {
+export function MembershipDirectory({ memberType, onManageEmployee }: { memberType: MembershipMemberType; onManageEmployee: (member: MembershipRecord, action: "relations" | "customizations", organizations: PickerNode[]) => void }) {
   const queryClient = useQueryClient()
   const namespace = useAuthStore(state => state.contextKey)
+  const relationScope = useAuthStore(state => JSON.stringify([state.sessionId, state.contextKey, state.contextEpoch]))
   const currentMembershipId = useAuthStore(state => state.identity?.membershipId)
-  const access = useAuthorizedPaths()
-  const canReadGrants = access.access("/system/data-grants").status === "allowed"
+  const permissions = usePermissionsQuery()
+  const canCustomize = permissions.isSuccess && permissions.data.permissions.includes("system:member-customization:read")
   const [page, setPage] = React.useState(1)
   const [size, setSize] = React.useState(10)
   const [orgFilter, setOrgFilter] = React.useState<string | null>(null)
@@ -39,7 +39,7 @@ export function MembershipDirectory({ memberType, onManageEmployee }: { memberTy
   const [statusFilter, setStatusFilter] = React.useState<MembershipStatus | "ALL">("ALL")
   const [action, setAction] = React.useState<MembershipAction | null>(null)
   const capabilitiesQuery = useQuery({
-    queryKey: ["membership-capabilities", namespace],
+    queryKey: ["membership-capabilities", relationScope],
     queryFn: ({ signal }) => membershipsApi.capabilities(signal),
     enabled: !!namespace,
     retry: 1,
@@ -73,6 +73,9 @@ export function MembershipDirectory({ memberType, onManageEmployee }: { memberTy
     if (query.isSuccess && query.data && query.data.total > 0 && query.data.records.length === 0 && page > 1) setPage(Math.ceil(query.data.total / size))
   }, [query.isSuccess, query.data, page, size])
   const capabilities = capabilitiesQuery.isSuccess && !capabilitiesQuery.isFetching ? capabilitiesQuery.data : undefined
+  const relationCapability = capabilities?.employeeRelations
+  const relationMode = relationCapability?.enabled === true
+  const canReadRelations = relationCapability?.canReadDepartments || relationCapability?.canReadPositions || capabilities?.canAssignRoles
   const canWriteMembers = (memberType === "EMPLOYEE" ? capabilities?.employee.canWrite : capabilities?.customer.canWrite) === true
   const createGate = membershipWriteBlockedReason(capabilities, "create", memberType)
   const records = query.data?.records ?? []
@@ -112,13 +115,12 @@ export function MembershipDirectory({ memberType, onManageEmployee }: { memberTy
             <TableCell className="pl-4"><div className="max-w-[19rem] space-y-1"><button className="text-left font-medium hover:text-primary hover:underline" onClick={() => setDetail(member)}>{member.realName || member.username}</button><p className="text-xs text-muted-foreground">@{member.username}{member.phone && ` · ${member.phone}`}</p></div></TableCell>
             <TableCell><p className="max-w-48 truncate text-sm" title={member.organizationId}>{orgNames.get(member.organizationId) ?? member.organizationId}</p></TableCell>
             <TableCell><div className="flex flex-wrap items-center gap-1.5"><Badge variant={member.memberType === "EMPLOYEE" ? "secondary" : "outline"}>{member.memberType === "EMPLOYEE" ? "员工" : "客户"}</Badge><span className={member.status === "ENABLED" ? "text-xs text-emerald-700 dark:text-emerald-400" : "text-xs text-muted-foreground"}>{member.status === "ENABLED" ? "已启用" : "已停用"}</span><span className="font-mono text-xs text-muted-foreground">v{member.identityVersion}</span></div></TableCell>
-            {memberType === "EMPLOYEE" && <TableCell className="max-w-32 truncate text-xs text-muted-foreground">{member.position || "—"}</TableCell>}
+            {memberType === "EMPLOYEE" && <TableCell className="max-w-32 truncate text-xs text-muted-foreground">{relationMode ? "见员工关联" : member.position || "—"}</TableCell>}
             <TableCell className="whitespace-nowrap text-xs text-muted-foreground">{formatDateTime(member.updatedAt)}</TableCell>
             <TableCell className="pr-4"><div className="flex flex-wrap justify-end gap-1">
               <Button variant="ghost" size="sm" onClick={() => setDetail(member)}><Eye className="size-3.5" />资料</Button>
-              {member.memberType === "EMPLOYEE" && capabilities?.employee.canWrite && <Button variant="ghost" size="sm" onClick={() => onManageEmployee(member, "assignment", organizations)}><Pencil className="size-3.5" />部门岗位</Button>}
-              {member.memberType === "EMPLOYEE" && member.status === "ENABLED" && capabilities?.canAssignRoles && <Button variant="ghost" size="sm" onClick={() => onManageEmployee(member, "roles", organizations)}><Shield className="size-3.5" />角色</Button>}
-              {member.memberType === "EMPLOYEE" && member.status === "ENABLED" && canReadGrants && <Button asChild variant="ghost" size="sm"><Link to={`/system/data-grants?userId=${encodeURIComponent(member.userId)}&organizationId=${encodeURIComponent(member.organizationId)}&membershipId=${encodeURIComponent(member.id)}`}><Database className="size-3.5" />员工授权</Link></Button>}
+              {member.memberType === "EMPLOYEE" && member.status === "ENABLED" && relationMode && canReadRelations && <Button variant="ghost" size="sm" onClick={() => onManageEmployee(member, "relations", organizations)} title="员工关联"><Pencil className="size-3.5" />关系</Button>}
+              {member.memberType === "EMPLOYEE" && member.status === "ENABLED" && canCustomize && <Button variant="ghost" size="sm" onClick={() => onManageEmployee(member, "customizations", organizations)} title="个人收缩 / 有效权限"><Database className="size-3.5" />权限</Button>}
               {canWriteMembers && <Button variant="ghost" size="sm" disabled={!!stateGate} title={stateGate ?? undefined} onClick={() => openStatus(member)}>{member.status === "ENABLED" ? <UserX className="size-3.5" /> : <UserCheck className="size-3.5" />}{member.status === "ENABLED" ? "停用" : "启用"}</Button>}
               {canWriteMembers && <Button variant="ghost" size="sm" className="text-destructive hover:text-destructive" disabled={!!deleteGate} title={deleteGate ?? undefined} onClick={() => setAction({ kind: "delete", source: member })}><Trash2 className="size-3.5" />删除</Button>}
             </div></TableCell>
@@ -128,6 +130,6 @@ export function MembershipDirectory({ memberType, onManageEmployee }: { memberTy
       {!!query.data?.total && <div className="border-t px-4 py-3"><DataPagination page={page} size={size} total={query.data.total} onPageChange={setPage} onSizeChange={setSize} /></div>}
     </div>
     {action && <MembershipActionDialog key={`${namespace}:${action.kind}:${action.kind === "create" ? action.memberType : action.source.id}`} action={action} namespace={namespace} capabilities={capabilities} organizations={organizations} onClose={() => setAction(null)} onSaved={invalidate} />}
-    <Dialog open={!!detail} onOpenChange={open => !open && setDetail(null)}><DialogContent><DialogHeader><DialogTitle>{detail?.realName || detail?.username}的成员资料</DialogTitle><DialogDescription>所属组织：{detail && (orgNames.get(detail.organizationId) ?? detail.organizationId)}</DialogDescription></DialogHeader>{detail && <div className="space-y-3 text-sm"><p>账号：{detail.username}</p><p>电话：{detail.phone || "—"}</p><p>邮箱：{detail.email || "—"}</p><p>成员状态：{detail.status === "ENABLED" ? "已启用" : "已停用"}</p>{detail.memberType === "EMPLOYEE" && <p>岗位：{detail.position || "—"}</p>}<details className="text-xs text-muted-foreground"><summary className="cursor-pointer">查看成员标识</summary><p className="mt-2 flex items-center gap-2 break-all">{detail.id}<CopyButton text={detail.id} size="icon" className="size-6" /></p></details></div>}</DialogContent></Dialog>
+    <Dialog open={!!detail} onOpenChange={open => !open && setDetail(null)}><DialogContent><DialogHeader><DialogTitle>{detail?.realName || detail?.username}的成员资料</DialogTitle><DialogDescription>所属组织：{detail && (orgNames.get(detail.organizationId) ?? detail.organizationId)}</DialogDescription></DialogHeader>{detail && <div className="space-y-3 text-sm"><p>账号：{detail.username}</p><p>电话：{detail.phone || "—"}</p><p>邮箱：{detail.email || "—"}</p><p>成员状态：{detail.status === "ENABLED" ? "已启用" : "已停用"}</p>{detail.memberType === "EMPLOYEE" && !relationMode && <p>岗位：{detail.position || "—"}</p>}<details className="text-xs text-muted-foreground"><summary className="cursor-pointer">查看成员标识</summary><p className="mt-2 flex items-center gap-2 break-all">{detail.id}<CopyButton text={detail.id} size="icon" className="size-6" /></p></details></div>}</DialogContent></Dialog>
   </div>
 }

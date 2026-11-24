@@ -50,7 +50,7 @@ struct Fixture {
 
 async fn create_tenant(pool: &PgPool, code: &str, platform: bool) -> Result<(Uuid, Uuid)> {
     let id: Uuid = sqlx::query_scalar(
-        "INSERT INTO tenants(name,code,is_platform,id) VALUES($1,$1,$2,$3) RETURNING id",
+        "INSERT INTO tenants(name,code,is_platform,status,id) VALUES($1,$1,$2,'DISABLED',$3) RETURNING id",
     )
     .bind(code)
     .bind(platform)
@@ -65,6 +65,10 @@ async fn create_tenant(pool: &PgPool, code: &str, platform: bool) -> Result<(Uui
     .bind(crate::util::uuid7::new_uuid())
     .fetch_one(pool)
     .await?;
+    sqlx::query("UPDATE tenants SET status='ENABLED' WHERE id=$1")
+        .bind(id)
+        .execute(pool)
+        .await?;
     Ok((id, organization))
 }
 
@@ -98,9 +102,10 @@ async fn user_session(
         .bind(crate::util::uuid7::new_uuid())
         .execute(pool)
         .await?;
-    sqlx::query("INSERT INTO user_roles(user_id,role_id,organization_id) VALUES($1,$2,$3)")
-        .bind(user)
+    sqlx::query("INSERT INTO membership_roles(id,membership_id,organization_id,tenant_id,role_id,valid_from) SELECT $1,m.id,m.organization_id,o.tenant_id,$2,now()-interval '1 minute' FROM memberships m JOIN organizations o ON o.id=m.organization_id WHERE m.user_id=$3 AND m.organization_id=$4 AND m.member_type='EMPLOYEE'")
+        .bind(crate::util::uuid7::new_uuid())
         .bind(role)
+        .bind(user)
         .bind(organization)
         .execute(pool)
         .await?;
@@ -256,6 +261,11 @@ impl Fixture {
             .bind(foreign_menu)
             .execute(pool)
             .await?;
+        // Register menu permissions through the canonical catalog used by the
+        // authoritative evaluator; raw fixture menus are not enough.
+        let mut tx = pool.begin().await?;
+        crate::database::permissions::initialize_in_tx(&mut tx).await?;
+        tx.commit().await?;
         let config = Config::from_values(&HashMap::from([
             ("APPLICATION_ENVIRONMENT".into(), "development".into()),
             (
@@ -398,6 +408,9 @@ async fn application_setup_preserves_grants_and_reports_real_environment_and_acc
             .bind(business_user).bind(h.organization).execute(&mut *moved).await?;
         sqlx::query("INSERT INTO memberships(id,user_id,organization_id,member_type) VALUES($1,$2,$3,'EMPLOYEE')")
             .bind(child_employee).bind(business_user).bind(child).execute(&mut *moved).await?;
+        sqlx::query("INSERT INTO membership_roles(id,membership_id,organization_id,tenant_id,role_id,valid_from) VALUES($1,$2,$3,$4,$5,now()-interval '1 minute')")
+            .bind(crate::util::uuid7::new_uuid()).bind(child_employee).bind(child).bind(h.tenant).bind(h.role)
+            .execute(&mut *moved).await?;
         moved.commit().await?;
         let (status, setup) = h.call(&h.admin,Method::GET,&h.setup_path(true),None).await?;
         ensure!(status==StatusCode::OK && setup["access"]["assignedUserCount"]==1,
@@ -416,8 +429,12 @@ async fn application_setup_preserves_grants_and_reports_real_environment_and_acc
         let (status, setup) = h.call(&h.admin,Method::GET,&h.setup_path(true),None).await?;
         ensure!(status==StatusCode::OK && setup["access"]["assignedUserCount"]==0,
             "customer-only account counted as assigned employee support: {status} {setup}");
+        let restored_employee = crate::util::uuid7::new_uuid();
         sqlx::query("INSERT INTO memberships(id,user_id,organization_id,member_type) VALUES($1,$2,$3,'EMPLOYEE')")
-            .bind(crate::util::uuid7::new_uuid()).bind(business_user).bind(child).execute(&database.pool).await?;
+            .bind(restored_employee).bind(business_user).bind(child).execute(&database.pool).await?;
+        sqlx::query("INSERT INTO membership_roles(id,membership_id,organization_id,tenant_id,role_id,valid_from) VALUES($1,$2,$3,$4,$5,now()-interval '1 minute')")
+            .bind(crate::util::uuid7::new_uuid()).bind(restored_employee).bind(child).bind(h.tenant).bind(h.role)
+            .execute(&database.pool).await?;
         let (status, setup) = h.call(&h.admin,Method::GET,&h.setup_path(true),None).await?;
         ensure!(status==StatusCode::OK && setup["access"]["assignedUserCount"]==1,
             "customer membership prevented a valid descendant employee from supporting its role: {status} {setup}");
@@ -546,7 +563,7 @@ async fn application_setup_cannot_bootstrap_delegation_but_platform_super_admin_
         let h = Fixture::create(&database.pool).await?;
         let (actor, platform, root, role): (Uuid, Uuid, Uuid, Uuid) = sqlx::query_as(
             "SELECT u.id,o.tenant_id,o.id,ur.role_id FROM users u \
-             JOIN user_roles ur ON ur.user_id=u.id JOIN organizations o ON o.id=ur.organization_id \
+             JOIN memberships m ON m.user_id=u.id JOIN membership_roles ur ON ur.membership_id=m.id JOIN organizations o ON o.id=ur.organization_id \
              WHERE u.username='setup-admin'",
         ).fetch_one(&database.pool).await?;
         sqlx::query("DELETE FROM role_menus WHERE role_id=$1 AND menu_id=$2")
@@ -613,7 +630,7 @@ async fn application_setup_observes_parent_ceiling_store_capabilities_and_platfo
 
         let (_actor, platform, root, admin_role): (Uuid, Uuid, Uuid, Uuid) = sqlx::query_as(
             "SELECT u.id,o.tenant_id,o.id,ur.role_id FROM users u \
-             JOIN user_roles ur ON ur.user_id=u.id JOIN organizations o ON o.id=ur.organization_id \
+             JOIN memberships m ON m.user_id=u.id JOIN membership_roles ur ON ur.membership_id=m.id JOIN organizations o ON o.id=ur.organization_id \
              WHERE u.username='setup-admin'",
         ).fetch_one(&database.pool).await?;
         let organization_control = crate::util::uuid7::new_uuid();
@@ -625,6 +642,9 @@ async fn application_setup_observes_parent_ceiling_store_capabilities_and_platfo
             .bind(root).bind(organization_control).execute(&database.pool).await?;
         sqlx::query("INSERT INTO role_menus(role_id,menu_id) VALUES($1,$2)")
             .bind(admin_role).bind(organization_control).execute(&database.pool).await?;
+        let mut permissions = database.pool.begin().await?;
+        crate::database::permissions::initialize_in_tx(&mut permissions).await?;
+        permissions.commit().await?;
         let mut parent_control = h.body();
         parent_control["menuIds"] = json!([organization_control]);
         ensure!(h.grant(&h.admin, parent_control).await?.0 == StatusCode::OK,
@@ -713,7 +733,7 @@ async fn application_setup_rechecks_permission_and_session_after_user_lock_wait(
             .fetch_one(&database.pool)
             .await?;
         let actor_role: Uuid =
-            sqlx::query_scalar("SELECT role_id FROM user_roles WHERE user_id=$1")
+            sqlx::query_scalar("SELECT role_id FROM membership_roles mr JOIN memberships m ON m.id=mr.membership_id WHERE m.user_id=$1 AND mr.status='ENABLED' AND mr.valid_from<=statement_timestamp() AND (mr.valid_until IS NULL OR mr.valid_until>statement_timestamp())")
                 .bind(actor)
                 .fetch_one(&database.pool)
                 .await?;

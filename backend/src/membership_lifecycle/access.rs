@@ -6,6 +6,29 @@ use uuid::Uuid;
 
 use crate::{authorization, error::AppError, extractors::CurrentUser, identity_policy::MemberType};
 
+/// 原生成员读取共用权威求值与只读快照；SQL 别名固定为 m / o。
+/// 调用方还须叠加原有管理 scope、请求筛选及目标成员类型。
+pub(crate) async fn member_read<'a>(
+    state: &'a crate::state::AppState,
+    actor: &CurrentUser,
+    action: &str,
+) -> Result<
+    (
+        Transaction<'a, Postgres>,
+        String,
+        crate::permission_evaluation::Evaluation,
+    ),
+    AppError,
+> {
+    let mut tx = state.pool.begin().await?;
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        .execute(&mut *tx)
+        .await?;
+    let (predicate, proof) =
+        crate::permission_evaluation::native_filter_in_tx(&mut tx, actor, "m", "o", action).await?;
+    Ok((tx, predicate, proof))
+}
+
 pub(crate) const ROLE_ASSIGN: &str = "system:role:assign";
 pub(crate) const ACCOUNT_WRITE: &str = "system:account:write";
 pub(crate) const PASSWORD_RESET: &str = "system:account:reset-password";
@@ -107,6 +130,14 @@ pub(crate) async fn require_role_assignment_in_tx(
         }
     }
     crate::grant_policy::ensure_roles_delegable_in_tx(tx, actor, added_roles).await
+}
+
+pub(crate) async fn is_actual_platform_root_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    actor: &CurrentUser,
+) -> Result<bool, AppError> {
+    Ok(sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM organizations o JOIN tenants t ON t.id=o.tenant_id WHERE o.id=$1 AND t.id=$2 AND t.is_platform AND o.parent_id IS NULL)")
+        .bind(actor.org_id).bind(actor.tenant_id).fetch_one(&mut **tx).await?)
 }
 
 #[cfg(test)]

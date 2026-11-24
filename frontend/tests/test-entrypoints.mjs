@@ -1,19 +1,16 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { existsSync, readFileSync } from 'node:fs'
-import { fileURLToPath } from 'node:url'
+import {readFileSync, readdirSync, existsSync} from 'node:fs'
+import {fileURLToPath} from 'node:url'
+import path from 'node:path'
 
-test('every declared frontend test entrypoint is shipped in the checkout', () => {
-  const root = new URL('../', import.meta.url)
-  const { scripts } = JSON.parse(readFileSync(new URL('package.json', root), 'utf8'))
-  let checked = 0
-  for (const [name, command] of Object.entries(scripts)) {
-    if (name !== 'test' && !name.startsWith('test:')) continue
-    for (const match of command.matchAll(/(?:^|\s)(tests\/[^\s]+\.mjs)(?=\s|$)/g)) {
-      const entrypoint = new URL(match[1], root)
-      assert.ok(existsSync(entrypoint), `${name}: missing ${fileURLToPath(entrypoint)}`)
-      checked++
-    }
-  }
-  assert.ok(checked >= 20, 'The unit and browser checks must remain declared')
+const root=fileURLToPath(new URL('../',import.meta.url))
+const scripts=JSON.parse(readFileSync(path.join(root,'package.json'),'utf8')).scripts
+test('所有维护中的测试脚本均引用存在的文件',()=>{
+ for(const [name,command] of Object.entries(scripts)) for(const entry of command.split(/\s+/).filter(p=>p.endsWith('.mjs'))) assert.ok(existsSync(path.join(root,entry)),`${name}: ${entry}`)
+})
+test('默认门禁包含所有本地单元测试且不自动启动浏览器集成',()=>{
+ const entries=scripts.test.split(/\s+/)
+ for(const name of readdirSync(path.join(root,'tests')).filter(n=>n.endsWith('.mjs')&&!n.includes('browser')&&!n.includes('fixture'))) assert.ok(entries.includes(`tests/${name}`),`未纳入默认测试：${name}`)
+ assert.equal(entries.some(n=>n.includes('browser')),false)
 })

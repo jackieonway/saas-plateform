@@ -540,7 +540,7 @@ export interface UserPayload {
   email?: string
   phone?: string
   gender?: string
-  membership?: { organizationId: string; memberType: "EMPLOYEE" | "CUSTOMER"; position?: string; reason: string }
+  membership?: { organizationId: string; memberType: "EMPLOYEE" | "CUSTOMER"; reason: string }
 }
 
 export interface UserMembershipItem {
@@ -548,11 +548,6 @@ export interface UserMembershipItem {
   tenantId: string
   departmentId: string | null
   position: string
-}
-
-export interface UserRoleItem {
-  roleId: string
-  organizationId: string
 }
 
 /* ============ 2.9 角色 ============ */

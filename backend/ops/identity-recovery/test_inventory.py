@@ -102,17 +102,17 @@ class InventoryTests(unittest.TestCase):
                 self.assertIsNotNone(body)
                 columns = {match.group(1) or match.group(2) for match in re.finditer(
                     r'^\s+(?:"([a-z_][a-z0-9_]*)"|([a-z_][a-z0-9_]*))\s+[a-z]', body.group(1), re.M)}
+                columns.update(re.findall(r"ALTER TABLE public\." + table + r"\s+ADD COLUMN(?: IF NOT EXISTS)? ([a-z_][a-z0-9_]*)", source))
                 self.assertEqual(columns, {field.source for field in inv.TABLES["platform"][table].fields.values()})
-        self.assertEqual(inv.TABLES["platform"]["memberships"].fields["position_sha256"],
-                         inv.Field("position", "varchar", True, True))
+        self.assertNotIn("position_sha256", inv.TABLES["platform"]["memberships"].fields)
+        self.assertNotIn("department_id", inv.TABLES["platform"]["memberships"].fields)
         for table in ("organizations", "tenants"):
             for coordinate in ("latitude", "longitude"):
                 self.assertEqual(inv.TABLES["platform"][table].fields[coordinate + "_sha256"],
                                  inv.Field(coordinate, "float8", True, True))
 
-    def test_nonnull_position_and_coordinates_are_hashed_before_witness(self):
-        for table, updates in (("memberships", {"position": "PRIVATE_POSITION_CANARY"}),
-                               ("organizations", {"latitude": 12.3456789, "longitude": 123.456789}),
+    def test_nonnull_coordinates_are_hashed_before_witness(self):
+        for table, updates in (("organizations", {"latitude": 12.3456789, "longitude": 123.456789}),
                                ("tenants", {"latitude": -12.3456789, "longitude": -123.456789})):
             with self.subTest(table=table):
                 projected = sample("platform", table)

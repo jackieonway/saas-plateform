@@ -10,7 +10,7 @@
 
 ```json
 {
-  "objectType": "membership_data_grants",
+  "objectType": "membership_customizations",
   "objectId": "11111111-1111-4111-8111-111111111111",
   "before": {},
   "after": {}

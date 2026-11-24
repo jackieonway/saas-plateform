@@ -7,6 +7,7 @@ import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 
 const doubles = {
+  '@/hooks/use-auth-data': 'export const usePermissionsQuery = () => ({isSuccess:true,data:{permissions:["system:member-customization:read"]}});',
   '@tanstack/react-query': `
     export const useQuery = options => globalThis.__memberFixture.query(options.queryKey);
     export const useQueries = options => options.queries.map(query => globalThis.__memberFixture.query(query.queryKey));
@@ -97,17 +98,17 @@ test('employee maintenance exposes concrete member actions without global accoun
     employee: { canRead: true, canWrite: true }, customer: { canRead: true, canWrite: true },
     canManageAccount: true, canResetPassword: true,
   } })
-  for (const expected of ['新建员工', '部门岗位', '停用', '删除']) assert.ok(labels.includes(expected), expected)
+  for (const expected of ['新建员工', '资料', '停用', '删除']) assert.ok(labels.includes(expected), expected)
   for (const forbidden of ['停用成员', '启用成员', '删除关系']) assert.equal(labels.includes(forbidden), false)
   for (const forbidden of ['角色', '替换身份', '重置密码', '重置账号密码', '删除账号', '禁用账号', '启用账号']) {
     assert.equal(labels.includes(forbidden), false, `${forbidden} belongs to another permission or surface`)
   }
 })
 
-test('role assignment is independent of employee write permission and requires an enabled employee', () => {
+test('retired account-level role assignment stays hidden when member relations are unavailable', () => {
   const capabilities = { ...defaultCapabilities, canAssignRoles: true }
   const enabled = render({ capabilities })
-  assert.ok(enabled.labels.includes('角色'))
+  assert.equal(enabled.labels.includes('角色'), false)
   assert.equal(enabled.labels.includes('部门岗位'), false)
   assert.equal(enabled.labels.includes('停用'), false)
   const disabled = render({ capabilities, record: { ...member, status: 'DISABLED' } })
@@ -151,4 +152,14 @@ test('current employee identity retains readable details but cannot disable or d
   }
   assert.equal(buttons.some(item => item.label === '替换身份'), false)
   assert.doesNotMatch(buttons.find(item => item.label === '资料').html, /\bdisabled=/)
+})
+
+test('candidate relation entry replaces legacy writes and is visible for position read-only access', () => {
+  const { labels } = render({ capabilities: { ...defaultCapabilities,
+    employeeRelations: { enabled: true, canReadDepartments: false, canReadPositions: true },
+    canAssignRoles: true,
+  } })
+  assert.ok(labels.includes('关系'))
+  assert.ok(!labels.includes('部门岗位'))
+  assert.ok(!labels.includes('角色'))
 })

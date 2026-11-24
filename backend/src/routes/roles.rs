@@ -23,7 +23,6 @@ pub fn routes() -> Router<AppState> {
         .route("/api/roles/{id}", put(update).delete(delete))
         .route("/api/roles/{id}/menus", get(get_menus).put(put_menus))
         .route("/api/roles/{id}/menu-options", get(get_menu_options))
-        .route("/api/roles/{id}/users", get(get_users).put(put_users))
 }
 
 async fn require_role_read(state: &AppState, user: &CurrentUser) -> Result<(), AppError> {
@@ -53,14 +52,12 @@ struct RoleListRow {
 }
 
 fn list_select() -> String {
-    let employee_support =
-        super::users::role_employee_support_sql("ur.user_id", "ur.organization_id", "$4");
+    let member_count = super::users::active_role_member_count_sql("r.id", "$4");
     format!(
     "SELECT r.id, r.name, COALESCE(r.code,'') AS code, COALESCE(r.description,'') AS description, \
  r.organization_id, o.name AS organization_name, r.tenant_id, r.status, r.built_in, r.created_at, \
  (SELECT count(*) FROM role_menus rm WHERE rm.role_id = r.id) AS menu_count, \
- (SELECT count(*) FROM user_roles ur WHERE ur.role_id = r.id AND ur.organization_id=r.organization_id \
- AND {employee_support} AND ($4::uuid[] IS NULL OR ur.organization_id = ANY($4))) AS user_count")
+ {member_count} AS user_count")
 }
 
 /// GET /api/roles — 分页 + keyword/tenantId/organizationId; 非平台根组织仅看当前组织及下级组织角色。
@@ -162,7 +159,7 @@ async fn lock_role(
     id: Uuid,
 ) -> Result<RoleSnapshot, AppError> {
     // Serialize replacements on the same role without conflicting with the
-    // KEY SHARE locks acquired by user_roles foreign-key inserts.
+    // KEY SHARE locks acquired by member-role foreign-key inserts.
     sqlx::query_as(
         "SELECT id, name, COALESCE(code,'') AS code, status, built_in, \
          COALESCE(description,'') AS description \
@@ -243,6 +240,11 @@ async fn create(
     state.ensure_org_scope(&user, org_id, "组织").await?;
     let scoped_orgs = state.scoped_org_ids(&user).await?;
     let mut tx = state.pool.begin().await?;
+    if state.config.membership_relations_enabled {
+        sqlx::query("SELECT lock_member_relation_writes()")
+            .execute(&mut *tx)
+            .await?;
+    }
     lock_actor(&mut tx, &user).await?;
     revalidate_actor(&mut tx, &user, scoped_orgs.as_deref()).await?;
     let row: RoleListRow = sqlx::query_as(
@@ -315,14 +317,18 @@ async fn update(
     }
     let scoped_orgs = state.scoped_org_ids(&user).await?;
     let mut tx = state.pool.begin().await?;
+    if state.config.membership_relations_enabled {
+        sqlx::query("SELECT lock_member_relation_writes()")
+            .execute(&mut *tx)
+            .await?;
+    }
     lock_actor(&mut tx, &user).await?;
     let before = lock_role(&mut tx, id).await?;
     revalidate_actor(&mut tx, &user, scoped_orgs.as_deref()).await?;
     if before.managed() {
         return Err(AppError::conflict("默认管理员角色由系统维护，不允许修改"));
     }
-    let employee_support =
-        super::users::role_employee_support_sql("ur.user_id", "ur.organization_id", "$5");
+    let member_count = super::users::active_role_member_count_sql("roles.id", "$5");
     let row: RoleListRow = sqlx::query_as(&format!(
         "UPDATE roles SET name = COALESCE($2, name), code = COALESCE($3, code), \
          description = COALESCE($4, description), updated_at = now() WHERE id = $1 \
@@ -330,8 +336,7 @@ async fn update(
          organization_id, (SELECT name FROM organizations WHERE id = roles.organization_id) AS organization_name, \
          tenant_id, status, built_in, created_at, \
          (SELECT count(*) FROM role_menus rm WHERE rm.role_id = roles.id) AS menu_count, \
-         (SELECT count(*) FROM user_roles ur WHERE ur.role_id = roles.id AND ur.organization_id=roles.organization_id \
-         AND {employee_support} AND ($5::uuid[] IS NULL OR ur.organization_id=ANY($5))) AS user_count"
+          {member_count} AS user_count"
     ))
     .bind(id)
     .bind(&body.name)
@@ -392,6 +397,11 @@ async fn delete(
     ensure_role_in_scope(&state, &user, (org_id, tenant_id, name)).await?;
     let scoped_orgs = state.scoped_org_ids(&user).await?;
     let mut tx = state.pool.begin().await?;
+    if state.config.membership_relations_enabled {
+        sqlx::query("SELECT lock_member_relation_writes()")
+            .execute(&mut *tx)
+            .await?;
+    }
     lock_actor(&mut tx, &user).await?;
     let before = lock_role(&mut tx, id).await?;
     revalidate_actor(&mut tx, &user, scoped_orgs.as_deref()).await?;
@@ -403,10 +413,10 @@ async fn delete(
         .bind(id)
         .execute(&mut *tx)
         .await?;
-    let (menu_count, user_count): (i64, i64) = sqlx::query_as(
-        "SELECT (SELECT count(*) FROM role_menus WHERE role_id=$1), \
-         (SELECT count(*) FROM user_roles WHERE role_id=$1)",
-    )
+    let member_count = super::users::active_role_member_count_sql("$1", "NULL::uuid[]");
+    let (menu_count, user_count): (i64, i64) = sqlx::query_as(&format!(
+        "SELECT (SELECT count(*) FROM role_menus WHERE role_id=$1), {member_count}"
+    ))
     .bind(id)
     .fetch_one(&mut *tx)
     .await?;
@@ -456,6 +466,11 @@ async fn get_menu_options(
     let org = loaded.0;
     ensure_role_in_scope(&state, &user, loaded).await?;
     let mut tx = state.pool.begin().await?;
+    if state.config.membership_relations_enabled {
+        sqlx::query("SELECT lock_member_relation_writes()")
+            .execute(&mut *tx)
+            .await?;
+    }
     let options =
         crate::grant_policy::organization_options_in_tx(&mut tx, &user, org, true).await?;
     tx.commit().await?;
@@ -521,6 +536,11 @@ async fn put_menus(
     }
     let scoped_orgs = state.scoped_org_ids(&user).await?;
     let mut tx = state.pool.begin().await?;
+    if state.config.membership_relations_enabled {
+        sqlx::query("SELECT lock_member_relation_writes()")
+            .execute(&mut *tx)
+            .await?;
+    }
     crate::grant_policy::lock_tenant_in_tx(&mut tx, tenant_id).await?;
     lock_actor(&mut tx, &user).await?;
     let role = lock_role(&mut tx, id).await?;
@@ -599,213 +619,6 @@ async fn put_menus(
         .await?;
     }
     revalidate_actor(&mut tx, &user, scoped_orgs.as_deref()).await?;
-    tx.commit().await?;
-    state.invalidate_perm_cache();
-    Ok(Json(json!({"ok": true})))
-}
-
-/// GET /api/roles/{id}/users
-async fn get_users(
-    State(state): State<AppState>,
-    user: CurrentUser,
-    Path(id): Path<String>,
-) -> Result<Json<Value>, AppError> {
-    require_role_read(&state, &user).await?;
-    let id: Uuid = id
-        .parse_uuid7()
-        .map_err(|_| AppError::bad_request("ID 格式错误"))?;
-    let loaded = load_role_org(&state.pool, id).await?;
-    let org_id = loaded.0;
-    ensure_role_in_scope(&state, &user, loaded).await?;
-    let employee_support =
-        super::users::role_employee_support_sql("ur.user_id", "ur.organization_id", "$2");
-    let rows: Vec<(Uuid, String, String)> = sqlx::query_as(&format!(
-        "SELECT u.id, u.username, COALESCE(u.real_name,'') FROM user_roles ur \
-         JOIN users u ON u.id = ur.user_id WHERE ur.role_id = $1 AND ur.organization_id=$3 \
-         AND {employee_support} AND ($2::uuid[] IS NULL OR ur.organization_id = ANY($2)) ORDER BY u.created_at",
-    ))
-    .bind(id)
-    .bind(state.scoped_org_ids(&user).await?)
-    .bind(org_id)
-    .fetch_all(&state.pool)
-    .await?;
-    let items: Vec<Value> = rows
-        .into_iter()
-        .map(|(user_id, username, real_name)| {
-            json!({"userId": user_id, "username": username, "realName": real_name})
-        })
-        .collect();
-    Ok(Json(Value::Array(items)))
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct RoleUsersBody {
-    #[serde(default)]
-    user_ids: Vec<String>,
-}
-
-/// PUT /api/roles/{id}/users
-async fn put_users(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    user: CurrentUser,
-    Path(id): Path<String>,
-    ApiJson(body): ApiJson<RoleUsersBody>,
-) -> Result<Json<Value>, AppError> {
-    RequirePermission("system:role:assign")
-        .check(&state, &user)
-        .await?;
-    let id: Uuid = id
-        .parse_uuid7()
-        .map_err(|_| AppError::bad_request("ID 格式错误"))?;
-    let (org_id, tenant_id, role_name) = load_role_org(&state.pool, id).await?;
-    ensure_role_in_scope(&state, &user, (org_id, tenant_id, role_name.clone())).await?;
-    let user_ids: Vec<Uuid> = body
-        .user_ids
-        .iter()
-        .map(|u| crate::util::uuid7::parse_uuid(u))
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|_| AppError::bad_request("userId 格式错误"))?;
-    let mut unique: Vec<Uuid> = Vec::new();
-    let mut seen = std::collections::HashSet::new();
-    for u in user_ids {
-        if seen.insert(u) {
-            unique.push(u);
-        }
-    }
-    let scoped_orgs = state.scoped_org_ids(&user).await?;
-    let mut tx = state.pool.begin().await?;
-    let mut account_locks = unique.clone();
-    account_locks.push(user.user_id);
-    account_locks.sort_unstable();
-    account_locks.dedup();
-    sqlx::query("SELECT id FROM users WHERE id = ANY($1) ORDER BY id FOR NO KEY UPDATE")
-        .bind(&account_locks)
-        .execute(&mut *tx)
-        .await?;
-    super::users::require_scope_unchanged_in_tx(&mut tx, &user, scoped_orgs.as_deref()).await?;
-    super::users::require_employee_permission_in_tx(&mut tx, &user, "system:role:assign").await?;
-    if !unique.is_empty() {
-        let n: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM users u WHERE u.id = ANY($1) AND u.status='ENABLED' \
-             AND EXISTS(SELECT 1 FROM memberships m JOIN organizations o ON o.id=m.organization_id \
-                 JOIN tenants t ON t.id=o.tenant_id WHERE m.user_id=u.id \
-                 AND m.member_type='EMPLOYEE' AND m.status='ENABLED' \
-                 AND t.status='ENABLED' AND (t.expires_at IS NULL OR t.expires_at>clock_timestamp()) \
-                 AND org_chain_active(o.id) \
-                 AND (org_chain_expires_at(o.id) IS NULL OR org_chain_expires_at(o.id)>clock_timestamp()) \
-                 AND ($2::uuid[] IS NULL OR m.organization_id=ANY($2)))",
-        )
-        .bind(&unique)
-        .bind(&scoped_orgs)
-        .fetch_one(&mut *tx)
-        .await?;
-        if n != unique.len() as i64 {
-            return Err(AppError::not_found("用户不存在"));
-        }
-    }
-    let role = lock_role(&mut tx, id).await?;
-    super::users::require_scope_unchanged_in_tx(&mut tx, &user, scoped_orgs.as_deref()).await?;
-    super::users::require_employee_permission_in_tx(&mut tx, &user, "system:role:assign").await?;
-    for uid in &unique {
-        super::users::ensure_role_membership_in_tx(&mut tx, *uid, org_id).await?;
-    }
-    let employee_support =
-        super::users::role_employee_support_sql("ur.user_id", "ur.organization_id", "$2");
-    let before_bindings: Vec<(Uuid, Uuid)> = sqlx::query_as(&format!(
-        "SELECT ur.user_id, ur.organization_id FROM user_roles ur WHERE ur.role_id=$1 AND ur.organization_id=$3 \
-         AND {employee_support} AND ($2::uuid[] IS NULL OR ur.organization_id = ANY($2)) \
-         ORDER BY ur.user_id, ur.organization_id",
-    ))
-    .bind(id)
-    .bind(&scoped_orgs)
-    .bind(org_id)
-    .fetch_all(&mut *tx)
-    .await?;
-    let added_users: Vec<Uuid> = unique
-        .iter()
-        .copied()
-        .filter(|uid| !before_bindings.iter().any(|(existing, _)| existing == uid))
-        .collect();
-    for target in &added_users {
-        crate::membership_lifecycle::access::require_role_assignment_in_tx(
-            &mut tx,
-            &user,
-            *target,
-            &[id],
-        )
-        .await?;
-    }
-    sqlx::query(&format!(
-        "DELETE FROM user_roles ur WHERE ur.role_id = $1 AND ur.organization_id=$3 \
-        AND {employee_support} AND ($2::uuid[] IS NULL OR ur.organization_id = ANY($2))",
-    ))
-    .bind(id)
-    .bind(&scoped_orgs)
-    .bind(org_id)
-    .execute(&mut *tx)
-    .await?;
-    for uid in &unique {
-        sqlx::query(
-            "INSERT INTO user_roles (user_id, role_id, organization_id) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING",
-        )
-        .bind(uid)
-        .bind(id)
-        .bind(org_id)
-        .execute(&mut *tx)
-        .await?;
-    }
-    let after_bindings: Vec<(Uuid, Uuid)> = sqlx::query_as(&format!(
-        "SELECT ur.user_id, ur.organization_id FROM user_roles ur WHERE ur.role_id=$1 AND ur.organization_id=$3 \
-         AND {employee_support} AND ($2::uuid[] IS NULL OR ur.organization_id = ANY($2)) \
-         ORDER BY ur.user_id, ur.organization_id",
-    ))
-    .bind(id)
-    .bind(&scoped_orgs)
-    .bind(org_id)
-    .fetch_all(&mut *tx)
-    .await?;
-    let ip = audit::client_ip(&headers);
-    let ua = audit::ua_of(&headers);
-    if before_bindings != after_bindings {
-        let detail = audit::change_detail(
-            "role_users",
-            id,
-            json!({"id": id, "name": role.name, "userCount": before_bindings.len(),
-                   "userBindingsSha256": ids_digest(before_bindings.iter().flat_map(|(uid, org)| [*uid, *org]))}),
-            json!({"id": id, "name": role.name, "userCount": after_bindings.len(),
-                   "userBindingsSha256": ids_digest(after_bindings.iter().flat_map(|(uid, org)| [*uid, *org]))}),
-        );
-        audit::write_in_tx(
-            &mut tx,
-            audit::AuditInfo {
-                user_id: Some(user.user_id),
-                username: &user.username,
-                tenant_id: Some(tenant_id),
-                organization_id: Some(org_id),
-                action: "UPDATE_ROLE",
-                detail: &detail,
-                ip: &ip,
-                user_agent: &ua,
-            },
-        )
-        .await?;
-    }
-    for uid in &unique {
-        super::users::ensure_role_membership_in_tx(&mut tx, *uid, org_id).await?;
-    }
-    super::users::require_scope_unchanged_in_tx(&mut tx, &user, scoped_orgs.as_deref()).await?;
-    super::users::require_employee_permission_in_tx(&mut tx, &user, "system:role:assign").await?;
-    for target in &added_users {
-        crate::membership_lifecycle::access::require_role_assignment_in_tx(
-            &mut tx,
-            &user,
-            *target,
-            &[id],
-        )
-        .await?;
-    }
     tx.commit().await?;
     state.invalidate_perm_cache();
     Ok(Json(json!({"ok": true})))

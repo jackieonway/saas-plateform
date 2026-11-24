@@ -205,9 +205,11 @@ const MEMBERS: &str = "SELECT m.id AS membership_id,m.user_id,m.organization_id,
     o.name AS organization_name,COALESCE(org_path(o.id),'') AS organization_path, \
     o.parent_id IS NULL AS org_is_root,org_chain_expires_at(o.id) AS org_expires, \
     t.id AS tenant_id,t.name AS tenant_name,t.code AS tenant_code,t.is_platform AS tenant_is_platform, \
-    t.expires_at AS tenant_expires,m.department_id,d.name AS department_name \
+    t.expires_at AS tenant_expires, \
+    (SELECT md.department_id FROM membership_departments md WHERE md.membership_id=m.id AND md.organization_id=m.organization_id AND md.status='ENABLED' AND md.is_primary AND md.valid_from<=statement_timestamp() AND (md.valid_until IS NULL OR md.valid_until>statement_timestamp()) ORDER BY md.valid_from DESC,md.id LIMIT 1) AS department_id, \
+    (SELECT d.name FROM membership_departments md JOIN departments d ON d.id=md.department_id AND d.organization_id=md.organization_id WHERE md.membership_id=m.id AND md.organization_id=m.organization_id AND md.status='ENABLED' AND md.is_primary AND md.valid_from<=statement_timestamp() AND (md.valid_until IS NULL OR md.valid_until>statement_timestamp()) ORDER BY md.valid_from DESC,md.id LIMIT 1) AS department_name \
     FROM memberships m JOIN organizations o ON o.id=m.organization_id \
-    JOIN tenants t ON t.id=o.tenant_id LEFT JOIN departments d ON d.id=m.department_id \
+    JOIN tenants t ON t.id=o.tenant_id \
     WHERE m.user_id=$1 AND m.member_type='EMPLOYEE' AND m.status='ENABLED' \
     AND t.status='ENABLED' AND (t.expires_at IS NULL OR t.expires_at>clock_timestamp()) \
     AND org_chain_active(o.id) \

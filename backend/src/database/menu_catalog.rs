@@ -4,6 +4,8 @@ use sqlx::{postgres::PgPoolOptions, PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
 const RETIRED_PERMISSIONS: &[&str] = &[
+    "system:data-grant:read",
+    "system:data-grant:write",
     "system:deployment:read",
     "system:deployment:write",
     "system:distribution:read",
@@ -88,6 +90,8 @@ async fn sync_entry(
 /// 维护或账号安全能力；管理员在授权页面按需要委派。所有写入在一个事务中完成。
 pub async fn synchronize_system_menus(pool: &PgPool) -> Result<MenuCatalogResult> {
     let mut tx = pool.begin().await?;
+    sqlx::query("UPDATE application_permissions SET status='DISABLED' WHERE code=ANY($1) AND application_id IN (SELECT id FROM applications WHERE code='system')")
+        .bind(RETIRED_PERMISSIONS).execute(&mut *tx).await?;
     sqlx::query("SET LOCAL search_path = public, pg_temp")
         .execute(&mut *tx)
         .await?;
@@ -190,6 +194,26 @@ pub async fn synchronize_system_menus(pool: &PgPool) -> Result<MenuCatalogResult
         &mut result,
     )
     .await?;
+    // Preserve grants on the candidate read button when it becomes a route.
+    sqlx::query("UPDATE menus SET type='MENU',path='/system/data-policies',parent_id=$2,visible=true WHERE application_id=$1 AND type='BUTTON' AND permission='system:data-policy:read' AND NOT EXISTS(SELECT 1 FROM menus WHERE application_id=$1 AND path='/system/data-policies')")
+        .bind(app).bind(organization_directory).execute(&mut *tx).await?;
+    ids.push(
+        sync_entry(
+            &mut tx,
+            app,
+            Some(organization_directory),
+            Entry {
+                kind: "MENU",
+                title: "数据权限",
+                path: "/system/data-policies",
+                icon: "ShieldCheck",
+                permission: "system:data-policy:read",
+                sort: 6,
+            },
+            &mut result,
+        )
+        .await?,
+    );
     ids.extend([organization_directory, position_menu]);
     for (path, title, icon, permission, sort, buttons) in [
         (
@@ -201,8 +225,15 @@ pub async fn synchronize_system_menus(pool: &PgPool) -> Result<MenuCatalogResult
             &[
                 ("维护员工成员", "system:user:write"),
                 ("分配员工角色", "system:role:assign"),
+                ("维护岗位任职", "system:position:assign"),
+                ("维护公共策略", "system:data-policy:write"),
+                ("发布公共策略", "system:data-policy:publish"),
+                ("关联岗位策略", "system:position:data-policy"),
+                ("读取个人收缩", "system:member-customization:read"),
+                ("维护个人收缩", "system:member-customization:write"),
                 ("管理全局账号", "system:account:write"),
                 ("重置账号密码", "system:account:reset-password"),
+                ("读取有效授权", "system:effective-authorization:read"),
             ][..],
         ),
         (
@@ -266,6 +297,7 @@ pub async fn synchronize_system_menus(pool: &PgPool) -> Result<MenuCatalogResult
     ] {
         result.added_grants += sqlx::query(query).bind(owner).bind(&ancestors).execute(&mut *tx).await?.rows_affected();
     }
+    super::permissions::initialize_in_tx(&mut tx).await?;
     tx.commit().await?;
     Ok(result)
 }

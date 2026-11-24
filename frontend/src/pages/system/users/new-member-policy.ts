@@ -3,7 +3,7 @@ import { isUuidV7 } from "@/lib/uuid"
 
 export type NewMemberAccount = { username: string; password: string; realName: string; phone: string; email: string }
 
-export function newMemberPayload(account: NewMemberAccount, organizationId: string, memberType: "EMPLOYEE" | "CUSTOMER", position: string, reason: string): UserPayload {
+export function newMemberPayload(account: NewMemberAccount, organizationId: string, memberType: "EMPLOYEE" | "CUSTOMER", reason: string): UserPayload {
   const phone = account.phone.replace(/[\s()-]/g, "")
   if (!phone) throw new Error("电话必填")
   if (account.phone.length > 30 || !/^\+?\d+$/.test(phone)) throw new Error("电话号码格式不正确")
@@ -13,6 +13,6 @@ export function newMemberPayload(account: NewMemberAccount, organizationId: stri
   return {
     username: account.username.trim(), password: account.password, realName: account.realName.trim(),
     phone: account.phone.trim(), email, gender: "UNKNOWN",
-    membership: { organizationId, memberType, position: memberType === "EMPLOYEE" ? position.trim() : "", reason: reason.trim() || `新建${memberType === "EMPLOYEE" ? "员工" : "客户"}` },
+    membership: { organizationId, memberType, reason: reason.trim() || `新建${memberType === "EMPLOYEE" ? "员工" : "客户"}` },
   }
 }

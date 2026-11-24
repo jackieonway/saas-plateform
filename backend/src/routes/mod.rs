@@ -1,4 +1,5 @@
 mod admission_policy;
+pub(crate) use users::require_scope_unchanged_in_tx;
 #[cfg(test)]
 mod admission_policy_tests;
 mod app_authorize;
@@ -12,7 +13,6 @@ pub mod applications;
 pub mod audit;
 pub mod auth;
 mod contact;
-mod data_grants;
 pub mod departments;
 pub mod external;
 pub mod maps;
@@ -21,6 +21,8 @@ pub mod monitor;
 pub mod notifications;
 mod onboarding;
 pub mod organizations;
+#[cfg(test)]
+mod permission_source_tests;
 mod platform_settings;
 pub mod positions;
 pub mod regions;
@@ -75,7 +77,7 @@ pub fn api_router_for_deployment(identity_remote: bool) -> Router<AppState> {
         .merge(app_context::routes())
         .merge(app_members::routes())
         .merge(app_organizations::routes())
-        .merge(data_grants::routes())
+        .merge(crate::data_policies::routes())
         .merge(menus::routes())
         .merge(maps::routes())
         .merge(organizations::routes())
@@ -83,6 +85,7 @@ pub fn api_router_for_deployment(identity_remote: bool) -> Router<AppState> {
         .merge(positions::routes())
         .merge(users::routes())
         .merge(crate::membership_lifecycle::routes())
+        .merge(crate::membership_relation_management::routes())
         .merge(roles::routes())
         .merge(regions::routes())
         .merge(search::routes())
@@ -92,6 +95,61 @@ pub fn api_router_for_deployment(identity_remote: bool) -> Router<AppState> {
         .merge(platform_settings::routes())
         .merge(monitor::routes())
         .merge(audit::routes())
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn retired_relationship_and_data_grant_routes_are_absent() {
+    use axum::{body::Body, http::Request};
+    use tower::ServiceExt;
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .connect_lazy("postgresql://unused@127.0.0.1:1/unused")
+        .unwrap();
+    let config = crate::config::Config::from_values(&HashMap::new()).unwrap();
+    let app = api_router().with_state(AppState::new(pool, std::sync::Arc::new(config)));
+    for (method, path) in [
+        ("GET", "/api/data-grants"),
+        ("PATCH", "/api/data-grants"),
+        ("GET", "/api/data-grants/options"),
+        ("POST", "/api/data-grants/preview"),
+        (
+            "GET",
+            "/api/roles/019a0000-0000-7000-8000-000000000001/users",
+        ),
+        (
+            "PUT",
+            "/api/roles/019a0000-0000-7000-8000-000000000001/users",
+        ),
+        (
+            "GET",
+            "/api/users/019a0000-0000-7000-8000-000000000001/roles",
+        ),
+        (
+            "PUT",
+            "/api/users/019a0000-0000-7000-8000-000000000001/roles",
+        ),
+        (
+            "GET",
+            "/api/users/019a0000-0000-7000-8000-000000000001/memberships",
+        ),
+        (
+            "PUT",
+            "/api/users/019a0000-0000-7000-8000-000000000001/memberships",
+        ),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(method)
+                    .uri(path)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND, "{method} {path}");
+    }
 }
 
 /// 分页参数 (page ≥ 1, 1 ≤ size ≤ 200) → (page, size, offset)

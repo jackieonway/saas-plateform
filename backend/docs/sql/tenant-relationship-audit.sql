@@ -78,13 +78,18 @@ issues AS (
     WHERE r.tenant_id <> o.tenant_id
 
     UNION ALL
-    SELECT 'USER_ROLE_CONTEXT_MISMATCH',
-           concat(ur.user_id, '/', ur.role_id),
+    SELECT 'MEMBER_ROLE_CONTEXT_MISMATCH', mr.id::text,
            jsonb_build_object('roleOrganizationId', r.organization_id,
-                              'assignmentOrganizationId', ur.organization_id)
-    FROM user_roles ur
-    JOIN roles r ON r.id = ur.role_id
-    WHERE ur.organization_id <> r.organization_id
+                              'assignmentOrganizationId', mr.organization_id,
+                              'membershipOrganizationId', m.organization_id)
+    FROM membership_roles mr
+    JOIN roles r ON r.id = mr.role_id
+    JOIN memberships m ON m.id = mr.membership_id
+    WHERE mr.organization_id <> m.organization_id
+       OR NOT EXISTS (WITH RECURSIVE ancestors AS (
+             SELECT id,parent_id FROM organizations WHERE id=mr.organization_id
+             UNION ALL SELECT o.id,o.parent_id FROM organizations o JOIN ancestors a ON o.id=a.parent_id
+           ) SELECT 1 FROM ancestors WHERE id=r.organization_id)
 
     UNION ALL
     SELECT 'ORG_APP_WITHOUT_TENANT_GRANT',

@@ -88,7 +88,7 @@ cargo test --locked --bin saas-platform-backend release_tests::url_entries:: -- 
 
 ## 覆盖限制与维护
 
-当前 CI 不安装真实浏览器，不执行 Playwright 完整入口或跨仓库七应用产物验收；执行方式见[浏览器检查](../frontend/tests/browser/README.md)。Nginx 测试中有依赖本机运行条件的真实进程专项，出现 SKIP 时应保留该状态。Docker 构建不代表镜像运行、TLS、网关路由、外部上游、数据库迁移或正式发布已验收。
+当前CI不安装真实浏览器，也不执行本平台权限的Chrome专项；本地真实后端与普通员工交互入口见[隔离集成验证](../backend/docs/permission-integration-validation.md)。不能将历史已删除的浏览器测试目录视为当前可执行入口。Nginx 测试中有依赖本机运行条件的真实进程专项，出现 SKIP 时应保留该状态。Docker 构建不代表镜像运行、TLS、网关路由、外部上游、数据库迁移或正式发布已验收。
 
 `retired-paths.json` 和 `scripts/cleanup-retired.ps1` 是限定退役路径的历史维护清单，不参与构建。脚本默认预览，`-Apply` 才删除；清单含历史项目名和跨仓库布局，维护时必须先核对解析后的绝对根目录与当前 checkout，不能把旧清单直接当作本次文档清理指令。
 

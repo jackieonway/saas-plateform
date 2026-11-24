@@ -1,5 +1,5 @@
 import { api } from "@/lib/api"
-import type { UserPayload, UserRoleItem } from "./types"
+import type { UserPayload } from "./types"
 
 export const usersApi = {
   list: (params: {
@@ -38,12 +38,5 @@ export const usersApi = {
   resetPassword: (id: string, newPassword: string) =>
     api.post(`/api/users/${id}/reset-password`, { newPassword }),
 
-  memberships: (id: string) => api.get<unknown>(`/api/users/${id}/memberships`),
-  saveMemberships: (
-    id: string,
-    items: { organizationId: string; departmentId: string | null; position: string }[]
-  ) => api.put(`/api/users/${id}/memberships`, { items }),
 
-  roles: (id: string) => api.get<unknown>(`/api/users/${id}/roles`),
-  saveRoles: (id: string, items: UserRoleItem[]) => api.put(`/api/users/${id}/roles`, { items }),
 }

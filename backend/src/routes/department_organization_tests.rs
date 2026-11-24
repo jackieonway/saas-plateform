@@ -227,17 +227,19 @@ async fn department_organization_choices() -> Result<()> {
     let pool = &database.pool;
     let result = async {
         let tenant: Uuid = sqlx::query_scalar(
-            "INSERT INTO tenants(name,code,id) VALUES('部门组织测试','department-tenant',$1) RETURNING id",
+            "INSERT INTO tenants(name,code,status,id) VALUES('部门组织测试','department-tenant','DISABLED',$1) RETURNING id",
         ).bind(crate::util::uuid7::new_uuid()).fetch_one(pool).await?;
         let other_tenant: Uuid = sqlx::query_scalar(
-            "INSERT INTO tenants(name,code,id) VALUES('其他租户','other-tenant',$1) RETURNING id",
+            "INSERT INTO tenants(name,code,status,id) VALUES('其他租户','other-tenant','DISABLED',$1) RETURNING id",
         ).bind(crate::util::uuid7::new_uuid()).fetch_one(pool).await?;
         let root = organization(pool, tenant, None, "ancestor").await?;
+        sqlx::query("UPDATE tenants SET status='ENABLED' WHERE id=$1").bind(tenant).execute(pool).await?;
         let current = organization(pool, tenant, Some(root), "current").await?;
         let child = organization(pool, tenant, Some(current), "child").await?;
         let leaf = organization(pool, tenant, Some(child), "leaf").await?;
         let sibling = organization(pool, tenant, Some(root), "sibling").await?;
         let foreign = organization(pool, other_tenant, None, "foreign").await?;
+        sqlx::query("UPDATE tenants SET status='ENABLED' WHERE id=$1").bind(other_tenant).execute(pool).await?;
         let manager = user(pool, "department-only-manager", current, false).await?;
         let denied = user(pool, "no-department-permission", current, false).await?;
         let super_admin = user(pool, "super-admin", current, true).await?;
@@ -263,7 +265,13 @@ async fn department_organization_choices() -> Result<()> {
             .bind(tenant).bind(menu).execute(pool).await?;
         sqlx::query("INSERT INTO tenant_menus(tenant_id,menu_id) VALUES($1,$2)")
             .bind(tenant).bind(org_menu).execute(pool).await?;
-        for org in [root, current, child, leaf] {
+        sqlx::query("INSERT INTO tenant_applications(tenant_id,application_id) VALUES($1,$2)")
+            .bind(other_tenant).bind(app_id).execute(pool).await?;
+        sqlx::query("INSERT INTO tenant_menus(tenant_id,menu_id) VALUES($1,$2)")
+            .bind(other_tenant).bind(menu).execute(pool).await?;
+        sqlx::query("INSERT INTO tenant_menus(tenant_id,menu_id) VALUES($1,$2)")
+            .bind(other_tenant).bind(org_menu).execute(pool).await?;
+        for org in [root, current, child, leaf, foreign] {
             sqlx::query("INSERT INTO organization_applications(organization_id,application_id) VALUES($1,$2)")
                 .bind(org).bind(app_id).execute(pool).await?;
             sqlx::query("INSERT INTO organization_menus(organization_id,menu_id) VALUES($1,$2)")
@@ -273,8 +281,19 @@ async fn department_organization_choices() -> Result<()> {
         }
         sqlx::query("INSERT INTO role_menus(role_id,menu_id) VALUES($1,$2)")
             .bind(role).bind(menu).execute(pool).await?;
-        sqlx::query("INSERT INTO user_roles(user_id,role_id,organization_id) VALUES($1,$2,$3)")
-            .bind(manager).bind(role).bind(current).execute(pool).await?;
+        sqlx::query("INSERT INTO membership_roles(id,membership_id,organization_id,tenant_id,role_id,valid_from) SELECT $1,id,organization_id,$2,$3,now()-interval '1 minute' FROM memberships WHERE user_id=$4 AND organization_id=$5 AND member_type='EMPLOYEE'")
+            .bind(crate::util::uuid7::new_uuid()).bind(tenant).bind(role).bind(manager).bind(current).execute(pool).await?;
+        let organization_role: Uuid = sqlx::query_scalar("INSERT INTO roles(tenant_id,organization_id,name,id) VALUES($1,$2,'组织管理员',$3) RETURNING id")
+            .bind(tenant).bind(current).bind(crate::util::uuid7::new_uuid()).fetch_one(pool).await?;
+        sqlx::query("INSERT INTO role_menus(role_id,menu_id) VALUES($1,$2)")
+            .bind(organization_role).bind(org_menu).execute(pool).await?;
+        sqlx::query("INSERT INTO role_menus(role_id,menu_id) VALUES($1,$2)")
+            .bind(organization_role).bind(menu).execute(pool).await?;
+        sqlx::query("INSERT INTO membership_roles(id,membership_id,organization_id,tenant_id,role_id,valid_from) SELECT $1,id,organization_id,$2,$3,now()-interval '1 minute' FROM memberships WHERE user_id=$4 AND organization_id=$5 AND member_type='EMPLOYEE'")
+            .bind(crate::util::uuid7::new_uuid()).bind(tenant).bind(organization_role).bind(super_admin).bind(current).execute(pool).await?;
+        let mut permissions = pool.begin().await?;
+        crate::database::permissions::initialize_in_tx(&mut permissions).await?;
+        permissions.commit().await?;
         let config = Config::from_values(&HashMap::from([
             ("APPLICATION_ENVIRONMENT".into(), "development".into()),
             ("DATABASE_URL".into(), "postgres://unused/department-organization-test".into()),
@@ -307,7 +326,7 @@ async fn department_organization_choices() -> Result<()> {
         ensure!(choices[0].get("userCount").is_none() && choices[0].get("address").is_none(), "selector exposed organization management details");
         let super_choices = get(&app, &super_token,
             &format!("/api/departments/organizations?tenantId={other_tenant}&organizationId={foreign}"), StatusCode::OK).await?;
-        ensure!(super_choices == choices, "super administrator or client parameters expanded the selector scope");
+        ensure!(super_choices == choices, "client parameters expanded the selector scope");
         let current_user = crate::extractors::CurrentUser {
             user_id: super_admin, username: "super-admin".into(), real_name: String::new(),
             is_super_admin: true, tenant_id: tenant, org_id: current, session_id: signed_session_id(&super_token)?,
@@ -354,6 +373,14 @@ async fn department_organization_choices() -> Result<()> {
             sqlx::query("INSERT INTO organization_menus(organization_id,menu_id) VALUES($1,$2) ON CONFLICT DO NOTHING")
                 .bind(root).bind(granted).execute(pool).await?;
         }
+        let root_role: Uuid = sqlx::query_scalar("INSERT INTO roles(tenant_id,organization_id,name,id) VALUES($1,$2,'平台组织管理员',$3) RETURNING id")
+            .bind(tenant).bind(root).bind(crate::util::uuid7::new_uuid()).fetch_one(pool).await?;
+        for granted in [menu,org_menu] {
+            sqlx::query("INSERT INTO role_menus(role_id,menu_id) VALUES($1,$2)")
+                .bind(root_role).bind(granted).execute(pool).await?;
+        }
+        sqlx::query("INSERT INTO membership_roles(id,membership_id,organization_id,tenant_id,role_id,valid_from) SELECT $1,id,organization_id,$2,$3,now()-interval '1 minute' FROM memberships WHERE user_id=$4 AND organization_id=$5 AND member_type='EMPLOYEE'")
+            .bind(crate::util::uuid7::new_uuid()).bind(tenant).bind(root_role).bind(super_admin).bind(root).execute(pool).await?;
         let root_token = session(pool, super_admin, tenant, root).await?;
         // Scope helpers now revalidate the concrete session. A root context
         // needs a newly issued root-bound session, not the child's session ID.
@@ -367,42 +394,10 @@ async fn department_organization_choices() -> Result<()> {
             "platform root profile omitted global management context");
         get(&app, &root_token, &format!("/api/organizations/tree?tenantId={other_tenant}"), StatusCode::OK).await?;
         get(&app, &root_token, &format!("/api/departments/tree?organizationId={foreign}"), StatusCode::OK).await?;
-        for organization_id in [root,current] {
-            sqlx::query("INSERT INTO membership_data_grants(membership_id,application_id,resource_code,action_code,scope_type,id) \
-                         SELECT id,$3,'records','read','TENANT' ,$4 FROM memberships WHERE user_id=$1 AND organization_id=$2")
-                .bind(super_admin).bind(organization_id).bind(app_id).bind(crate::util::uuid7::new_uuid()).execute(pool).await?;
-        }
-        let issued_child = call(&app, &super_token, Method::POST, "/api/apps/session-token", Some(json!({"appCode":"system"})), StatusCode::CREATED).await?;
-        let issued_root = call(&app, &root_token, Method::POST, "/api/apps/session-token", Some(json!({"appCode":"system"})), StatusCode::CREATED).await?;
-        let child_app_token = issued_child["accessToken"].as_str().ok_or_else(||anyhow!("child app token missing"))?;
-        let root_app_token = issued_root["accessToken"].as_str().ok_or_else(||anyhow!("root app token missing"))?;
-        let child_app_context = get(&app, child_app_token, "/api/apps/system/context", StatusCode::OK).await?;
-        let child_hard_scope = child_app_context["organizationScopeIds"].as_array().ok_or_else(||anyhow!("child app hard scope missing"))?;
-        ensure!(child_hard_scope.len()==3 && [current,child,leaf].iter().all(|org|child_hard_scope.contains(&json!(org))),
-            "child app hard organization cap expanded outside the selected subtree");
-        ensure!(child_app_context["dataGrants"][0]["scope"]=="ORG_SUBTREE"
-            && child_app_context["dataGrants"][0]["organizationIds"]==child_app_context["organizationScopeIds"],
-            "TENANT app grant bypassed the selected platform child's cap");
-        let root_app_context = get(&app, root_app_token, "/api/apps/system/context", StatusCode::OK).await?;
-        ensure!(root_app_context["organizationScopeIds"].is_null() && root_app_context["dataGrants"][0]["scope"]=="TENANT",
-            "actual platform root app context lost explicit TENANT grant semantics");
-        sqlx::query("UPDATE membership_data_grants SET scope_type='SELF' WHERE membership_id IN (SELECT id FROM memberships WHERE user_id=$1 AND organization_id=$2)")
-            .bind(super_admin).bind(current).execute(pool).await?;
-        let self_context = get(&app, child_app_token, "/api/apps/system/context", StatusCode::OK).await?;
-        ensure!(self_context["dataGrants"][0]["scope"]=="SELF"
-            && self_context["dataGrants"][0]["organizationIds"]==self_context["organizationScopeIds"]
-            && self_context["contextVersion"]!=child_app_context["contextVersion"],
-            "SELF app grant omitted the hard organization cap or stale context version remained");
-        sqlx::query("UPDATE tenants SET is_platform=false WHERE id=$1").bind(tenant).execute(pool).await?;
-        let ordinary_root_app_context = get(&app, root_app_token, "/api/apps/system/context", StatusCode::OK).await?;
-        ensure!(ordinary_root_app_context["dataGrants"][0]["scope"]=="ORG_SUBTREE"
-            && ordinary_root_app_context["organizationScopeIds"].as_array().is_some_and(|ids|ids.len()==5
-                && [root,current,child,leaf,sibling].iter().all(|org|ids.contains(&json!(org))))
-            && ordinary_root_app_context["contextVersion"]!=root_app_context["contextVersion"],
-            "ordinary root app scope was unbounded or context version did not change");
-        sqlx::query("UPDATE tenants SET is_platform=true WHERE id=$1").bind(tenant).execute(pool).await?;
         let platform_choices = get(&app, &manager_token, "/api/departments/organizations", StatusCode::OK).await?;
         ensure!(platform_choices == choices, "platform context expanded the selector scope");
+        sqlx::query("INSERT INTO membership_roles(id,membership_id,organization_id,tenant_id,role_id,valid_from) SELECT $1,id,organization_id,$2,$3,now()-interval '1 minute' FROM memberships WHERE user_id=$4 AND organization_id=$5 AND member_type='EMPLOYEE'")
+            .bind(crate::util::uuid7::new_uuid()).bind(tenant).bind(role).bind(manager).bind(leaf).execute(pool).await?;
         let leaf_token = session(pool, manager, tenant, leaf).await?;
         let leaf_choices = get(&app, &leaf_token, "/api/departments/organizations", StatusCode::OK).await?;
         ensure!(leaf_choices.as_array().is_some_and(|nodes| nodes.len() == 1)
@@ -436,15 +431,17 @@ async fn department_member_assignment_directory_is_scoped_and_read_only() -> Res
     let database = Database::create().await?;
     let result = async {
         let pool = &database.pool;
-        let tenant: Uuid = sqlx::query_scalar("INSERT INTO tenants(name,code,id) VALUES('员工部门选择','member-department',$1) RETURNING id")
+        let tenant: Uuid = sqlx::query_scalar("INSERT INTO tenants(name,code,status,id) VALUES('员工部门选择','member-department','DISABLED',$1) RETURNING id")
             .bind(crate::util::uuid7::new_uuid()).fetch_one(pool).await?;
-        let foreign_tenant: Uuid = sqlx::query_scalar("INSERT INTO tenants(name,code,id) VALUES('外部租户','foreign-member-department',$1) RETURNING id")
+        let foreign_tenant: Uuid = sqlx::query_scalar("INSERT INTO tenants(name,code,status,id) VALUES('外部租户','foreign-member-department','DISABLED',$1) RETURNING id")
             .bind(crate::util::uuid7::new_uuid()).fetch_one(pool).await?;
         let root = organization(pool, tenant, None, "root").await?;
+        sqlx::query("UPDATE tenants SET status='ENABLED' WHERE id=$1").bind(tenant).execute(pool).await?;
         let current = organization(pool, tenant, Some(root), "current").await?;
         let child = organization(pool, tenant, Some(current), "child").await?;
         let sibling = organization(pool, tenant, Some(root), "sibling").await?;
         let foreign = organization(pool, foreign_tenant, None, "foreign").await?;
+        sqlx::query("UPDATE tenants SET status='ENABLED' WHERE id=$1").bind(foreign_tenant).execute(pool).await?;
         let manager = user(pool, "member-maintainer", current, false).await?;
         let denied = user(pool, "member-no-permission", current, false).await?;
         let app_id: Uuid = sqlx::query_scalar("INSERT INTO applications(name,code,id) VALUES('系统管理','system',$1) RETURNING id")
@@ -465,12 +462,15 @@ async fn department_member_assignment_directory_is_scoped_and_read_only() -> Res
             .bind(tenant).bind(current).bind(crate::util::uuid7::new_uuid()).fetch_one(pool).await?;
         sqlx::query("INSERT INTO role_menus(role_id,menu_id) VALUES($1,$2)")
             .bind(role).bind(menu).execute(pool).await?;
-        sqlx::query("INSERT INTO user_roles(user_id,role_id,organization_id) VALUES($1,$2,$3)")
-            .bind(manager).bind(role).bind(current).execute(pool).await?;
+        sqlx::query("INSERT INTO membership_roles(id,membership_id,organization_id,tenant_id,role_id,valid_from) SELECT $1,id,organization_id,$2,$3,now()-interval '1 minute' FROM memberships WHERE user_id=$4 AND organization_id=$5 AND member_type='EMPLOYEE'")
+            .bind(crate::util::uuid7::new_uuid()).bind(tenant).bind(role).bind(manager).bind(current).execute(pool).await?;
         let department: Uuid = sqlx::query_scalar("INSERT INTO departments(organization_id,name,code,description,id) VALUES($1,'可分配部门','assignable','仅管理者可见说明',$2) RETURNING id")
             .bind(child).bind(crate::util::uuid7::new_uuid()).fetch_one(pool).await?;
         let nested: Uuid = sqlx::query_scalar("INSERT INTO departments(organization_id,parent_id,name,id) VALUES($1,$2,'下级部门',$3) RETURNING id")
             .bind(child).bind(department).bind(crate::util::uuid7::new_uuid()).fetch_one(pool).await?;
+        let mut permissions = pool.begin().await?;
+        crate::database::permissions::initialize_in_tx(&mut permissions).await?;
+        permissions.commit().await?;
         let config = Config::from_values(&HashMap::from([
             ("APPLICATION_ENVIRONMENT".into(), "development".into()),
             ("DATABASE_URL".into(), "postgres://unused/member-department-test".into()),

@@ -59,14 +59,13 @@ pub(super) async fn create(
         )
         .await?;
         Some(
-            json!({"tenantId":tenant_id,"organizationId":input.organization_id,"membershipId":crate::util::uuid7::new_uuid(),"memberType":input.member_type.as_str(),"position":input.position.trim(),"reason":input.reason.trim()}),
+            json!({"tenantId":tenant_id,"organizationId":input.organization_id,"membershipId":crate::util::uuid7::new_uuid(),"memberType":input.member_type.as_str(),"reason":input.reason.trim()}),
         )
     } else {
         if scope.is_some() {
             let input = crate::membership_lifecycle::NewAccountMembership {
                 organization_id: actor.org_id,
                 member_type: crate::identity_policy::MemberType::Employee,
-                position: String::new(),
                 reason: "管理员创建员工账号".into(),
             };
             crate::membership_lifecycle::validate_new_account_membership(
@@ -74,7 +73,7 @@ pub(super) async fn create(
             )
             .await?;
             Some(
-                json!({"tenantId":actor.tenant_id,"organizationId":actor.org_id,"membershipId":crate::util::uuid7::new_uuid(),"memberType":"EMPLOYEE","position":"","reason":input.reason}),
+                json!({"tenantId":actor.tenant_id,"organizationId":actor.org_id,"membershipId":crate::util::uuid7::new_uuid(),"memberType":"EMPLOYEE","reason":input.reason}),
             )
         } else {
             None
@@ -170,12 +169,6 @@ pub(crate) async fn mutate(
     } else {
         json!([])
     };
-    let retire_roles: Value = if kind == "RETIRE" {
-        sqlx::query_scalar("SELECT COALESCE(jsonb_agg(jsonb_build_object('roleId',role_id,'organizationId',organization_id,'createdAt',created_at)),'[]'::jsonb) FROM user_roles WHERE user_id=$1")
-            .bind(target).fetch_one(&mut *tx).await?
-    } else {
-        json!([])
-    };
     let context = if personal {
         Some(CommandContext {
             user_id: actor.user_id,
@@ -195,7 +188,7 @@ pub(crate) async fn mutate(
         "REVOKE_ALL" => "KICK_SESSIONS",
         _ => "UPDATE_USER",
     };
-    commands::accept_in_tx(&mut tx,actor,headers,&command,json!({"kind":"USER_MUTATION","commandKind":kind,"action":action,"before":before,"targetTenants":tenants,"createMembership":null,"retireMemberships":retire_members,"retireRoles":retire_roles})).await?;
+    commands::accept_in_tx(&mut tx,actor,headers,&command,json!({"kind":"USER_MUTATION","commandKind":kind,"action":action,"before":before,"targetTenants":tenants,"createMembership":null,"retireMemberships":retire_members})).await?;
     tx.commit().await?;
     let receipt = commands::dispatch(state, &command).await?;
     commands::record_receipt(state, &receipt)
@@ -255,11 +248,6 @@ async fn finalize_as(
         .parse()
         .map_err(|_| AppError::Unavailable)?;
     if kind == "RETIRE" {
-        sqlx::query("DELETE FROM user_roles ur USING jsonb_to_recordset($2::jsonb) AS accepted(\"roleId\" uuid,\"organizationId\" uuid,\"createdAt\" timestamptz) WHERE ur.user_id=$1 AND ur.role_id=accepted.\"roleId\" AND ur.organization_id=accepted.\"organizationId\" AND ur.created_at=accepted.\"createdAt\"")
-            .bind(target)
-            .bind(&followup["retireRoles"])
-            .execute(&mut *tx)
-            .await?;
         sqlx::query("DELETE FROM memberships m USING jsonb_to_recordset($2::jsonb) AS accepted(id uuid,\"identityVersion\" bigint) WHERE m.user_id=$1 AND m.id=accepted.id AND m.identity_version=accepted.\"identityVersion\"")
             .bind(target)
             .bind(&followup["retireMemberships"])
@@ -292,12 +280,8 @@ async fn finalize_as(
             .get("memberType")
             .and_then(Value::as_str)
             .unwrap_or("EMPLOYEE");
-        let position = membership
-            .get("position")
-            .and_then(Value::as_str)
-            .unwrap_or("");
         {
-            let input: crate::membership_lifecycle::NewAccountMembership = serde_json::from_value(json!({"organizationId":organization_id,"memberType":member_type,"position":position,"reason":membership.get("reason").and_then(Value::as_str).unwrap_or("恢复既有员工创建")})).map_err(|_|AppError::Unavailable)?;
+            let input: crate::membership_lifecycle::NewAccountMembership = serde_json::from_value(json!({"organizationId":organization_id,"memberType":member_type,"reason":membership.get("reason").and_then(Value::as_str).unwrap_or("恢复既有员工创建")})).map_err(|_|AppError::Unavailable)?;
             let original_actor = CurrentUser {
                 user_id: actor,
                 username: followup["actorUsername"].as_str().unwrap_or("").into(),
@@ -322,9 +306,16 @@ async fn finalize_as(
                     .await?;
             crate::membership_lifecycle::validate_member_phone(&phone)?;
         }
-        crate::routes::positions::validate_assignment(&mut tx, organization_id, position, None)
-            .await?;
-        let inserted=sqlx::query("INSERT INTO memberships(id,user_id,organization_id,member_type,position) VALUES($1,$2,$3,$4,$5)").bind(membership_id).bind(target).bind(organization_id).bind(member_type).bind(position).execute(&mut *tx).await?.rows_affected();
+        let inserted = sqlx::query(
+            "INSERT INTO memberships(id,user_id,organization_id,member_type) VALUES($1,$2,$3,$4)",
+        )
+        .bind(membership_id)
+        .bind(target)
+        .bind(organization_id)
+        .bind(member_type)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
         if inserted != 1 {
             return Err(AppError::Unavailable);
         }
@@ -664,7 +655,7 @@ mod tests {
             .await?;
         }
         let before_version = after_version - 1;
-        let mut followup = json!({"kind":"USER_MUTATION","commandKind":kind,"action":"OWNED_PHASE12_FOLLOWUP","before":{"sessionVersion":before_version},"targetTenants":[tenant],"createMembership":null,"retireMemberships":[],"retireRoles":[],"actorUsername":"owned-phase12-account","ip":"192.0.2.12","userAgent":"owned-phase12-account-test"});
+        let mut followup = json!({"kind":"USER_MUTATION","commandKind":kind,"action":"OWNED_PHASE12_FOLLOWUP","before":{"sessionVersion":before_version},"targetTenants":[tenant],"createMembership":null,"retireMemberships":[],"actorUsername":"owned-phase12-account","ip":"192.0.2.12","userAgent":"owned-phase12-account-test"});
         for (key, value) in extra
             .as_object()
             .ok_or_else(|| anyhow!("expected safe followup object"))?
@@ -776,7 +767,7 @@ mod tests {
             let administrator_operation=intent(&db.pool,target,tenant,administrator_org,"CREATE",json!({})).await?;
             let mut remote_config=(*state.config).clone();
             remote_config.identity_remote_enabled=true;
-            sqlx::query("CREATE TRIGGER owned_phase12_skip_role_insert BEFORE INSERT ON user_roles FOR EACH ROW EXECUTE FUNCTION owned_phase12_skip_account_write()")
+            sqlx::query("CREATE TRIGGER owned_phase12_skip_role_insert BEFORE INSERT ON membership_roles FOR EACH ROW EXECUTE FUNCTION owned_phase12_skip_account_write()")
                 .execute(&db.pool).await?;
             let failed_role:Result<(),AppError>=async {
                 let mut tx=db.pool.begin().await?;
@@ -788,20 +779,20 @@ mod tests {
             ensure!(matches!(failed_role,Err(AppError::Unavailable)),"suppressed role assignment reported administrator initialization success");
             let administrator_status:String=sqlx::query_scalar("SELECT state FROM platform_account_command_intents WHERE id=$1")
                 .bind(administrator_operation).fetch_one(&db.pool).await?;
-            let administrator_empty:bool=sqlx::query_scalar("SELECT NOT EXISTS(SELECT 1 FROM memberships WHERE user_id=$1 AND organization_id=$2) AND NOT EXISTS(SELECT 1 FROM user_roles WHERE user_id=$1 AND role_id=$3 AND organization_id=$2)")
+            let administrator_empty:bool=sqlx::query_scalar("SELECT NOT EXISTS(SELECT 1 FROM memberships WHERE user_id=$1 AND organization_id=$2) AND NOT EXISTS(SELECT 1 FROM membership_roles mr JOIN memberships m ON m.id=mr.membership_id WHERE m.user_id=$1 AND mr.role_id=$3 AND mr.organization_id=$2)")
                 .bind(target).bind(administrator_org).bind(administrator_role).fetch_one(&db.pool).await?;
             ensure!(administrator_status=="UNKNOWN" && administrator_empty,"suppressed administrator followup did not roll back its member and completion");
-            sqlx::query("DROP TRIGGER owned_phase12_skip_role_insert ON user_roles").execute(&db.pool).await?;
+            sqlx::query("DROP TRIGGER owned_phase12_skip_role_insert ON membership_roles").execute(&db.pool).await?;
             let mut tx=db.pool.begin().await?;
             crate::routes::onboarding::attach_contact_administrator(&mut tx,&remote_config,tenant,administrator_org,"org_admin",crate::routes::onboarding::ContactAccount{user_id:target,username:"owned-phase12-account".into(),created:true,initial_password:None}).await?;
             tx.commit().await?;
-            sqlx::query("CREATE TRIGGER owned_phase12_skip_role_insert BEFORE INSERT ON user_roles FOR EACH ROW EXECUTE FUNCTION owned_phase12_skip_account_write()")
+            sqlx::query("CREATE TRIGGER owned_phase12_skip_role_insert BEFORE INSERT ON membership_roles FOR EACH ROW EXECUTE FUNCTION owned_phase12_skip_account_write()")
                 .execute(&db.pool).await?;
             let mut tx=db.pool.begin().await?;
             crate::routes::onboarding::attach_contact_administrator(&mut tx,&remote_config,tenant,administrator_org,"org_admin",crate::routes::onboarding::ContactAccount{user_id:target,username:"owned-phase12-account".into(),created:true,initial_password:None}).await?;
             commands::complete_in_tx(&mut tx,administrator_operation).await?;
             tx.commit().await?;
-            let administrator_complete:bool=sqlx::query_scalar("SELECT state='COMPLETED' AND EXISTS(SELECT 1 FROM user_roles WHERE user_id=$2 AND role_id=$3 AND organization_id=$4) FROM platform_account_command_intents WHERE id=$1")
+            let administrator_complete:bool=sqlx::query_scalar("SELECT state='COMPLETED' AND EXISTS(SELECT 1 FROM membership_roles mr JOIN memberships m ON m.id=mr.membership_id WHERE m.user_id=$2 AND mr.role_id=$3 AND mr.organization_id=$4) FROM platform_account_command_intents WHERE id=$1")
                 .bind(administrator_operation).bind(target).bind(administrator_role).bind(administrator_org).fetch_one(&db.pool).await?;
             ensure!(administrator_complete,"existing exact role binding was mistaken for a suppressed missing assignment");
             Ok(())

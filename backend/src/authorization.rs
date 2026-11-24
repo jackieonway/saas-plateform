@@ -83,52 +83,89 @@ async fn employee_context(
     })
 }
 
-/// Employee qualification precedes either ordinary roles or administrator bypass.
+/// 菜单与受保护接口共用成员角色、个人排除及功能依赖求值。
 pub(crate) async fn context_menu_rows(
-    pool: &PgPool,
+    state: &crate::state::AppState,
     actor: &CurrentUser,
     app_id: Option<Uuid>,
 ) -> Result<Vec<Value>, AppError> {
-    let proof = require_employee_context(pool, actor).await?;
-    let rows = if proof.is_super_admin {
-        granted_menu_rows(pool, actor.tenant_id, actor.org_id, app_id).await?
-    } else {
-        effective_menu_rows(pool, actor.user_id, actor.tenant_id, actor.org_id, app_id).await?
-    };
-    // Permission reads can wait behind concurrent edits. Never return a role
-    // projection using an identity or administrator flag changed during it.
-    if require_employee_context(pool, actor).await? != proof {
-        return Err(AppError::unauthorized("员工身份已在授权计算期间变更"));
-    }
+    let mut tx = state.pool.begin().await?;
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+        .execute(&mut *tx)
+        .await?;
+    let rows = context_menu_rows_in_tx(&mut tx, actor, app_id).await?;
+    tx.commit().await?;
     Ok(rows)
 }
 
-/// Permission projection inside an already ordered mutation transaction.
+/// 复用调用方事务；菜单投影和权威求值均不能另开连接。
 pub(crate) async fn context_menu_rows_in_tx(
     tx: &mut Transaction<'_, Postgres>,
     actor: &CurrentUser,
     app_id: Option<Uuid>,
 ) -> Result<Vec<Value>, AppError> {
+    use crate::permission_evaluation::{binding_in_tx, load_functions_in_tx, Principal};
+
     let proof = require_employee_context_in_tx(tx, actor).await?;
-    let rows: Vec<MenuRow> = if proof.is_super_admin {
-        sqlx::query_as(&granted_menu_sql())
+    let binding = binding_in_tx(tx, actor).await?;
+    if proof.membership_id != binding.member
+        || proof.identity_version != binding.identity_version
+        || proof.account_version != binding.account_version
+    {
+        return Err(AppError::unauthorized("员工身份已在授权计算期间变更"));
+    }
+    let apps = match app_id {
+        Some(app) => vec![app],
+        None => {
+            sqlx::query_scalar::<_, Uuid>(
+                "SELECT a.id FROM applications a \
+             JOIN tenant_applications ta ON ta.application_id=a.id AND ta.tenant_id=$1 \
+             JOIN organization_applications oa ON oa.application_id=a.id AND oa.organization_id=$2 \
+             WHERE a.status='ENABLED' AND 'EMPLOYEE'=ANY(a.allowed_member_types) ORDER BY a.id",
+            )
             .bind(actor.tenant_id)
             .bind(actor.org_id)
-            .bind(app_id)
             .fetch_all(&mut **tx)
             .await?
-    } else {
-        sqlx::query_as(&effective_menu_sql())
+        }
+    };
+    let mut rows = Vec::new();
+    let mut versions = Vec::new();
+    for app in apps {
+        let evaluation = load_functions_in_tx(tx, Principal::Employee(binding), app).await?;
+        let allowed = evaluation.allowed_functions();
+        let app_rows: Vec<MenuRow> = sqlx::query_as(&effective_menu_sql())
             .bind(actor.org_id)
             .bind(actor.user_id)
             .bind(actor.tenant_id)
-            .bind(app_id)
+            .bind(Some(app))
             .fetch_all(&mut **tx)
-            .await?
-    };
+            .await?;
+        rows.extend(
+            app_rows
+                .into_iter()
+                .filter(|row| row.6.is_empty() || allowed.contains(&row.6)),
+        );
+        versions.push((
+            app,
+            evaluation.version().to_owned(),
+            evaluation.expires_at(),
+        ));
+    }
+    // READ COMMITTED 写事务也要拒绝投影期间发生的授权修订与时间失效。
+    for (app, version, expires_at) in versions {
+        let current = load_functions_in_tx(tx, Principal::Employee(binding), app).await?;
+        if current.version() != version
+            || Utc::now() >= expires_at
+            || Utc::now() >= current.expires_at()
+        {
+            return Err(AppError::forbidden("授权结果已在菜单计算期间变更或过期"));
+        }
+    }
     if require_employee_context_in_tx(tx, actor).await? != proof {
         return Err(AppError::unauthorized("员工身份已在授权计算期间变更"));
     }
+    rows.sort_by_key(|row| (row.9, row.11, row.0));
     Ok(rows_to_json(rows))
 }
 
@@ -152,9 +189,8 @@ pub async fn effective_menu_rows(
     Ok(rows_to_json(rows))
 }
 
-/// A global administrator still observes the selected tenant and organization grants.
-/// Only the user-role layer is bypassed; application and menu grants remain mandatory.
-/// The caller must first prove its exact employee context and fresh administrator flag.
+/// 租户、组织及应用授权的菜单上限，仅供授权管理使用。
+/// 运行时必须通过 context_menu_rows 再执行成员角色与个人排除过滤。
 pub async fn granted_menu_rows(
     pool: &PgPool,
     tenant_id: Uuid,
@@ -220,7 +256,10 @@ pub(crate) fn effective_menu_sql() -> String {
          JOIN role_menus rm ON rm.menu_id = m.id \
          JOIN roles r ON r.id = rm.role_id AND r.status = 'ENABLED' AND r.tenant_id=$3 \
          JOIN anc ON anc.id = r.organization_id \
-         JOIN user_roles ur ON ur.role_id = r.id AND ur.user_id = $2 \
+          JOIN membership_roles mr ON mr.role_id=r.id AND mr.organization_id=$1 AND mr.tenant_id=$3 \
+          JOIN memberships employee ON employee.id=mr.membership_id AND employee.user_id=$2 \
+            AND employee.organization_id=$1 \
+            AND employee.member_type='EMPLOYEE' AND employee.status='ENABLED' \
          JOIN tenant_menus tm ON tm.menu_id = m.id AND tm.tenant_id = $3 \
          JOIN organization_menus om ON om.menu_id = m.id AND om.organization_id = $1 \
          JOIN tenant_applications ta ON ta.application_id = m.application_id AND ta.tenant_id = $3 \
@@ -228,6 +267,8 @@ pub(crate) fn effective_menu_sql() -> String {
          JOIN applications app ON app.id = m.application_id AND app.status = 'ENABLED' \
          WHERE m.status = 'ENABLED' AND ($4::uuid IS NULL OR m.application_id = $4) AND ({grant_guard}) \
          AND 'EMPLOYEE'=ANY(app.allowed_member_types) \
+          AND mr.status='ENABLED' AND mr.valid_from<=statement_timestamp() \
+          AND (mr.valid_until IS NULL OR mr.valid_until>statement_timestamp()) \
          AND EXISTS(SELECT 1 FROM memberships employee JOIN users subject ON subject.id=employee.user_id \
            JOIN organizations selected ON selected.id=employee.organization_id AND selected.tenant_id=$3 \
            JOIN tenants tenant ON tenant.id=selected.tenant_id \

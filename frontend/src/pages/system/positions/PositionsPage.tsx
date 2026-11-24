@@ -1,3 +1,6 @@
+import { PositionPolicies } from "../data-policies/PositionPolicies"
+import { usePolicyScope } from "../data-policies/usePolicyOperation"
+import { usePermissionsQuery } from "@/hooks/use-auth-data"
 import * as React from "react"
 import { useQuery, useQueryClient } from "@tanstack/react-query"
 import { Loader2, Pencil, Plus, Search, Trash2, UserCog } from "lucide-react"
@@ -29,7 +32,8 @@ const emptyForm = (organizationId: string): PositionPayload => ({ organizationId
 
 export default function PositionsPage() {
   const namespace = useAuthStore(state => state.contextKey)
-  return <PositionDirectory key={namespace} />
+  const scope = usePolicyScope()
+  return <PositionDirectory key={`${namespace}:${scope}`} />
 }
 
 function PositionDirectory() {
@@ -43,6 +47,9 @@ function PositionDirectory() {
   const tree: DepartmentOrgNode[] = root ? [findOrganization(orgs.data ?? [], root.id) ?? { ...root, code: "", children: [] }] : []
   const organization = selection ? findOrganization(tree, selection) ?? tree[0] : tree[0]
   const organizationId = organization?.id ?? ""
+  const [policyPosition, setPolicyPosition] = React.useState<PositionRecord | null>(null)
+  const permissions = usePermissionsQuery()
+  const canReadPolicies = permissions.isSuccess && permissions.data.permissions.includes("system:data-policy:read")
   const [keyword, setKeyword] = React.useState("")
   const query = useQuery({ queryKey: ["positions", namespace, organizationId], queryFn: ({ signal }) => positionsApi.list(organizationId, signal), enabled: !!namespace && !!organizationId, staleTime: 0, retry: 1 })
   const [editor, setEditor] = React.useState<{ id: string | null; form: PositionPayload; error: string | null } | null>(null)
@@ -82,7 +89,7 @@ function PositionDirectory() {
   }
   const positions = (query.data ?? []).filter(position => position.organizationId === organizationId)
   const rows = positions.filter(position => !keyword.trim() || `${position.name} ${position.code}`.toLowerCase().includes(keyword.trim().toLowerCase()))
-  const changeOrganization = (id: string | null) => { if (!saving && id && findOrganization(tree, id)) { setSelection(id); setEditor(null); setDeleting(null); setKeyword("") } }
+  const changeOrganization = (id: string | null) => { if (!saving && id && findOrganization(tree, id)) { setPolicyPosition(null); setSelection(id); setEditor(null); setDeleting(null); setKeyword("") } }
   return <div className="space-y-5">
     <PageHeader title="岗位管理" description="维护组织内的岗位，供员工部门岗位分配时选择。" icon={<UserCog className="size-5" />} actions={<Button disabled={!organizationId || saving} onClick={() => setEditor({ id: null, form: emptyForm(organizationId), error: null })}><Plus className="size-4" />新增岗位</Button>} />
     <div className="flex flex-col gap-3 sm:flex-row sm:items-center">
@@ -100,6 +107,7 @@ function PositionDirectory() {
           <TableCell><Badge variant={position.status === "ENABLED" ? "secondary" : "outline"}>{position.status === "ENABLED" ? "已启用" : "已停用"}</Badge></TableCell>
           <TableCell className="tabular-nums">{position.memberCount}</TableCell><TableCell className="max-w-64 truncate text-muted-foreground" title={position.description}>{position.description || "—"}</TableCell>
           <TableCell className="pr-4"><div className="flex justify-end gap-1">
+            {canReadPolicies && <Button variant="ghost" size="sm" disabled={saving} onClick={() => setPolicyPosition(position)}>数据权限</Button>}
             <Button variant="ghost" size="sm" disabled={saving} onClick={() => setEditor({ id: position.id, form: { ...position }, error: null })}><Pencil className="size-3.5" />编辑</Button>
             <Button variant="ghost" size="sm" disabled={saving} onClick={() => void write(position.organizationId, () => positionsApi.update(position.id, { ...position, status: position.status === "ENABLED" ? "DISABLED" : "ENABLED" }), position.status === "ENABLED" ? "岗位已停用" : "岗位已启用")}>{position.status === "ENABLED" ? "停用" : "启用"}</Button>
             <Button variant="ghost" size="sm" className="text-destructive hover:text-destructive" disabled={saving || position.memberCount > 0} title={position.memberCount > 0 ? "请先调整使用此岗位的员工，或停用岗位" : undefined} onClick={() => setDeleting(position)}><Trash2 className="size-3.5" />删除</Button>
@@ -118,6 +126,7 @@ function PositionDirectory() {
       </div>}
       <DialogFooter><Button variant="outline" disabled={saving} onClick={() => setEditor(null)}>取消</Button><Button disabled={saving} onClick={save}>{saving && <Loader2 className="size-4 animate-spin" />}保存</Button></DialogFooter>
     </DialogContent></Dialog>
+    {canReadPolicies && policyPosition?.organizationId === organizationId && <PositionPolicies key={policyPosition.id} position={policyPosition} close={() => setPolicyPosition(null)} />}
     <ConfirmDialog open={!!deleting} onOpenChange={open => !open && !saving && setDeleting(null)} title={`删除岗位“${deleting?.name ?? ""}”？`} description="删除后，该岗位将不再出现在员工岗位选择中。" confirmText="删除" loading={saving} onConfirm={() => deleting && void write(deleting.organizationId, () => positionsApi.remove(deleting.id), "岗位已删除", () => setDeleting(null))} />
   </div>
 }

@@ -225,6 +225,11 @@ async fn create(
         return Err(AppError::bad_request("部门名称不能为空"));
     }
     let mut tx = state.pool.begin().await?;
+    if state.config.membership_relations_enabled {
+        sqlx::query("SELECT lock_member_relation_writes()")
+            .execute(&mut *tx)
+            .await?;
+    }
     let row: DeptRowTuple = sqlx::query_as(
         "INSERT INTO departments (organization_id, parent_id, name, code, sort_order, description, id) \
          VALUES ($1, $2, $3, $4, $5, $6, $7) \
@@ -294,6 +299,11 @@ async fn update(
         }
     }
     let mut tx = state.pool.begin().await?;
+    if state.config.membership_relations_enabled {
+        sqlx::query("SELECT lock_member_relation_writes()")
+            .execute(&mut *tx)
+            .await?;
+    }
     let before = lock_department(&mut tx, id).await?;
     let row: DeptRowTuple = sqlx::query_as(
         "UPDATE departments SET name = COALESCE($2, name), code = COALESCE($3, code), \
@@ -363,6 +373,11 @@ async fn delete(
         .map_err(|_| AppError::bad_request("ID 格式错误"))?;
     ensure_dept_in_scope(&state, &user, id).await?;
     let mut tx = state.pool.begin().await?;
+    if state.config.membership_relations_enabled {
+        sqlx::query("SELECT lock_member_relation_writes()")
+            .execute(&mut *tx)
+            .await?;
+    }
     let before = lock_department(&mut tx, id).await?;
     let tenant_id = sqlx::query_scalar("SELECT tenant_id FROM organizations WHERE id = $1")
         .bind(before.1)

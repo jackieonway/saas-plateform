@@ -26,6 +26,4 @@ export const rolesApi = {
   menuOptions: (id: string) => api.get<AuthorizationResp>(`/api/roles/${id}/menu-options`),
   saveMenus: (id: string, menuIds: string[]) => api.put(`/api/roles/${id}/menus`, { menuIds }),
 
-  users: (id: string) => api.get<unknown>(`/api/roles/${id}/users`),
-  saveUsers: (id: string, userIds: string[]) => api.put(`/api/roles/${id}/users`, { userIds }),
 }

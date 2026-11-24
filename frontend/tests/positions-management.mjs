@@ -12,7 +12,7 @@ async function compile(entry, doubles = {}, privateExports = '') {
     tsconfig: fileURLToPath(new URL('../tsconfig.json', import.meta.url)), plugins: [{ name: 'positions-fixture', setup(builder) {
       builder.onResolve({ filter: /.*/ }, args => Object.hasOwn(doubles, args.path) ? { path: args.path, namespace: 'fixture' } : undefined)
       builder.onLoad({ filter: /.*/, namespace: 'fixture' }, args => ({ loader: 'js', contents: doubles[args.path], resolveDir: fileURLToPath(new URL('../', import.meta.url)) }))
-      if (privateExports) builder.onLoad({ filter: /UsersPage\.tsx$/ }, async args => ({ loader: 'tsx', contents: await readFile(args.path, 'utf8') + '\nexport { ' + privateExports + ' };' }))
+      if (privateExports) builder.onLoad({ filter: /EmployeeRelationsDialog\.tsx$/ }, async args => ({ loader: 'tsx', contents: await readFile(args.path, 'utf8') + '\nexport { ' + privateExports + ' };' }))
     } }] })
   const compiled = { exports: {} }
   new Function('require', 'module', 'exports', result.outputFiles[0].text)(createRequire(import.meta.url), compiled, compiled.exports)
@@ -26,7 +26,10 @@ const base = {
 }
 const { PositionSelect } = await compile('../src/components/PositionSelect.tsx', base)
 const { default: PositionsPage } = await compile('../src/pages/system/positions/PositionsPage.tsx', {
-  ...base, '@/components/EntityTreePicker': `import {createElement} from 'react'; export const EntityTreePicker = props => createElement('div', {'data-scope':JSON.stringify(props.nodes)},props.nodes.map(node => node.name).join(','));`,
+  ...base, '../data-policies/PositionPolicies': 'export const PositionPolicies = () => null;',
+  '../data-policies/usePolicyOperation': 'export const usePolicyScope = () => "test-scope";',
+  '@/hooks/use-auth-data': 'export const usePermissionsQuery = () => ({isSuccess:false});',
+  '@/components/EntityTreePicker': `import {createElement} from 'react'; export const EntityTreePicker = props => createElement('div', {'data-scope':JSON.stringify(props.nodes)},props.nodes.map(node => node.name).join(','));`,
 })
 const child = '019a0000-0000-7000-8000-000000000001'
 const root = '019a0000-0000-7000-8000-000000000002'
@@ -78,29 +81,25 @@ test('岗位接口发送可写字段，并为员工分配指定用途和组织',
   assert.match(calls[1][1], new RegExp(`organizationId=${child}&purpose=member-assignment`))
 })
 
-const memberDoubles = {
-  ...base, '@/lib/api': 'export const asArray = value => value; export const asPage = value => value;',
-  '@/api/users': 'export const usersApi = { memberships: async () => globalThis.__positionView.memberships };',
-  '@/api/departments': 'export const departmentsApi = {};', '@/api/tenants': 'export const tenantsApi = {};', '@/api/organizations': 'export const organizationsApi = {};', '@/api/roles': 'export const rolesApi = {};', '@/api/memberships': 'export const membershipsApi = {};',
-  './MembershipDirectory': 'export const MembershipDirectory = () => null;',
-}
-const { MembershipDialog, MembershipRowEditor } = await compile('../src/pages/system/users/UsersPage.tsx', memberDoubles, 'MembershipDialog, MembershipRowEditor')
-test('员工部门岗位弹窗以当前身份隔离查询，并拒绝上级成员响应', async () => {
-  const context = fixture()
-  context.query = () => ({ isLoading: true })
-  context.memberships = [{ organizationId: root, memberType: 'EMPLOYEE', position: '上级岗位' }]
-  renderToStaticMarkup(createElement(MembershipDialog, { user: { id: 'account', username: 'staff' }, allOrgTree: orgTree[0].children, onClose() {}, onSaved() {} }))
-  const query = context.queries.find(query => query.queryKey[0] === 'user-memberships')
-  assert.deepEqual(query.queryKey, ['user-memberships', 'store-employee-context', 'account'])
-  await assert.rejects(query.queryFn(), /组织范围已变化/)
-  context.memberships = [{ organizationId: child, memberType: 'EMPLOYEE', position: '营业员' }]
-  assert.equal((await query.queryFn())[0].organizationId, child)
+const { RelationEditor } = await compile('../src/pages/system/users/EmployeeRelationsDialog.tsx', {
+  ...base, '@/api/member-relations': 'export const memberRelationsApi = {};',
+  './useEmployeeRelations': 'export const useEmployeeRelations = () => ({});',
+}, 'RelationEditor')
+
+test('员工关系使用成员接口，不再保留退役账号级弹窗或假保存', async () => {
+  const source = await readFile(new URL('../src/pages/system/users/UsersPage.tsx', import.meta.url), 'utf8')
+  assert.match(source, /<EmployeeRelationsDialog/)
+  assert.doesNotMatch(source, /MembershipDialog|MembershipRowEditor|usersApi\.(saveMemberships|memberships|saveRoles)/)
 })
-test('员工部门目录缓存绑定身份，岗位编辑使用选择控件', () => {
+
+test('成员岗位目录绑定身份、目标和版本，岗位使用选择控件', () => {
   const context = fixture()
-  context.query = query => query.queryKey[0] === 'dept-tree' ? success([]) : success([position])
-  const html = renderToStaticMarkup(createElement(MembershipRowEditor, { index: 0, row: { organizationId: child, departmentId: null, position: '营业员' }, allOrgTree: orgTree[0].children, onChange() {}, onRemove() {} }))
-  assert.deepEqual(context.queries.find(query => query.queryKey[0] === 'dept-tree').queryKey, ['dept-tree', 'member-assignment', 'store-employee-context', child])
+  const target = { tenantId: root, organizationId: child, membershipId: position.id }
+  const state = { target, version: 'a'.repeat(64), items: [], canManage: true, limits: { maxActive: 8, maxRequestItems: 128 } }
+  context.query = () => success({ version: state.version, records: [position] })
+  const html = renderToStaticMarkup(createElement(RelationEditor, { kind: 'position-assignments', state, scope: context.store.contextKey, action: { load: { loadedAt: Date.now() } } }))
+  assert.deepEqual(context.queries[0].queryKey, ['employee-relation-options', context.store.contextKey, target, 'position-assignments', state.version])
   assert.match(html, /<select/)
+  assert.match(html, /营业员/)
   assert.doesNotMatch(html, /职位,如:数据分析师/)
 })

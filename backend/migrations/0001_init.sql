@@ -287,17 +287,7 @@ BEGIN
     WHERE s.id=session_ref AND s.user_id=actor_ref AND s.member_type='EMPLOYEE'
       AND public.platform_session_active(s.id) FOR SHARE OF u;
     IF NOT FOUND THEN RETURN false; END IF;
-    SELECT EXISTS(SELECT 1 FROM public.menus menu
-      JOIN public.applications app ON app.id=menu.application_id AND app.status='ENABLED' AND 'EMPLOYEE'=ANY(app.allowed_member_types)
-      JOIN public.tenant_menus tm ON tm.menu_id=menu.id AND tm.tenant_id=actor.tenant_id
-      JOIN public.organization_menus om ON om.menu_id=menu.id AND om.organization_id=actor.organization_id
-      JOIN public.tenant_applications ta ON ta.application_id=app.id AND ta.tenant_id=actor.tenant_id
-      JOIN public.organization_applications oa ON oa.application_id=app.id AND oa.organization_id=actor.organization_id
-      WHERE menu.status='ENABLED' AND menu.permission=permission_ref
-        AND (actor.is_super_admin OR EXISTS(SELECT 1 FROM public.user_roles ur
-          JOIN public.roles role ON role.id=ur.role_id AND role.status='ENABLED'
-            AND role.tenant_id=actor.tenant_id AND role.organization_id=actor.organization_id
-          JOIN public.role_menus rm ON rm.role_id=role.id AND rm.menu_id=menu.id WHERE ur.user_id=actor_ref))) INTO allowed;
+    allowed := public.platform_member_function_allowed(session_ref,permission_ref);
     IF NOT allowed THEN RETURN false; END IF;
     IF NOT require_recent AND NOT production THEN RETURN true; END IF;
     SELECT proof.* INTO assurance FROM public.identity_admin_assurance(actor.user_id,actor.global_session_id,actor.oidc_grant_id,
@@ -1265,38 +1255,19 @@ CREATE TABLE public.managed_image_artifacts (
     CONSTRAINT uuid_v7_id CHECK (public.is_uuid_v7(id))
 );
 
-CREATE TABLE public.membership_data_grants (
-    id uuid NOT NULL,
-    membership_id uuid NOT NULL,
-    application_id uuid NOT NULL,
-    resource_code character varying(100) NOT NULL,
-    action_code character varying(100) NOT NULL,
-    scope_type character varying(20) NOT NULL,
-    created_at timestamp with time zone DEFAULT now() NOT NULL,
-    updated_at timestamp with time zone DEFAULT now() NOT NULL,
-    CONSTRAINT ck_membership_data_grants_resource CHECK (((length(TRIM(BOTH FROM resource_code)) > 0) AND (length(TRIM(BOTH FROM action_code)) > 0))),
-    CONSTRAINT ck_membership_data_grants_scope CHECK (((scope_type)::text = ANY (ARRAY[('SELF'::character varying)::text, ('ORG'::character varying)::text, ('ORG_SUBTREE'::character varying)::text, ('TENANT'::character varying)::text]))),
-    CONSTRAINT uuid_v7_application_id CHECK (public.is_uuid_v7(application_id)),
-    CONSTRAINT uuid_v7_id CHECK (public.is_uuid_v7(id)),
-    CONSTRAINT uuid_v7_membership_id CHECK (public.is_uuid_v7(membership_id))
-);
 
 CREATE TABLE public.memberships (
     id uuid NOT NULL,
     user_id uuid NOT NULL,
     organization_id uuid NOT NULL,
-    department_id uuid,
-    "position" character varying(50) DEFAULT ''::character varying,
     created_at timestamp with time zone DEFAULT now() NOT NULL,
     member_type character varying(20) DEFAULT 'EMPLOYEE'::character varying NOT NULL,
     status character varying(20) DEFAULT 'ENABLED'::character varying NOT NULL,
     identity_version bigint DEFAULT 1 NOT NULL,
     updated_at timestamp with time zone DEFAULT now() NOT NULL,
-    CONSTRAINT memberships_customer_profile_check CHECK ((((member_type)::text <> 'CUSTOMER'::text) OR ((department_id IS NULL) AND ((COALESCE("position", ''::character varying))::text = ''::text)))),
     CONSTRAINT memberships_identity_version_check CHECK ((identity_version >= 1)),
     CONSTRAINT memberships_member_type_check CHECK (((member_type)::text = ANY ((ARRAY['EMPLOYEE'::character varying, 'CUSTOMER'::character varying])::text[]))),
     CONSTRAINT memberships_status_check CHECK (((status)::text = ANY ((ARRAY['ENABLED'::character varying, 'DISABLED'::character varying])::text[]))),
-    CONSTRAINT uuid_v7_department_id CHECK (public.is_uuid_v7(department_id)),
     CONSTRAINT uuid_v7_id CHECK (public.is_uuid_v7(id)),
     CONSTRAINT uuid_v7_organization_id CHECK (public.is_uuid_v7(organization_id)),
     CONSTRAINT uuid_v7_user_id CHECK (public.is_uuid_v7(user_id))
@@ -1718,15 +1689,6 @@ CREATE TABLE public.tenants (
     CONSTRAINT uuid_v7_id CHECK (public.is_uuid_v7(id))
 );
 
-CREATE TABLE public.user_roles (
-    user_id uuid NOT NULL,
-    role_id uuid NOT NULL,
-    organization_id uuid NOT NULL,
-    created_at timestamp with time zone DEFAULT now() NOT NULL,
-    CONSTRAINT uuid_v7_organization_id CHECK (public.is_uuid_v7(organization_id)),
-    CONSTRAINT uuid_v7_role_id CHECK (public.is_uuid_v7(role_id)),
-    CONSTRAINT uuid_v7_user_id CHECK (public.is_uuid_v7(user_id))
-);
 
 CREATE TABLE public.users (
     id uuid NOT NULL,
@@ -2500,8 +2462,6 @@ ALTER TABLE ONLY public.managed_image_artifacts
 ALTER TABLE ONLY public.managed_image_artifacts
     ADD CONSTRAINT managed_image_artifacts_public_url_key UNIQUE (public_url);
 
-ALTER TABLE ONLY public.membership_data_grants
-    ADD CONSTRAINT membership_data_grants_pkey PRIMARY KEY (id);
 
 ALTER TABLE ONLY public.memberships
     ADD CONSTRAINT memberships_pkey PRIMARY KEY (id);
@@ -2599,8 +2559,6 @@ ALTER TABLE ONLY public.tenants
 ALTER TABLE ONLY public.tenants
     ADD CONSTRAINT tenants_pkey PRIMARY KEY (id);
 
-ALTER TABLE ONLY public.membership_data_grants
-    ADD CONSTRAINT uq_membership_data_grants UNIQUE (membership_id, application_id, resource_code, action_code);
 
 ALTER TABLE ONLY public.notifications
     ADD CONSTRAINT uq_notification_publication_delivery UNIQUE (publication_id, recipient_membership_id, recipient_identity_version);
@@ -2608,8 +2566,6 @@ ALTER TABLE ONLY public.notifications
 ALTER TABLE ONLY public.notification_publications
     ADD CONSTRAINT uq_notification_publication_member_request UNIQUE (tenant_id, publisher_organization_id, application_id, publisher_user_id, publisher_membership_id, publisher_identity_version, idempotency_key);
 
-ALTER TABLE ONLY public.user_roles
-    ADD CONSTRAINT user_roles_pkey PRIMARY KEY (user_id, role_id);
 
 ALTER TABLE ONLY public.users
     ADD CONSTRAINT users_pkey PRIMARY KEY (id);
@@ -2651,9 +2607,6 @@ CREATE INDEX idx_departments_org ON public.departments USING btree (organization
 
 CREATE INDEX idx_departments_parent ON public.departments USING btree (parent_id);
 
-CREATE INDEX idx_membership_data_grants_context ON public.membership_data_grants USING btree (membership_id, application_id);
-
-CREATE INDEX idx_memberships_org_position ON public.memberships (organization_id, "position") WHERE member_type='EMPLOYEE';
 
 CREATE INDEX idx_memberships_org ON public.memberships USING btree (organization_id);
 
@@ -2719,9 +2672,7 @@ CREATE INDEX idx_sso_sessions_account_active ON public.sso_sessions USING btree 
 
 CREATE INDEX idx_tenant_menus_menu ON public.tenant_menus USING btree (menu_id);
 
-CREATE INDEX idx_user_roles_org ON public.user_roles USING btree (organization_id);
 
-CREATE INDEX idx_user_roles_role ON public.user_roles USING btree (role_id);
 
 CREATE UNIQUE INDEX idx_users_login_email ON public.users USING btree (lower(btrim((email)::text))) WHERE (btrim((email)::text) <> ''::text);
 
@@ -2831,9 +2782,6 @@ ALTER TABLE ONLY public.departments
 ALTER TABLE ONLY public.departments
     ADD CONSTRAINT fk_departments_parent_same_organization FOREIGN KEY (parent_id, organization_id) REFERENCES public.departments(id, organization_id) DEFERRABLE;
 
-ALTER TABLE ONLY public.memberships
-    ADD CONSTRAINT fk_memberships_department_same_organization FOREIGN KEY (department_id, organization_id) REFERENCES public.departments(id, organization_id) DEFERRABLE;
-
 ALTER TABLE ONLY public.notifications
     ADD CONSTRAINT fk_notification_organization_tenant FOREIGN KEY (organization_id, tenant_id) REFERENCES public.organizations(id, tenant_id) ON DELETE CASCADE;
 
@@ -2873,14 +2821,7 @@ ALTER TABLE ONLY public.managed_deployment_jobs
 ALTER TABLE ONLY public.managed_image_artifacts
     ADD CONSTRAINT managed_image_artifacts_application_id_fkey FOREIGN KEY (application_id) REFERENCES public.applications(id);
 
-ALTER TABLE ONLY public.membership_data_grants
-    ADD CONSTRAINT membership_data_grants_application_id_fkey FOREIGN KEY (application_id) REFERENCES public.applications(id) ON DELETE CASCADE;
 
-ALTER TABLE ONLY public.membership_data_grants
-    ADD CONSTRAINT membership_data_grants_membership_id_fkey FOREIGN KEY (membership_id) REFERENCES public.memberships(id) ON DELETE CASCADE;
-
-ALTER TABLE ONLY public.memberships
-    ADD CONSTRAINT memberships_department_id_fkey FOREIGN KEY (department_id) REFERENCES public.departments(id) ON DELETE SET NULL;
 
 ALTER TABLE ONLY public.memberships
     ADD CONSTRAINT memberships_organization_id_fkey FOREIGN KEY (organization_id) REFERENCES public.organizations(id) ON DELETE CASCADE;
@@ -2978,14 +2919,8 @@ ALTER TABLE ONLY public.tenant_menus
 ALTER TABLE ONLY public.tenant_menus
     ADD CONSTRAINT tenant_menus_tenant_id_fkey FOREIGN KEY (tenant_id) REFERENCES public.tenants(id) ON DELETE CASCADE;
 
-ALTER TABLE ONLY public.user_roles
-    ADD CONSTRAINT user_roles_organization_id_fkey FOREIGN KEY (organization_id) REFERENCES public.organizations(id) ON DELETE CASCADE;
 
-ALTER TABLE ONLY public.user_roles
-    ADD CONSTRAINT user_roles_role_id_fkey FOREIGN KEY (role_id) REFERENCES public.roles(id) ON DELETE CASCADE;
 
-ALTER TABLE ONLY public.user_roles
-    ADD CONSTRAINT user_roles_user_id_fkey FOREIGN KEY (user_id) REFERENCES public.users(id) ON DELETE CASCADE;
 
 ALTER TABLE ONLY public.zip_distribution_jobs
     ADD CONSTRAINT zip_distribution_jobs_application_id_fkey FOREIGN KEY (application_id) REFERENCES public.applications(id);
@@ -4358,3 +4293,312 @@ CREATE CONSTRAINT TRIGGER tenants_actual_root AFTER INSERT OR UPDATE ON public.t
     DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION public.require_tenant_actual_root();
 CREATE CONSTRAINT TRIGGER organizations_actual_root AFTER INSERT OR UPDATE ON public.organizations
     DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION public.require_tenant_actual_root();
+
+-- Phase 03: one mutation order across candidate relations and directory restores.
+CREATE FUNCTION public.lock_member_relation_writes() RETURNS void
+    LANGUAGE plpgsql SET search_path TO 'pg_catalog','public' AS $$
+BEGIN
+    IF current_setting('transaction_isolation')<>'read committed' THEN
+        RAISE EXCEPTION 'candidate relation writes require read committed isolation' USING ERRCODE='25000';
+    END IF;
+    PERFORM pg_advisory_xact_lock(764351204988214);
+END $$;
+
+CREATE FUNCTION public.member_relation_write_order() RETURNS trigger
+    LANGUAGE plpgsql SET search_path TO 'pg_catalog','public' AS $$
+BEGIN
+    PERFORM public.lock_member_relation_writes();
+    IF TG_OP='DELETE' THEN RETURN OLD; END IF;
+    RETURN NEW;
+END $$;
+-- Alphabetically precedes the Phase 02 binding trigger, before its member lock.
+CREATE TRIGGER a_relation_write_order BEFORE INSERT OR UPDATE OR DELETE ON public.membership_departments
+    FOR EACH ROW EXECUTE FUNCTION public.member_relation_write_order();
+CREATE TRIGGER a_relation_write_order BEFORE INSERT OR UPDATE OR DELETE ON public.membership_position_assignments
+    FOR EACH ROW EXECUTE FUNCTION public.member_relation_write_order();
+CREATE TRIGGER a_relation_write_order BEFORE INSERT OR UPDATE OR DELETE ON public.membership_roles
+    FOR EACH ROW EXECUTE FUNCTION public.member_relation_write_order();
+CREATE TRIGGER a_relation_write_order BEFORE UPDATE OR DELETE ON public.departments
+    FOR EACH ROW EXECUTE FUNCTION public.member_relation_write_order();
+CREATE TRIGGER a_relation_write_order BEFORE UPDATE OR DELETE ON public.positions
+    FOR EACH ROW EXECUTE FUNCTION public.member_relation_write_order();
+CREATE TRIGGER a_relation_write_order BEFORE UPDATE OR DELETE ON public.roles
+    FOR EACH ROW EXECUTE FUNCTION public.member_relation_write_order();
+
+CREATE FUNCTION public.department_chain_enabled(department_ref uuid) RETURNS boolean
+    LANGUAGE sql STABLE SET search_path TO 'pg_catalog','public' AS $$
+    WITH RECURSIVE chain AS (
+        SELECT id,parent_id,status,organization_id FROM public.departments WHERE id=department_ref
+        UNION SELECT p.id,p.parent_id,p.status,p.organization_id FROM public.departments p
+        JOIN chain c ON p.id=c.parent_id AND p.organization_id=c.organization_id)
+    SELECT count(*)>0 AND bool_and(status='ENABLED') FROM chain
+$$;
+
+CREATE FUNCTION public.membership_relation_effective_periods() RETURNS TABLE(membership_id uuid,kind text,period tstzrange)
+    LANGUAGE sql STABLE SET search_path TO 'pg_catalog','public' AS $$
+    SELECT d.membership_id,'departments'::text AS kind,tstzrange(d.valid_from,d.valid_until,'[)') AS period
+    FROM public.membership_departments d WHERE d.status='ENABLED' AND public.department_chain_enabled(d.department_id)
+    UNION ALL
+    SELECT a.membership_id,'positions',tstzrange(a.valid_from,a.valid_until,'[)')
+    FROM public.membership_position_assignments a JOIN public.positions p ON p.id=a.position_id
+    WHERE a.status='ENABLED' AND p.status='ENABLED' AND a.department_id IS NULL
+    UNION ALL
+    SELECT a.membership_id,'positions',tstzrange(a.valid_from,a.valid_until,'[)') * tstzrange(d.valid_from,d.valid_until,'[)')
+    FROM public.membership_position_assignments a JOIN public.positions p ON p.id=a.position_id
+    JOIN public.membership_departments d ON d.membership_id=a.membership_id AND d.department_id=a.department_id AND d.status='ENABLED'
+    WHERE a.status='ENABLED' AND p.status='ENABLED' AND public.department_chain_enabled(a.department_id)
+      AND tstzrange(a.valid_from,a.valid_until,'[)') && tstzrange(d.valid_from,d.valid_until,'[)')
+    UNION ALL
+    SELECT a.membership_id,'roles',tstzrange(a.valid_from,a.valid_until,'[)')
+    FROM public.membership_roles a JOIN public.roles r ON r.id=a.role_id WHERE a.status='ENABLED' AND r.status='ENABLED'
+$$;
+
+CREATE FUNCTION public.check_member_relation_capacity(member_ref uuid, at_time timestamptz) RETURNS void
+    LANGUAGE plpgsql SET search_path TO 'pg_catalog','public' AS $$
+BEGIN
+    IF EXISTS(
+        WITH periods AS (
+            SELECT kind,period * tstzrange(at_time,NULL,'[)') AS period
+            FROM public.membership_relation_effective_periods() WHERE membership_id=member_ref
+              AND period && tstzrange(at_time,NULL,'[)')),
+        events AS (
+            SELECT kind,lower(period) AS point,1 AS delta FROM periods
+            UNION ALL SELECT kind,upper(period),-1 FROM periods WHERE NOT upper_inf(period)),
+        grouped AS (SELECT kind,point,sum(delta) AS delta FROM events GROUP BY kind,point),
+        counts AS (SELECT sum(delta) OVER(PARTITION BY kind ORDER BY point) AS n FROM grouped)
+        SELECT 1 FROM counts WHERE n>8) THEN
+        RAISE EXCEPTION 'member relation capacity exceeds eight at an effective instant'
+            USING ERRCODE='23514',CONSTRAINT='membership_relation_capacity';
+    END IF;
+END $$;
+
+CREATE FUNCTION public.enforce_member_relation_capacity() RETURNS trigger
+    LANGUAGE plpgsql SET search_path TO 'pg_catalog','public' AS $$
+DECLARE member_ref uuid;
+BEGIN
+    IF TG_TABLE_NAME IN ('membership_departments','membership_position_assignments','membership_roles') THEN
+        member_ref:=CASE WHEN TG_OP='DELETE' THEN OLD.membership_id ELSE NEW.membership_id END;
+        PERFORM public.check_member_relation_capacity(member_ref,clock_timestamp());
+    ELSE
+        -- A department ancestor can affect assignments in its whole organization;
+        -- roles may be defined in ancestors. Recheck the bounded candidate set in
+        -- stable member order, including inactive members before later restoration.
+        FOR member_ref IN
+            SELECT id FROM public.memberships WHERE member_type='EMPLOYEE' AND (
+                organization_id=NEW.organization_id OR id IN(SELECT membership_id FROM public.membership_roles WHERE role_id=NEW.id)) ORDER BY id
+        LOOP
+            PERFORM 1 FROM public.memberships WHERE id=member_ref FOR NO KEY UPDATE;
+            PERFORM public.check_member_relation_capacity(member_ref,clock_timestamp());
+        END LOOP;
+    END IF;
+    RETURN NULL;
+END $$;
+CREATE CONSTRAINT TRIGGER relation_capacity AFTER INSERT OR UPDATE OR DELETE ON public.membership_departments
+    DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION public.enforce_member_relation_capacity();
+CREATE CONSTRAINT TRIGGER relation_capacity AFTER INSERT OR UPDATE OR DELETE ON public.membership_position_assignments
+    DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION public.enforce_member_relation_capacity();
+CREATE CONSTRAINT TRIGGER relation_capacity AFTER INSERT OR UPDATE OR DELETE ON public.membership_roles
+    DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION public.enforce_member_relation_capacity();
+CREATE CONSTRAINT TRIGGER relation_capacity AFTER UPDATE ON public.departments
+    DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION public.enforce_member_relation_capacity();
+CREATE CONSTRAINT TRIGGER relation_capacity AFTER UPDATE ON public.positions
+    DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION public.enforce_member_relation_capacity();
+CREATE CONSTRAINT TRIGGER relation_capacity AFTER UPDATE ON public.roles
+    DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION public.enforce_member_relation_capacity();
+
+CREATE TABLE public.permission_change_previews (
+    token_hash char(64) PRIMARY KEY,
+    operation_id uuid NOT NULL CHECK(public.is_uuid_v7(operation_id)),
+    actor_membership_id uuid NOT NULL REFERENCES public.memberships(id) ON DELETE CASCADE,
+    actor_session_id uuid NOT NULL REFERENCES public.platform_sessions(id) ON DELETE CASCADE,
+    actor_identity_version bigint NOT NULL,
+    actor_account_version bigint NOT NULL,
+    target_membership_id uuid NOT NULL REFERENCES public.memberships(id) ON DELETE CASCADE,
+    kind text NOT NULL CHECK(kind IN ('departments','position-assignments','roles','customizations')),
+    request_digest char(64) NOT NULL,
+    version char(64) NOT NULL,
+    expires_at timestamptz NOT NULL
+);
+CREATE INDEX permission_previews_expiry ON public.permission_change_previews(expires_at);
+CREATE TABLE public.permission_change_operations (
+    id uuid PRIMARY KEY CHECK(public.is_uuid_v7(id)),
+    actor_membership_id uuid NOT NULL REFERENCES public.memberships(id) ON DELETE CASCADE,
+    actor_session_id uuid NOT NULL,
+    target_membership_id uuid NOT NULL REFERENCES public.memberships(id) ON DELETE CASCADE,
+    kind text NOT NULL CHECK(kind IN ('departments','position-assignments','roles','customizations')),
+    request_digest char(64) NOT NULL,
+    result jsonb NOT NULL,
+    created_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE public.data_policies (
+ id uuid PRIMARY KEY CHECK(public.is_uuid_v7(id)),
+ organization_id uuid NOT NULL REFERENCES public.organizations(id),
+ application_id uuid NOT NULL REFERENCES public.applications(id),
+ name text NOT NULL CHECK(length(name) BETWEEN 1 AND 100),
+ code text NOT NULL CHECK(length(code) BETWEEN 1 AND 100),
+ status text NOT NULL DEFAULT 'ENABLED' CHECK(status IN ('ENABLED','DISABLED')),
+ draft_version bigint NOT NULL DEFAULT 1,
+ published_version bigint,
+ revision bigint NOT NULL DEFAULT 1,
+ draft jsonb NOT NULL,
+ UNIQUE(organization_id,application_id,code), UNIQUE(id,organization_id)
+);
+CREATE TABLE public.data_policy_revisions (
+ policy_id uuid NOT NULL REFERENCES public.data_policies(id),
+ version bigint NOT NULL CHECK(version>0),
+ name text NOT NULL, code text NOT NULL,
+ created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+ PRIMARY KEY(policy_id,version)
+);
+CREATE TABLE public.data_policy_rules (
+ policy_id uuid NOT NULL, version bigint NOT NULL,
+ resource text NOT NULL, action text NOT NULL, allow jsonb NOT NULL,
+ PRIMARY KEY(policy_id,version,resource,action),
+ FOREIGN KEY(policy_id,version) REFERENCES public.data_policy_revisions(policy_id,version)
+);
+ALTER TABLE public.data_policies ADD FOREIGN KEY(id,published_version) REFERENCES public.data_policy_revisions(policy_id,version) DEFERRABLE INITIALLY DEFERRED;
+ALTER TABLE public.positions ADD CONSTRAINT positions_policy_org_unique UNIQUE(id,organization_id);
+CREATE TABLE public.position_data_policies (
+ position_id uuid NOT NULL, policy_id uuid NOT NULL, organization_id uuid NOT NULL,
+ PRIMARY KEY(position_id,policy_id),
+ FOREIGN KEY(position_id,organization_id) REFERENCES public.positions(id,organization_id),
+ FOREIGN KEY(policy_id,organization_id) REFERENCES public.data_policies(id,organization_id)
+);
+CREATE INDEX position_data_policies_policy ON public.position_data_policies(policy_id,position_id);
+CREATE FUNCTION public.reject_published_policy_edit() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN RAISE EXCEPTION 'published policy revision is immutable' USING ERRCODE='23514'; END $$;
+CREATE TRIGGER immutable_policy_revision BEFORE UPDATE OR DELETE ON public.data_policy_revisions FOR EACH ROW EXECUTE FUNCTION public.reject_published_policy_edit();
+CREATE TRIGGER immutable_policy_rule BEFORE UPDATE OR DELETE ON public.data_policy_rules FOR EACH ROW EXECUTE FUNCTION public.reject_published_policy_edit();
+CREATE FUNCTION public.guard_published_rule_insert() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+ IF EXISTS(SELECT 1 FROM public.data_policies WHERE id=NEW.policy_id AND published_version>=NEW.version) THEN
+  RAISE EXCEPTION 'cannot append to a published policy' USING ERRCODE='23514';
+ END IF;
+ RETURN NEW;
+END $$;
+CREATE TRIGGER immutable_policy_rule_insert BEFORE INSERT ON public.data_policy_rules FOR EACH ROW EXECUTE FUNCTION public.guard_published_rule_insert();
+CREATE TABLE public.data_policy_operations (
+ id uuid PRIMARY KEY CHECK(public.is_uuid_v7(id)),
+ actor_membership_id uuid NOT NULL REFERENCES public.memberships(id),
+ session_id uuid NOT NULL, kind text NOT NULL, target_id uuid NOT NULL,
+ digest text NOT NULL, result jsonb NOT NULL,
+ created_at timestamptz NOT NULL DEFAULT clock_timestamp()
+);
+CREATE TABLE public.data_policy_previews (
+ token_hash text PRIMARY KEY, operation_id uuid NOT NULL,
+ actor_membership_id uuid NOT NULL REFERENCES public.memberships(id),
+ session_id uuid NOT NULL, kind text NOT NULL, target_id uuid NOT NULL,
+ digest text NOT NULL, version text NOT NULL, expires_at timestamptz NOT NULL
+);
+CREATE INDEX data_policy_previews_expiry ON public.data_policy_previews(expires_at);
+
+-- One aggregate per exact organization member, independent of public sources.
+CREATE TABLE public.membership_customizations (
+    membership_id uuid PRIMARY KEY,
+    organization_id uuid NOT NULL,
+    revision bigint NOT NULL DEFAULT 0 CHECK (revision >= 0),
+    FOREIGN KEY (membership_id, organization_id) REFERENCES public.memberships(id, organization_id) ON DELETE CASCADE
+);
+CREATE TABLE public.membership_function_exclusions (
+    membership_id uuid NOT NULL REFERENCES public.membership_customizations(membership_id) ON DELETE CASCADE,
+    application_id uuid NOT NULL,
+    permission_id uuid NOT NULL,
+    PRIMARY KEY (membership_id, application_id, permission_id),
+    FOREIGN KEY (permission_id, application_id) REFERENCES public.application_permissions(id, application_id)
+);
+CREATE TABLE public.membership_data_restrictions (
+    membership_id uuid NOT NULL REFERENCES public.membership_customizations(membership_id) ON DELETE CASCADE,
+    application_id uuid NOT NULL REFERENCES public.applications(id),
+    resource text NOT NULL CHECK (resource ~ '^[a-z][a-z0-9_-]{0,99}$'),
+    action text NOT NULL CHECK (action ~ '^[a-z][a-z0-9_-]{0,99}$'),
+    disabled boolean NOT NULL,
+    retain jsonb CHECK (jsonb_typeof(retain) = 'object'),
+    exclude jsonb CHECK (jsonb_typeof(exclude) = 'object'),
+    PRIMARY KEY (membership_id, application_id, resource, action)
+);
+
+-- Minimal expiry projection, without granting access to identity-owned rows.
+CREATE FUNCTION public.authorization_identity_deadline(subject_ref uuid, session_ref uuid, grant_ref uuid)
+RETURNS timestamptz LANGUAGE sql STABLE SECURITY DEFINER SET search_path TO pg_catalog,public AS $$
+    SELECT LEAST(g.expires_at,s.expires_at,f.deadline,
+        (SELECT min(permission.expires_at)
+         FROM public.auth_grant_scopes gs JOIN public.auth_client_permissions permission
+           ON permission.client_id=g.client_id AND permission.resource_id=gs.resource_id
+           AND permission.scope_id=gs.scope_id
+         WHERE gs.grant_id=g.id AND gs.scope_id=ANY(g.scope_ids)))
+    FROM public.auth_grants g JOIN public.sso_sessions s ON s.id=g.source_session_id AND s.user_id=g.user_id
+    CROSS JOIN LATERAL (
+        SELECT max(LEAST(absolute_expires_at,idle_expires_at)) AS deadline
+        FROM public.auth_refresh_families WHERE grant_id=g.id AND revoked_at IS NULL
+            AND absolute_expires_at>statement_timestamp() AND idle_expires_at>statement_timestamp()
+    ) f
+    WHERE g.id=grant_ref AND g.user_id=subject_ref AND s.id=session_ref
+      AND g.revoked_at IS NULL AND s.revoked_at IS NULL AND f.deadline IS NOT NULL
+      AND g.expires_at>statement_timestamp() AND s.expires_at>statement_timestamp()
+$$;
+REVOKE ALL ON FUNCTION public.authorization_identity_deadline(uuid,uuid,uuid) FROM PUBLIC;
+
+
+CREATE TABLE IF NOT EXISTS public.data_query_endpoints (
+ application_id uuid NOT NULL REFERENCES public.applications(id) ON DELETE CASCADE,
+ menu_id uuid NOT NULL REFERENCES public.menus(id) ON DELETE CASCADE,
+ name text NOT NULL CHECK(length(name) BETWEEN 1 AND 100),
+ method text NOT NULL CHECK(method IN ('GET','POST')),
+ path text NOT NULL CHECK(path LIKE '/%' AND path NOT LIKE '//%'),
+ resource text NOT NULL, action text NOT NULL,
+ status text NOT NULL DEFAULT 'ENABLED' CHECK(status IN ('ENABLED','DISABLED')),
+ created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+ updated_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+ PRIMARY KEY (application_id, resource, action)
+);
+CREATE INDEX IF NOT EXISTS data_query_endpoints_menu ON public.data_query_endpoints(menu_id);
+
+-- Identity administration calls this only after proving the actual platform root.
+-- Resolve canonical member roles, logical exclusions and transitive dependencies.
+CREATE FUNCTION public.platform_member_function_allowed(session_ref uuid, permission_ref text)
+RETURNS boolean LANGUAGE plpgsql STABLE SECURITY DEFINER
+SET search_path TO 'pg_catalog','public' AS $$
+DECLARE allowed_permissions uuid[] := '{}'; new_permissions uuid[];
+BEGIN
+    LOOP
+    WITH context AS (
+        SELECT s.membership_id,s.tenant_id,s.organization_id FROM public.platform_sessions s
+        JOIN public.memberships m ON m.id=s.membership_id AND m.organization_id=s.organization_id
+            AND m.member_type='EMPLOYEE' AND m.status='ENABLED'
+        JOIN public.organizations o ON o.id=s.organization_id AND o.tenant_id=s.tenant_id AND o.parent_id IS NULL
+        JOIN public.tenants t ON t.id=o.tenant_id AND t.is_platform
+        WHERE s.id=session_ref AND s.member_type='EMPLOYEE' AND public.platform_session_active(s.id)
+    ), candidates AS (
+        SELECT p.id,p.application_id,p.code,
+            p.status='ENABLED' AND a.status='ENABLED' AND 'EMPLOYEE'=ANY(a.allowed_member_types)
+            AND EXISTS(SELECT 1 FROM public.tenant_applications ta WHERE ta.tenant_id=c.tenant_id AND ta.application_id=a.id)
+            AND EXISTS(SELECT 1 FROM public.organization_applications oa WHERE oa.organization_id=c.organization_id AND oa.application_id=a.id)
+            AND EXISTS(SELECT 1 FROM public.menus menu
+                JOIN public.tenant_menus tm ON tm.menu_id=menu.id AND tm.tenant_id=c.tenant_id
+                JOIN public.organization_menus om ON om.menu_id=menu.id AND om.organization_id=c.organization_id
+                WHERE menu.application_id=a.id AND menu.permission=p.code AND menu.status='ENABLED'
+                  AND EXISTS(SELECT 1 FROM public.membership_roles mr
+                    JOIN public.roles r ON r.id=mr.role_id AND r.status='ENABLED' AND r.tenant_id=c.tenant_id
+                        AND r.organization_id=c.organization_id
+                    JOIN public.role_menus rm ON rm.role_id=r.id AND rm.menu_id=menu.id
+                    WHERE mr.membership_id=c.membership_id AND mr.organization_id=c.organization_id
+                      AND mr.status='ENABLED' AND mr.valid_from<=statement_timestamp()
+                      AND (mr.valid_until IS NULL OR mr.valid_until>statement_timestamp())))
+            AND NOT EXISTS(SELECT 1 FROM public.membership_function_exclusions e
+                WHERE e.membership_id=c.membership_id AND e.application_id=a.id AND e.permission_id=p.id) AS available
+        FROM context c CROSS JOIN public.application_permissions p
+        JOIN public.applications a ON a.id=p.application_id
+    )
+    SELECT COALESCE(array_agg(c.id),'{}'::uuid[]) INTO new_permissions FROM candidates c
+        WHERE c.available AND NOT(c.id=ANY(allowed_permissions))
+        AND NOT EXISTS(SELECT 1 FROM public.application_permission_dependencies d
+            WHERE d.permission_id=c.id AND NOT(d.required_permission_id=ANY(allowed_permissions)));
+    EXIT WHEN cardinality(new_permissions)=0;
+    allowed_permissions := allowed_permissions || new_permissions;
+    END LOOP;
+    RETURN EXISTS(SELECT 1 FROM public.application_permissions p
+        WHERE p.code=permission_ref AND p.id=ANY(allowed_permissions));
+END $$;
+
+REVOKE ALL ON FUNCTION public.platform_member_function_allowed(uuid,text) FROM PUBLIC;

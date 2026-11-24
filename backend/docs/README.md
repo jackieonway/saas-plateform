@@ -14,7 +14,13 @@
 
 - [成员与访问控制](identity-and-access.md)
 - [组织层级与授权委派](organization-and-delegation.md)
-- [成员关系候选存储与隔离验证](member-relation-storage.md)
+- [成员关系存储与隔离验证](member-relation-storage.md)
+- [成员关联管理 API](member-relation-management.md)
+- [公共数据策略与岗位管理 API](data-policy-management.md)
+- [成员统一个人收缩与有效权限接口](member-customization-management.md)
+- [平台权限隔离集成验证](permission-integration-validation.md)
+- [平台权限候选核验与回退](permission-release.md)
+
 - [SSO 登录保护](login-protection.md)、[统一 OAuth/OIDC 与客户端管理](oauth-issuance.md)
 - [应用授权合同](application-authorization-contract.md)
 - [组织目录](application-organization-directory.md)

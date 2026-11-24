@@ -13,6 +13,7 @@ export interface PickerNode {
   code?: string
   status?: string
   children?: PickerNode[]
+  selectable?: boolean
 }
 
 /** 按名称过滤树(命中节点的父链保留) */
@@ -53,6 +54,7 @@ export function EntityTreePicker({
   icon,
   disabled,
   ariaLabel,
+  selectedLabel,
 }: {
   nodes: PickerNode[]
   value?: string | null
@@ -64,6 +66,7 @@ export function EntityTreePicker({
   icon?: React.ReactNode
   disabled?: boolean
   ariaLabel?: string
+  selectedLabel?: string
 }) {
   const [open, setOpen] = React.useState(false)
   const [keyword, setKeyword] = React.useState("")
@@ -93,7 +96,7 @@ export function EntityTreePicker({
         >
           <span className="flex min-w-0 items-center gap-2">
             {icon ?? <Building2 className="size-4 shrink-0 text-muted-foreground" />}
-            <span className="truncate">{selectedName ?? placeholder}</span>
+            <span className="truncate" title={selectedLabel ?? selectedName ?? undefined}>{selectedLabel ?? selectedName ?? placeholder}</span>
           </span>
           <ChevronDown className="size-4 shrink-0 opacity-50" />
         </Button>
@@ -109,7 +112,7 @@ export function EntityTreePicker({
           />
         </div>
         <ScrollArea className="h-64">
-          <div className="p-1.5">
+          <div className="p-1.5" role="tree" aria-label={ariaLabel ?? placeholder}>
             {allowClear && value && (
               <button
                 type="button"
@@ -135,6 +138,7 @@ export function EntityTreePicker({
                     onSelect(id)
                     setOpen(false)
                   }}
+                  forceOpen={!!keyword.trim()}
                 />
               ))
             )}
@@ -150,50 +154,49 @@ function PickerRow({
   depth,
   selectedId,
   onSelect,
+  forceOpen = false,
 }: {
   node: PickerNode
   depth: number
   selectedId: string | null
   onSelect: (id: string) => void
+  forceOpen?: boolean
 }) {
-  const [open, setOpen] = React.useState(depth < 2)
+  const [open, setOpen] = React.useState(depth < 2 || flattenPicker(node.children ?? []).some(n => n.id === selectedId))
   const hasChildren = !!node.children && node.children.length > 0
   const active = selectedId === node.id
   return (
-    <div>
-      <button
-        type="button"
+    <div role="treeitem" aria-selected={node.selectable !== false ? active : undefined} aria-expanded={hasChildren ? forceOpen || open : undefined}>
+      <div
         className={cn(
           "flex w-full items-center gap-1.5 rounded-md px-2 py-1.5 text-left text-sm transition-colors",
           active ? "bg-primary/10 font-medium text-primary" : "hover:bg-accent",
-          depth > 0 && "ml-3"
         )}
         style={{ paddingLeft: depth * 14 + 8 }}
-        onClick={() => onSelect(node.id)}
       >
         {hasChildren ? (
-          <span
-            role="button"
-            tabIndex={-1}
-            aria-label={open ? "折叠" : "展开"}
+          <button
+            type="button"
+            aria-label={`${open || forceOpen ? "折叠" : "展开"}${node.name}`}
+            aria-expanded={open || forceOpen}
             className="flex size-4 shrink-0 items-center justify-center text-muted-foreground"
             onClick={(e) => {
               e.stopPropagation()
               setOpen((o) => !o)
             }}
           >
-            {open ? <ChevronDown className="size-3.5" /> : <ChevronRight className="size-3.5" />}
-          </span>
+            {open || forceOpen ? <ChevronDown className="size-3.5" /> : <ChevronRight className="size-3.5" />}
+          </button>
         ) : (
           <span className="w-4 shrink-0" />
         )}
-        <span className="truncate">{node.name}</span>
+        {node.selectable === false ? <span className="min-w-0 flex-1 truncate font-medium text-muted-foreground">{node.name}</span> : <button type="button" className="min-w-0 flex-1 truncate text-left" onClick={() => onSelect(node.id)}>{node.name}</button>}
         {node.code && <span className="ml-auto shrink-0 font-mono text-xs text-muted-foreground/60">{node.code}</span>}
-      </button>
-      {hasChildren && open && (
-        <div>
+      </div>
+      {hasChildren && (open || forceOpen) && (
+        <div role="group">
           {node.children!.map((c) => (
-            <PickerRow key={c.id} node={c} depth={depth + 1} selectedId={selectedId} onSelect={onSelect} />
+            <PickerRow key={c.id} node={c} depth={depth + 1} selectedId={selectedId} onSelect={onSelect} forceOpen={forceOpen} />
           ))}
         </div>
       )}

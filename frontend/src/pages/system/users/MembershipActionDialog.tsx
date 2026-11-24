@@ -13,7 +13,6 @@ import { Textarea } from "@/components/ui/textarea"
 import { Label } from "@/components/ui/label"
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { EntityTreePicker, type PickerNode } from "@/components/EntityTreePicker"
-import { PositionSelect } from "@/components/PositionSelect"
 import { ErrorState } from "@/components/states"
 import { usersApi } from "@/api/users"
 import { newMemberPayload, type NewMemberAccount } from "./new-member-policy"
@@ -52,7 +51,6 @@ export function MembershipActionDialog({ action, namespace, capabilities, organi
   const [bindingConfirmed, setBindingConfirmed] = React.useState(false)
   const [reuseTarget, setReuseTarget] = React.useState(false)
   const [enableTarget, setEnableTarget] = React.useState(false)
-  const [position, setPosition] = React.useState("")
   const [saving, setSaving] = React.useState(false)
   const [error, setError] = React.useState<string | null>(null)
   const savingRef = React.useRef(false)
@@ -114,7 +112,7 @@ export function MembershipActionDialog({ action, namespace, capabilities, organi
     try {
       let successMessage = `${actionLabel(action)}成功`
       if (action.kind === "create") {
-        const payload = newMemberPayload(newAccount, organizationId, action.memberType, position, reason)
+        const payload = newMemberPayload(newAccount, organizationId, action.memberType, reason)
         const result = await accountOperation.run("CREATE", null, () => usersApi.create(payload))
         if (result.accountReused) successMessage = `已自动关联已有账号并新建${typeLabel(action.memberType)}`
       } else if (!source) throw new Error("源成员尚未加载")
@@ -151,9 +149,9 @@ export function MembershipActionDialog({ action, namespace, capabilities, organi
           <div className="grid gap-4 sm:grid-cols-2">
             {([['phone','电话','tel',30],['realName','姓名（新账号填写）','text',100],['username','用户名（新账号填写）','text',100],['password','初始密码（新账号填写）','password',1024],['email','邮箱（可选）','email',100]] as const).map(([key,label,type,maxLength]) => <div className="space-y-2" key={key}><Label htmlFor={`new-member-${key}`}>{label}{key === 'phone' && <span className="text-destructive"> *</span>}</Label><Input id={`new-member-${key}`} type={type} autoComplete={key === 'password' ? 'new-password' : 'off'} required={key === 'phone'} maxLength={maxLength} value={newAccount[key]} disabled={saving || accountOperation.blocked} onChange={event => setNewAccount(previous => ({...previous,[key]:event.target.value}))} />{key === 'phone' && <p className="text-xs text-muted-foreground">必填，已有账号自动识别并关联。</p>}{key === 'email' && <p className="text-xs text-muted-foreground">邮箱须唯一；电话和邮箱属于不同账号时不能合并。</p>}</div>)}
           </div>
-          <div className="space-y-2"><Label>目标组织 <span className="text-destructive">*</span></Label><EntityTreePicker nodes={organizations} value={organizationId} onSelect={id => { setOrganizationId(id ?? ""); setPosition("") }} placeholder="选择管理范围内的组织" disabled={saving || accountOperation.blocked} ariaLabel="成员目标组织" /></div>
+          <div className="space-y-2"><Label>目标组织 <span className="text-destructive">*</span></Label><EntityTreePicker nodes={organizations} value={organizationId} onSelect={id => setOrganizationId(id ?? "")} placeholder="选择管理范围内的组织" disabled={saving || accountOperation.blocked} ariaLabel="成员目标组织" /></div>
           <IdentityCard title="新增成员类型" memberType={action.memberType} />
-          {action.memberType === "EMPLOYEE" && <div className="space-y-2"><Label>岗位（可选）</Label><PositionSelect organizationId={organizationId} value={position} onChange={setPosition} disabled={saving || accountOperation.blocked} /></div>}
+          {action.memberType === "EMPLOYEE" && <p className="text-sm text-muted-foreground">先创建员工，再从员工关联配置部门、任职和角色。</p>}
         </> : source ? <>
           <div className="space-y-1 rounded-lg border p-3"><p className="text-xs text-muted-foreground">账号 ID / 组织 ID</p><p className="break-all font-mono text-xs">{source.userId}</p><p className="break-all font-mono text-xs text-muted-foreground">{source.organizationId}</p></div>
           {transition ? <div className="flex flex-col gap-2 sm:flex-row sm:items-center"><IdentityCard title={action.kind === "replaceIdentity" ? "源成员 · 完成后停用" : "源成员 · 保留原状态"} member={source} memberType={source.memberType} /><ArrowRight className="mx-auto size-4 shrink-0 text-muted-foreground sm:mx-0" /><IdentityCard title={target ? "目标成员 · 显式复用" : "目标成员 · 新增"} member={target} memberType={targetType} /></div> : <IdentityCard title="本次操作的具体成员" member={source} memberType={source.memberType} />}

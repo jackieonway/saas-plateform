@@ -40,7 +40,11 @@ struct Position {
 }
 
 const COLUMNS: &str = "p.id,p.organization_id,p.name,p.code,p.description,p.sort_order,p.status, \
-    (SELECT count(*) FROM memberships m WHERE m.organization_id=p.organization_id AND m.member_type='EMPLOYEE' AND m.position=p.name) AS member_count";
+    (SELECT count(DISTINCT a.membership_id) FROM membership_position_assignments a \
+     JOIN memberships m ON m.id=a.membership_id AND m.organization_id=a.organization_id \
+     WHERE a.position_id=p.id AND a.status='ENABLED' AND a.valid_from<=statement_timestamp() \
+       AND (a.valid_until IS NULL OR a.valid_until>statement_timestamp()) \
+       AND m.member_type='EMPLOYEE' AND m.status='ENABLED') AS member_count";
 
 async fn organizations(
     State(state): State<AppState>,
@@ -184,6 +188,11 @@ async fn create(
     validate(&body)?;
     let org = uuid7::parse_uuid(&body.organization_id)?;
     let mut tx = state.pool.begin().await?;
+    if state.config.membership_relations_enabled {
+        sqlx::query("SELECT lock_member_relation_writes()")
+            .execute(&mut *tx)
+            .await?;
+    }
     let tenant = write_authority(&mut tx, &actor, org).await?;
     let id = uuid7::new_uuid();
     sqlx::query("INSERT INTO positions(id,organization_id,name,code,description,sort_order,status) VALUES($1,$2,$3,$4,$5,$6,$7)")
@@ -218,6 +227,11 @@ async fn update(
     let id = uuid7::parse_uuid(&id)?;
     let org = uuid7::parse_uuid(&body.organization_id)?;
     let mut tx = state.pool.begin().await?;
+    if state.config.membership_relations_enabled {
+        sqlx::query("SELECT lock_member_relation_writes()")
+            .execute(&mut *tx)
+            .await?;
+    }
     let tenant = write_authority(&mut tx, &actor, org).await?;
     let before: Position = sqlx::query_as(&format!(
         "SELECT {COLUMNS} FROM positions p WHERE p.id=$1 AND p.organization_id=$2 FOR UPDATE OF p"
@@ -229,10 +243,6 @@ async fn update(
     .ok_or_else(|| AppError::not_found("岗位不存在"))?;
     sqlx::query("UPDATE positions SET name=$2,code=$3,description=$4,sort_order=$5,status=$6,updated_at=now() WHERE id=$1")
         .bind(id).bind(body.name.trim()).bind(&body.code).bind(&body.description).bind(body.sort_order).bind(&body.status).execute(&mut *tx).await.map_err(database_error)?;
-    if before.name != body.name.trim() {
-        sqlx::query("UPDATE memberships SET position=$3,updated_at=now() WHERE organization_id=$1 AND member_type='EMPLOYEE' AND position=$2")
-            .bind(org).bind(&before.name).bind(body.name.trim()).execute(&mut *tx).await?;
-    }
     let after: Position =
         sqlx::query_as(&format!("SELECT {COLUMNS} FROM positions p WHERE p.id=$1"))
             .bind(id)
@@ -265,6 +275,11 @@ async fn delete(
         .await?
         .ok_or_else(|| AppError::not_found("岗位不存在"))?;
     let mut tx = state.pool.begin().await?;
+    if state.config.membership_relations_enabled {
+        sqlx::query("SELECT lock_member_relation_writes()")
+            .execute(&mut *tx)
+            .await?;
+    }
     let tenant = write_authority(&mut tx, &actor, org).await?;
     let before: Position = sqlx::query_as(&format!(
         "SELECT {COLUMNS} FROM positions p WHERE p.id=$1 FOR UPDATE OF p"
@@ -274,8 +289,8 @@ async fn delete(
     .await?
     .ok_or_else(|| AppError::not_found("岗位不存在"))?;
     // 锁取得后重新查询引用；等待期间可能已有员工完成岗位分配。
-    let used: bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM memberships WHERE organization_id=$1 AND member_type='EMPLOYEE' AND position=$2)")
-        .bind(org).bind(&before.name).fetch_one(&mut *tx).await?;
+    let used: bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM membership_position_assignments a JOIN memberships m ON m.id=a.membership_id AND m.organization_id=a.organization_id WHERE a.position_id=$1 AND a.status='ENABLED' AND a.valid_from<=statement_timestamp() AND (a.valid_until IS NULL OR a.valid_until>statement_timestamp()) AND m.member_type='EMPLOYEE' AND m.status='ENABLED')")
+        .bind(id).fetch_one(&mut *tx).await?;
     if used {
         return Err(AppError::conflict(
             "岗位仍有员工使用，请先调整员工岗位或停用岗位",

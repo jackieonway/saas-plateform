@@ -143,7 +143,7 @@ async fn org_audit_snapshot(
          UNION ALL SELECT o.id FROM organizations o JOIN subtree s ON o.parent_id=s.id) \
          SELECT (SELECT count(*) FROM memberships WHERE organization_id=$1), \
          (SELECT count(*) FROM roles WHERE organization_id=$1), \
-         (SELECT count(*) FROM user_roles WHERE organization_id=$1), \
+         (SELECT count(*) FROM membership_roles WHERE organization_id=$1), \
          (SELECT count(*) FROM organization_applications WHERE organization_id=$1), \
          (SELECT count(*) FROM organization_menus WHERE organization_id=$1), \
          (SELECT count(*) FROM subtree), \

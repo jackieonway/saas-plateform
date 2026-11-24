@@ -47,6 +47,7 @@ pub struct Config {
     pub resource_service_attempts_per_minute: usize,
     /// Writes outside isolated test fixtures require a verified Phase 6 receipt.
     pub membership_lifecycle_enabled: bool,
+    pub membership_relations_enabled: bool,
     pub customer_memberships_enabled: bool,
     pub dual_memberships_enabled: bool,
     /// Explicit CUSTOMER_PROFILE registration uses internal OAuth client IDs.
@@ -563,6 +564,7 @@ impl Config {
                 1000000,
             )? as usize,
             membership_lifecycle_enabled: boolean(env, "MEMBERSHIP_LIFECYCLE_ENABLED", false)?,
+            membership_relations_enabled: boolean(env, "MEMBERSHIP_RELATIONS_ENABLED", false)?,
             customer_memberships_enabled: boolean(env, "CUSTOMER_MEMBERSHIPS_ENABLED", false)?,
             dual_memberships_enabled: boolean(env, "DUAL_MEMBERSHIPS_ENABLED", false)?,
             customer_profile_client_ref: optional_v7(env, "CUSTOMER_PROFILE_CLIENT_REF")?,
@@ -664,6 +666,10 @@ impl Config {
             static_dir: value(env, "STATIC_DIR", ""),
             micro_apps_dir: value(env, "MICRO_APPS_DIR", ""),
         };
+        anyhow::ensure!(
+            !config.membership_relations_enabled || config.membership_lifecycle_enabled,
+            "MEMBERSHIP_RELATIONS_ENABLED requires MEMBERSHIP_LIFECYCLE_ENABLED"
+        );
         if config.membership_lifecycle_enabled
             || config.customer_memberships_enabled
             || config.dual_memberships_enabled
@@ -1168,6 +1174,27 @@ pub type SharedConfig = Arc<Config>;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn member_relation_candidate_is_isolated() {
+        assert!(
+            !Config::from_values(&HashMap::new())
+                .unwrap()
+                .membership_relations_enabled
+        );
+        for app in ["development", "production", "test"] {
+            let mut values = production();
+            values.insert("APP_ENV".into(), app.into());
+            values.insert("MEMBERSHIP_RELATIONS_ENABLED".into(), "true".into());
+            assert!(Config::from_values(&values).is_err());
+            values.insert("MEMBERSHIP_LIFECYCLE_ENABLED".into(), "true".into());
+            assert!(
+                Config::from_values(&values)
+                    .unwrap()
+                    .membership_relations_enabled
+            );
+        }
+    }
 
     fn imported() -> HashMap<String, String> {
         [

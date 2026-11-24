@@ -10,8 +10,9 @@ import { EmptyState } from "@/components/states"
 import { openExternalLink } from "@/lib/external-link"
 import { useApplicationNavigation } from "@/hooks/use-application-navigation"
 import { invalidateApplicationSelection } from "@/lib/application-navigation"
-import { routeMenuAccess, type RouteAuthorizationInput } from "@/lib/route-policy"
+import { routeMenuAccess } from "@/lib/route-policy"
 import { cn } from "@/lib/utils"
+import { navigationMenuTree } from "@/lib/navigation-menu-tree"
 import type { AppBrief, MenuNode } from "@/api/types"
 
 function readCollapsedMenus(storageKey: string | null): Set<string> {
@@ -40,15 +41,6 @@ function filterMenus(nodes: MenuNode[], keyword: string): MenuNode[] {
   return walk(nodes)
 }
 
-function authorizedMenus(nodes: MenuNode[], policy: RouteAuthorizationInput): MenuNode[] {
-  return nodes.flatMap((node) => {
-    if (node.visible === false || node.type === "BUTTON") return []
-    const children = authorizedMenus(node.children ?? [], policy)
-    if (children.length || routeMenuAccess(node, policy)) return [{ ...node, children }]
-    return []
-  })
-}
-
 /** 应用侧边栏(248px,深色):菜单树导航 */
 export function AppSidebar({
   app,
@@ -75,7 +67,7 @@ export function AppSidebar({
   const [keyword, setKeyword] = React.useState("")
   const { pathname } = useLocation()
   const { navigateTo: go, access, policyInput } = useApplicationNavigation()
-  const filtered = filterMenus(authorizedMenus(menus, policyInput), keyword)
+  const filtered = filterMenus(navigationMenuTree(menus, policyInput), keyword)
   const openMenu = (node: MenuNode) => {
     if (!routeMenuAccess(node, policyInput)) return
     invalidateApplicationSelection()

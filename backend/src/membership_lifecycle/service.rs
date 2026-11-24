@@ -18,7 +18,10 @@ use crate::state::AppState;
 use crate::util::{audit, uuid7};
 
 const COLUMNS: &str = "m.id, m.user_id, m.organization_id, m.member_type, m.status, \
-    m.identity_version, m.department_id, COALESCE(m.position,'') AS position, m.updated_at, \
+    m.identity_version, \
+    (SELECT md.department_id FROM membership_departments md WHERE md.membership_id=m.id AND md.organization_id=m.organization_id AND md.status='ENABLED' AND md.is_primary AND md.valid_from<=statement_timestamp() AND (md.valid_until IS NULL OR md.valid_until>statement_timestamp()) ORDER BY md.valid_from DESC,md.id LIMIT 1) AS department_id, \
+    COALESCE((SELECT p.name FROM membership_position_assignments mpa JOIN positions p ON p.id=mpa.position_id AND p.organization_id=mpa.organization_id WHERE mpa.membership_id=m.id AND mpa.organization_id=m.organization_id AND mpa.status='ENABLED' AND p.status='ENABLED' AND mpa.valid_from<=statement_timestamp() AND (mpa.valid_until IS NULL OR mpa.valid_until>statement_timestamp()) ORDER BY mpa.valid_from DESC,mpa.id LIMIT 1),'') AS position, \
+    m.updated_at, \
     (SELECT u.username FROM users u WHERE u.id=m.user_id) AS username, \
     (SELECT COALESCE(u.real_name,'') FROM users u WHERE u.id=m.user_id) AS real_name, \
     (SELECT COALESCE(u.phone,'') FROM users u WHERE u.id=m.user_id) AS phone, \
@@ -30,8 +33,6 @@ pub(crate) struct NewAccountMembership {
     #[serde(deserialize_with = "uuid7::deserialize")]
     pub organization_id: Uuid,
     pub member_type: MemberType,
-    #[serde(default)]
-    pub position: String,
     pub reason: String,
 }
 
@@ -61,22 +62,9 @@ pub(crate) async fn validate_new_account_membership(
     }
     creation_gate(state, input.member_type)?;
     validate_reason(&input.reason)?;
-    if input.position.trim().chars().count() > 50 {
-        return Err(AppError::bad_request("岗位名称最多 50 字符"));
-    }
-    if input.member_type == MemberType::Customer && !input.position.trim().is_empty() {
-        return Err(AppError::bad_request("客户身份不得绑定员工岗位"));
-    }
     let tenant = authority_in_tx(tx, actor, input.organization_id, &[input.member_type])
         .await?
         .tenant_id;
-    crate::routes::positions::validate_assignment(
-        tx,
-        input.organization_id,
-        input.position.trim(),
-        None,
-    )
-    .await?;
     Ok(tenant)
 }
 
@@ -106,10 +94,6 @@ pub(super) struct CreateMembership {
     #[serde(deserialize_with = "uuid7::deserialize")]
     organization_id: Uuid,
     member_type: MemberType,
-    #[serde(default, deserialize_with = "uuid7::deserialize_optional")]
-    department_id: Option<Uuid>,
-    #[serde(default)]
-    position: String,
     #[serde(default)]
     account_binding_confirmed: bool,
     binding_source: Option<String>,
@@ -134,8 +118,6 @@ pub(crate) async fn bind_account_by_phone(
             user_id,
             organization_id: input.organization_id,
             member_type: input.member_type,
-            department_id: None,
-            position: input.position.clone(),
             account_binding_confirmed: true,
             binding_source: Some("管理员按唯一电话自动匹配已有账号".into()),
             reason: input.reason.clone(),
@@ -278,7 +260,7 @@ async fn lock_users(
     }
 }
 
-/// A legacy employee-only writer must hold the account lock before calling.
+/// Employee creation must hold the account lock before calling.
 /// It may not create an employee beside a customer while dual creation is off.
 pub(crate) async fn ensure_employee_creation_allowed_in_tx(
     tx: &mut Transaction<'_, Postgres>,
@@ -489,7 +471,10 @@ pub(super) async fn list(
     }
     let (page, size, offset) = paging(params);
     let keyword = params.get("keyword").map(String::as_str).unwrap_or("");
-    let predicate = "($1::uuid IS NULL OR m.organization_id=$1) \
+    let (mut tx, member_filter, read_proof) =
+        access::member_read(state, actor, crate::data_policies::query_catalog::LIST).await?;
+    let predicate = format!(
+        "({member_filter}) AND ($1::uuid IS NULL OR m.organization_id=$1) \
          AND ($2::uuid IS NULL OR m.user_id=$2) \
          AND ($3::uuid[] IS NULL OR m.organization_id=ANY($3)) \
          AND m.member_type=ANY($4::text[]) \
@@ -497,7 +482,8 @@ pub(super) async fn list(
          AND ($6::uuid IS NULL OR o.tenant_id=$6) \
          AND ($7='' OR EXISTS(SELECT 1 FROM users u WHERE u.id=m.user_id \
              AND (u.username ILIKE '%'||$7||'%' OR u.real_name ILIKE '%'||$7||'%' \
-                 OR u.phone ILIKE '%'||$7||'%' OR u.email ILIKE '%'||$7||'%')))";
+                  OR u.phone ILIKE '%'||$7||'%' OR u.email ILIKE '%'||$7||'%')))"
+    );
     let rows: Vec<Membership> = sqlx::query_as(&format!(
         "SELECT {COLUMNS} FROM memberships m JOIN organizations o ON o.id=m.organization_id \
          WHERE {predicate} ORDER BY m.id LIMIT $8 OFFSET $9"
@@ -511,14 +497,16 @@ pub(super) async fn list(
     .bind(keyword)
     .bind(size)
     .bind(offset)
-    .fetch_all(&state.pool)
+    .fetch_all(&mut *tx)
     .await?;
     let total: i64 = sqlx::query_scalar(&format!(
         "SELECT count(*) FROM memberships m JOIN organizations o ON o.id=m.organization_id WHERE {predicate}"
     ))
     .bind(organization_id).bind(user_id).bind(scope.as_deref())
     .bind(&member_types).bind(status.map(MembershipStatus::as_str))
-    .bind(tenant_id).bind(keyword).fetch_one(&state.pool).await?;
+    .bind(tenant_id).bind(keyword).fetch_one(&mut *tx).await?;
+    tx.commit().await?;
+    read_proof.revalidate_native(state).await?;
     Ok(page_json(
         rows.iter().map(|row| json!(row)).collect(),
         total,
@@ -533,14 +521,22 @@ pub(super) async fn detail(
     id: Uuid,
 ) -> Result<Value, AppError> {
     authorize(state, actor, false).await?;
-    let row = locate(state, id).await?;
-    let kind = MemberType::from_str(&row.member_type).map_err(|_| AppError::Unavailable)?;
-    state
-        .require(actor, access::permission(kind, false))
-        .await?;
-    state
-        .ensure_org_scope(actor, row.organization_id, "成员身份")
-        .await?;
+    let scope = state.scoped_org_ids(actor).await?;
+    let (mut tx, member_filter, read_proof) =
+        access::member_read(state, actor, crate::data_policies::query_catalog::DETAIL).await?;
+    // 在解析对象时直接收缩，避免先读出越界成员再检查。
+    let row: Membership = sqlx::query_as(&format!(
+        "SELECT {COLUMNS} FROM memberships m JOIN organizations o ON o.id=m.organization_id \
+         WHERE m.id=$1 AND ($2::uuid[] IS NULL OR m.organization_id=ANY($2)) \
+         AND ({member_filter})"
+    ))
+    .bind(id)
+    .bind(scope.as_deref())
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(|| AppError::not_found("成员身份不存在"))?;
+    tx.commit().await?;
+    read_proof.revalidate_native(state).await?;
     Ok(json!(row))
 }
 
@@ -549,8 +545,6 @@ async fn insert(
     user_id: Uuid,
     organization_id: Uuid,
     member_type: MemberType,
-    department_id: Option<Uuid>,
-    position: &str,
 ) -> Result<Membership, AppError> {
     let phone: String = sqlx::query_scalar("SELECT COALESCE(phone,'') FROM users WHERE id=$1")
         .bind(user_id)
@@ -559,11 +553,15 @@ async fn insert(
     validate_member_phone(&phone)?;
     let id = uuid7::new_uuid();
     sqlx::query(
-        "INSERT INTO memberships (id,user_id,organization_id,member_type,status,identity_version,department_id,position) \
-         VALUES ($1,$2,$3,$4,'ENABLED',1,$5,$6)",
+        "INSERT INTO memberships (id,user_id,organization_id,member_type,status,identity_version) \
+         VALUES ($1,$2,$3,$4,'ENABLED',1)",
     )
-    .bind(id).bind(user_id).bind(organization_id).bind(member_type.as_str())
-    .bind(department_id).bind(position).execute(&mut **tx).await?;
+    .bind(id)
+    .bind(user_id)
+    .bind(organization_id)
+    .bind(member_type.as_str())
+    .execute(&mut **tx)
+    .await?;
     fetch_in_tx(tx, id).await
 }
 
@@ -590,16 +588,12 @@ pub(super) async fn create(
         input.account_binding_confirmed,
         input.binding_source.as_deref(),
     )?;
-    let position = input.position.trim();
-    if position.chars().count() > 50 {
-        return Err(AppError::bad_request("岗位名称最多 50 字符"));
-    }
-    if input.member_type == MemberType::Customer
-        && (input.department_id.is_some() || !position.is_empty())
-    {
-        return Err(AppError::bad_request("客户身份不得绑定员工部门或岗位"));
-    }
     let mut tx = state.pool.begin().await?;
+    if state.config.membership_relations_enabled {
+        sqlx::query("SELECT lock_member_relation_writes()")
+            .execute(&mut *tx)
+            .await?;
+    }
     let authority =
         authority_in_tx(&mut tx, actor, input.organization_id, &[input.member_type]).await?;
     lock_users(&mut tx, actor, input.user_id, true).await?;
@@ -630,26 +624,11 @@ pub(super) async fn create(
     if !members.is_empty() && !state.config.dual_memberships_enabled {
         return Err(AppError::forbidden("同组织第二身份创建尚未开放"));
     }
-    if let Some(department_id) = input.department_id {
-        let valid: Option<Uuid> =
-            sqlx::query_scalar("SELECT id FROM departments WHERE id=$1 AND organization_id=$2")
-                .bind(department_id)
-                .bind(input.organization_id)
-                .fetch_optional(&mut *tx)
-                .await?;
-        if valid.is_none() {
-            return Err(AppError::bad_request("部门必须属于成员组织"));
-        }
-    }
-    crate::routes::positions::validate_assignment(&mut tx, input.organization_id, position, None)
-        .await?;
     let row = insert(
         &mut tx,
         input.user_id,
         input.organization_id,
         input.member_type,
-        input.department_id,
-        position,
     )
     .await?;
     audit_change(
@@ -714,6 +693,11 @@ pub(super) async fn change_status(
     let located = locate(state, id).await?;
     protect_current_employee(actor, &located)?;
     let mut tx = state.pool.begin().await?;
+    if state.config.membership_relations_enabled {
+        sqlx::query("SELECT lock_member_relation_writes()")
+            .execute(&mut *tx)
+            .await?;
+    }
     let authority = authority_in_tx(
         &mut tx,
         actor,
@@ -767,6 +751,11 @@ pub(super) async fn delete(
     let located = locate(state, id).await?;
     protect_current_employee(actor, &located)?;
     let mut tx = state.pool.begin().await?;
+    if state.config.membership_relations_enabled {
+        sqlx::query("SELECT lock_member_relation_writes()")
+            .execute(&mut *tx)
+            .await?;
+    }
     let authority = authority_in_tx(
         &mut tx,
         actor,
@@ -790,7 +779,6 @@ pub(super) async fn delete(
         .bind(id)
         .execute(&mut *tx)
         .await?;
-    cleanup_departed_employee_roles(&mut tx, before).await?;
     audit_change(
         &mut tx,
         actor,
@@ -832,6 +820,11 @@ pub(super) async fn transition(
         protect_current_employee(actor, &located)?;
     }
     let mut tx = state.pool.begin().await?;
+    if state.config.membership_relations_enabled {
+        sqlx::query("SELECT lock_member_relation_writes()")
+            .execute(&mut *tx)
+            .await?;
+    }
     let authority = authority_in_tx(
         &mut tx,
         actor,
@@ -874,8 +867,6 @@ pub(super) async fn transition(
             // A lifecycle conversion does not restore a departed employee's
             // stored role configuration. Other supported organization roles
             // remain untouched by the precise cleanup below.
-            cleanup_departed_employee_roles(&mut tx, existing).await?;
-            clear_membership_grants(&mut tx, existing.id).await?;
             update_status(&mut tx, existing, MembershipStatus::Enabled).await?
         } else {
             existing.clone()
@@ -889,15 +880,11 @@ pub(super) async fn transition(
             source.user_id,
             source.organization_id,
             input.member_type,
-            None,
-            "",
         )
         .await?
     };
     let source_after = if replacing {
         let disabled = update_status(&mut tx, source, MembershipStatus::Disabled).await?;
-        cleanup_departed_employee_roles(&mut tx, source).await?;
-        clear_membership_grants(&mut tx, source.id).await?;
         disabled
     } else {
         source.clone()
@@ -924,66 +911,6 @@ pub(super) async fn transition(
     let mut result = json!(target);
     result["sourceMembershipId"] = json!(source.id);
     Ok(result)
-}
-
-async fn clear_membership_grants(
-    tx: &mut Transaction<'_, Postgres>,
-    membership_id: Uuid,
-) -> Result<(), AppError> {
-    sqlx::query("DELETE FROM membership_data_grants WHERE membership_id=$1")
-        .bind(membership_id)
-        .execute(&mut **tx)
-        .await?;
-    Ok(())
-}
-
-/// A role attached to an ancestor continues to be supported by another active
-/// employee under that ancestor. Customers never provide that support.
-async fn cleanup_departed_employee_roles(
-    tx: &mut Transaction<'_, Postgres>,
-    row: &Membership,
-) -> Result<(), AppError> {
-    if row.member_type != "EMPLOYEE" {
-        return Ok(());
-    }
-    cleanup_employee_roles_after_departure_in_tx(tx, row.user_id, &[row.organization_id]).await
-}
-
-/// The caller holds the account lock and has completed all employee changes.
-/// Evaluate the final active support set once, so bulk moves retain an ancestor
-/// role supported by a newly retained or added employee in another organization.
-pub(crate) async fn cleanup_employee_roles_after_departure_in_tx(
-    tx: &mut Transaction<'_, Postgres>,
-    user_id: Uuid,
-    departed_orgs: &[Uuid],
-) -> Result<(), AppError> {
-    if departed_orgs.is_empty() {
-        return Ok(());
-    }
-    sqlx::query(
-        "WITH RECURSIVE supported AS ( \
-         SELECT o.id,o.parent_id,o.tenant_id FROM memberships m \
-         JOIN organizations o ON o.id=m.organization_id \
-         JOIN users u ON u.id=m.user_id JOIN tenants t ON t.id=o.tenant_id \
-         WHERE m.user_id=$1 AND m.member_type='EMPLOYEE' \
-         AND m.status='ENABLED' AND u.status='ENABLED' AND t.status='ENABLED' \
-         AND (t.expires_at IS NULL OR t.expires_at>clock_timestamp()) AND org_chain_active(o.id) \
-         AND (org_chain_expires_at(o.id) IS NULL OR org_chain_expires_at(o.id)>clock_timestamp()) \
-         UNION SELECT p.id,p.parent_id,p.tenant_id FROM organizations p \
-         JOIN supported s ON s.parent_id=p.id AND s.tenant_id=p.tenant_id), \
-         departed AS ( \
-         SELECT id,parent_id,tenant_id FROM organizations WHERE id=ANY($2) \
-         UNION SELECT p.id,p.parent_id,p.tenant_id FROM organizations p \
-         JOIN departed d ON d.parent_id=p.id AND d.tenant_id=p.tenant_id) \
-         DELETE FROM user_roles ur WHERE ur.user_id=$1 \
-         AND ur.organization_id IN (SELECT id FROM departed) \
-         AND ur.organization_id NOT IN (SELECT id FROM supported)",
-    )
-    .bind(user_id)
-    .bind(departed_orgs)
-    .execute(&mut **tx)
-    .await?;
-    Ok(())
 }
 
 fn redact_contacts(mut value: Value) -> Value {

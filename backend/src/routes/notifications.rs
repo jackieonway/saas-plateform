@@ -373,7 +373,7 @@ async fn app_publish(
         ),
     };
     let result = notifications::publish(
-        &state.pool,
+        &state,
         actor,
         body,
         &audit::client_ip(&headers),
@@ -426,7 +426,7 @@ async fn send(
         link: body.link,
     };
     let result = notifications::publish(
-        &state.pool,
+        &state,
         actor,
         body,
         &audit::client_ip(&headers),

@@ -25,10 +25,6 @@ export function assertAuthorizationWritable(data: AuthorizationResp | undefined)
 export async function refreshAuthorizationViews(queryClient: Pick<QueryClient, "invalidateQueries">): Promise<void> {
   await Promise.all([
     "profile", "permissions", "auth-menus", "authorizations", "role-menu-options",
-    "role-menus", "roles", "role-users", "user-roles", "menus-tree", "tenants",
+    "role-menus", "roles", "menus-tree", "tenants",
   ].map(name => queryClient.invalidateQueries({ queryKey: [name] })))
-}
-
-export function canMaintainDataGrants(platformContext: boolean | undefined, permissions: ReadonlySet<string>): boolean {
-  return platformContext === true && permissions.has("system:data-grant:write")
 }

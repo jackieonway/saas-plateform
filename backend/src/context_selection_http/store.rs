@@ -204,6 +204,7 @@ pub(super) struct Choice {
     tenant_name: String,
     organization_name: String,
     organization_path: String,
+    organization_ancestors: serde_json::Value,
 }
 
 #[derive(sqlx::FromRow)]
@@ -215,6 +216,7 @@ struct Row {
     tenant_name: String,
     organization_name: String,
     organization_path: String,
+    organization_ancestors: serde_json::Value,
 }
 
 pub(super) async fn members(
@@ -231,7 +233,11 @@ pub(super) async fn members(
         .application
         .as_ref()
         .map(|v| v.id.uuid());
-    let rows:Vec<Row>=sqlx::query_as("SELECT m.id AS membership_id,m.organization_id,o.tenant_id,m.identity_version,t.name AS tenant_name,o.name AS organization_name,COALESCE(org_path(o.id),'') AS organization_path FROM memberships m JOIN organizations o ON o.id=m.organization_id JOIN tenants t ON t.id=o.tenant_id WHERE m.user_id=$1 AND m.member_type=$2 AND identity_binding_active($1,t.id,o.id,$3,m.id,$2,m.identity_version) AND ($4::uuid IS NULL OR (EXISTS(SELECT 1 FROM tenant_applications WHERE tenant_id=t.id AND application_id=$4) AND EXISTS(SELECT 1 FROM organization_applications WHERE organization_id=o.id AND application_id=$4))) AND ($5::uuid IS NULL OR m.id=$5) ORDER BY t.name,o.name,m.id LIMIT 257")
+    let rows:Vec<Row>=sqlx::query_as("SELECT m.id AS membership_id,m.organization_id,o.tenant_id,m.identity_version,t.name AS tenant_name,o.name AS organization_name,COALESCE(org_path(o.id),'') AS organization_path, \
+        (WITH RECURSIVE chain AS (SELECT id,parent_id,name,0 AS depth FROM organizations WHERE id=o.id \
+         UNION ALL SELECT p.id,p.parent_id,p.name,c.depth+1 FROM organizations p JOIN chain c ON p.id=c.parent_id WHERE p.tenant_id=o.tenant_id) \
+         SELECT jsonb_agg(jsonb_build_object('id',id,'parentId',parent_id,'name',name) ORDER BY depth DESC) FROM chain) AS organization_ancestors \
+        FROM memberships m JOIN organizations o ON o.id=m.organization_id JOIN tenants t ON t.id=o.tenant_id WHERE m.user_id=$1 AND m.member_type=$2 AND identity_binding_active($1,t.id,o.id,$3,m.id,$2,m.identity_version) AND ($4::uuid IS NULL OR (EXISTS(SELECT 1 FROM tenant_applications WHERE tenant_id=t.id AND application_id=$4) AND EXISTS(SELECT 1 FROM organization_applications WHERE organization_id=o.id AND application_id=$4))) AND ($5::uuid IS NULL OR m.id=$5) ORDER BY t.name,o.name,m.id LIMIT 257")
         .bind(binding.source.user_id.uuid()).bind(member_type).bind(binding.source.account_version.value()).bind(application).bind(selected.map(Id::uuid)).fetch_all(&mut **tx).await?;
     if rows.len() > 256 {
         return Err(AppError::bad_request("可选身份过多，请收窄 RP 应用范围"));
@@ -250,6 +256,7 @@ pub(super) async fn members(
                 tenant_name: r.tenant_name,
                 organization_name: r.organization_name,
                 organization_path: r.organization_path,
+                organization_ancestors: r.organization_ancestors,
             })
         })
         .collect()

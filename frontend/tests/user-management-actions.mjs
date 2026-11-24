@@ -45,17 +45,17 @@ const account = { username: 'member', password: 'Member-Password9!', realName: '
 
 test('employee and customer creation require a phone and send the requested identity', () => {
   for (const type of ['EMPLOYEE', 'CUSTOMER']) {
-    assert.throws(() => newMemberPayload({...account,phone:''}, organization, type, '', ''), /电话必填/)
-    assert.throws(() => newMemberPayload({...account,phone:' () - '}, organization, type, '', ''), /电话必填/)
-    const payload = newMemberPayload(account, organization, type, '岗位', '')
+    assert.throws(() => newMemberPayload({...account,phone:''}, organization, type, ''), /电话必填/)
+    assert.throws(() => newMemberPayload({...account,phone:' () - '}, organization, type, ''), /电话必填/)
+    const payload = newMemberPayload(account, organization, type, '')
     assert.equal(payload.membership.memberType, type)
     assert.equal(payload.membership.organizationId, organization)
-    assert.equal(payload.membership.position, type === 'EMPLOYEE' ? '岗位' : '')
+    assert.equal(Object.hasOwn(payload.membership, 'position'), false)
     assert.ok(payload.membership.reason)
     assert.equal(payload.email, '')
   }
-  assert.throws(() => newMemberPayload({...account,email:'bad-email'},organization,'EMPLOYEE','',''), /邮箱格式/)
-  const automatic = newMemberPayload({username:'',password:'',realName:'',email:'',phone:account.phone},organization,'CUSTOMER','','')
+  assert.throws(() => newMemberPayload({...account,email:'bad-email'},organization,'EMPLOYEE',''), /邮箱格式/)
+  const automatic = newMemberPayload({username:'',password:'',realName:'',email:'',phone:account.phone},organization,'CUSTOMER','')
   assert.equal(automatic.phone,account.phone)
   assert.equal(automatic.username,'')
 })

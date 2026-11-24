@@ -11,7 +11,7 @@ const ROUTE_PERMISSIONS: Readonly<Record<string, string>> = {
   "/system/departments": "system:department",
   "/system/positions": "system:position",
   "/system/authorizations": "system:authorization",
-  "/system/data-grants": "system:data-grant:read",
+  "/system/data-policies": "system:data-policy:read",
   "/system/users": "system:user",
   "/system/customers": "system:customer",
   "/system/roles": "system:role",

@@ -254,11 +254,7 @@ async fn lookup_inner(
     {
         return Err(AppError::Unavailable);
     }
-    let context_deadline = context["expiresAt"]
-        .as_str()
-        .and_then(|v| DateTime::parse_from_rfc3339(v).ok())
-        .ok_or_else(|| AppError::unauthorized("应用上下文期限无效"))?
-        .with_timezone(&Utc);
+    let context_deadline = crate::directory_authorization::context_deadline(&checked)?;
     deadline = deadline
         .min(context_deadline)
         .min(checked.binding.expires_at);

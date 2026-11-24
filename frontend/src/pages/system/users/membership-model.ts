@@ -94,7 +94,8 @@ export function parseMembershipRecord(value: unknown): MembershipRecord {
 }
 
 export function parseMembershipCapabilities(value: unknown): MembershipCapabilities {
-  const input = exact(value, ["lifecycleEnabled", "customerMembershipsEnabled", "dualMembershipsEnabled", "employee", "customer", "canAssignRoles", "canManageAccount", "canResetPassword"])
+  const hasRelations = Object.hasOwn(object(value), "employeeRelations")
+  const input = exact(value, [...(hasRelations ? ["employeeRelations"] : []), "lifecycleEnabled", "customerMembershipsEnabled", "dualMembershipsEnabled", "employee", "customer", "canAssignRoles", "canManageAccount", "canResetPassword"])
   for (const key of ["lifecycleEnabled", "customerMembershipsEnabled", "dualMembershipsEnabled", "canAssignRoles", "canManageAccount", "canResetPassword"]) {
     if (typeof input[key] !== "boolean") invalid("成员生命周期能力响应无效")
   }
@@ -103,7 +104,14 @@ export function parseMembershipCapabilities(value: unknown): MembershipCapabilit
     if (typeof item.canRead !== "boolean" || typeof item.canWrite !== "boolean") invalid("成员类型权限响应无效")
     return { canRead: item.canRead as boolean, canWrite: item.canWrite as boolean }
   }
+  const relations = hasRelations ? exact(input.employeeRelations, ["enabled", "canReadDepartments", "canReadPositions"]) : undefined
+  if (relations && Object.values(relations).some(value => typeof value !== "boolean")) invalid("员工关联能力响应无效")
   return {
+    ...(relations ? { employeeRelations: {
+      enabled: relations.enabled === true,
+      canReadDepartments: relations.canReadDepartments === true,
+      canReadPositions: relations.canReadPositions === true,
+    } } : {}),
     lifecycleEnabled: input.lifecycleEnabled as boolean,
     customerMembershipsEnabled: input.customerMembershipsEnabled as boolean,
     dualMembershipsEnabled: input.dualMembershipsEnabled as boolean,
@@ -135,15 +143,14 @@ export function parseMembershipDeleteResult(value: unknown): MembershipDeleteRes
 }
 
 export function canonicalCreateMembershipBody(value: unknown): CreateMembershipBody {
-  const input = object(value), type = memberType(input.memberType)
-  const position = text(input.position ?? "").trim()
-  const departmentId = input.departmentId === undefined || input.departmentId === null ? null : membershipId(input.departmentId)
-  if ([...position].length > 50) invalid("岗位名称最多 50 字符")
-  if (type === "CUSTOMER" && (departmentId !== null || position !== "")) invalid("客户身份不得绑定员工部门或岗位")
+  const raw = object(value), type = memberType(raw.memberType)
+  const input = exact(raw, type === "CUSTOMER"
+    ? ["userId", "organizationId", "memberType", "reason", "accountBindingConfirmed", "bindingSource"]
+    : ["userId", "organizationId", "memberType", "reason"])
   return {
     userId: membershipId(input.userId), organizationId: membershipId(input.organizationId),
     memberType: type, reason: reason(input.reason),
-    ...(type === "EMPLOYEE" ? { departmentId, position } : customerBinding(input, type)),
+    ...(type === "CUSTOMER" ? customerBinding(input, type) : {}),
   }
 }
 

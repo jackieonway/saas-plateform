@@ -1,3 +1,5 @@
+import { MemberCustomizationsDialog } from "./MemberCustomizationsDialog"
+import { EmployeeRelationsDialog } from "./EmployeeRelationsDialog"
 import * as React from "react"
 import { useMutation, useQueries, useQuery, useQueryClient } from "@tanstack/react-query"
 import { useForm } from "react-hook-form"
@@ -71,7 +73,6 @@ import { useTableDensity, DENSITY_BODY_CLASS } from "@/hooks/use-table-density"
 import { useColumnVisibility, type ColumnDef } from "@/hooks/use-column-visibility"
 import { useAuthStore } from "@/stores/auth"
 import { usersApi } from "@/api/users"
-import { rolesApi } from "@/api/roles"
 import { tenantsApi } from "@/api/tenants"
 import { organizationsApi } from "@/api/organizations"
 import { departmentsApi } from "@/api/departments"
@@ -118,16 +119,22 @@ function employeeMemberships(user: UserRecord, enabledOnly = false) {
 
 export default function UsersPage() {
   const namespace = useAuthStore(state => state.contextKey)
-  return <MemberManagementPage key={`${namespace}:EMPLOYEE`} memberType="EMPLOYEE" />
+  const session = useAuthStore(state => state.sessionId)
+  const epoch = useAuthStore(state => state.contextEpoch)
+  return <MemberManagementPage key={JSON.stringify([session, namespace, epoch, "EMPLOYEE"])} memberType="EMPLOYEE" />
 }
 
 export function MemberManagementPage({ memberType }: { memberType: MembershipMemberType }) {
   const namespace = useAuthStore(state => state.contextKey)
+  const relationScope = useAuthStore(state => JSON.stringify([state.sessionId, state.contextKey, state.contextEpoch]))
   const platformContext = useAuthStore(state => state.profile?.platformContext === true)
   const queryClient = useQueryClient()
   const [tab, setTab] = React.useState("members")
-  const [employeeAction, setEmployeeAction] = React.useState<{ member: MembershipRecord; action: "assignment" | "roles"; organizations: PickerNode[] } | null>(null)
-  const capabilities = useQuery({ queryKey: ["membership-capabilities", namespace], queryFn: ({ signal }) => membershipsApi.capabilities(signal), enabled: !!namespace, staleTime: 0, retry: 1 })
+  const [employeeAction, setEmployeeAction] = React.useState<{ member: MembershipRecord; action: "relations" | "customizations"; organizations: PickerNode[] } | null>(null)
+  const capabilities = useQuery({ queryKey: ["membership-capabilities", relationScope], queryFn: ({ signal }) => membershipsApi.capabilities(signal), enabled: !!namespace, staleTime: 0, retry: 1 })
+  const relationCapability = capabilities.data?.employeeRelations
+  const relationAccess = { departments: relationCapability?.canReadDepartments === true,
+    "position-assignments": relationCapability?.canReadPositions === true, roles: capabilities.data?.canAssignRoles === true }
   const canManageAccount = platformContext && capabilities.data?.canManageAccount === true
   const canResetPassword = platformContext && capabilities.data?.canResetPassword === true
   const accountAccess = canManageAccount || canResetPassword
@@ -145,20 +152,12 @@ export function MemberManagementPage({ memberType }: { memberType: MembershipMem
       </TabsContent>
       {accountAccess && <TabsContent value="accounts" className="mt-5"><UserDirectory memberType={memberType} canManageAccount={canManageAccount} canResetPassword={canResetPassword} /></TabsContent>}
     </Tabs>
-    {employeeAction && <EmployeeActionLoader key={`${namespace}:${employeeAction.member.id}:${employeeAction.action}`} {...employeeAction} onClose={() => setEmployeeAction(null)} onSaved={refresh} />}
-  </div>
-}
+    {employeeAction?.action === "customizations" && <MemberCustomizationsDialog target={{ membershipId: employeeAction.member.id, organizationId: employeeAction.member.organizationId }} onClose={() => setEmployeeAction(null)} onSaved={refresh} />}
+    {employeeAction?.action === "relations" && relationCapability?.enabled && Object.values(relationAccess).some(Boolean) &&
+      <EmployeeRelationsDialog key={JSON.stringify([relationScope, employeeAction.member.id, employeeAction.member.identityVersion, relationAccess])}
+        member={employeeAction.member} access={relationAccess} scope={relationScope} onClose={() => setEmployeeAction(null)} onSaved={refresh} />}
 
-function EmployeeActionLoader({ member, action, organizations, onClose, onSaved }: { member: MembershipRecord; action: "assignment" | "roles"; organizations: PickerNode[]; onClose: () => void; onSaved: () => void }) {
-  const namespace = useAuthStore(state => state.contextKey)
-  const query = useQuery({ queryKey: ["users", "member-action", namespace, member.userId], queryFn: async () => {
-    const result = asPage<UserRecord>(await usersApi.list({ memberType: "EMPLOYEE", userId: member.userId, size: 1 }))
-    const user = result.records.find(candidate => candidate.id === member.userId)
-    if (!user) throw new Error("员工账号已不在当前管理范围，请刷新成员列表")
-    return user
-  }, staleTime: 0, retry: 1 })
-  if (!query.isSuccess) return <Dialog open onOpenChange={open => !open && onClose()}><DialogContent><DialogHeader><DialogTitle>读取员工资料</DialogTitle><DialogDescription>重新确认该员工的组织与角色范围。</DialogDescription></DialogHeader>{query.isError ? <ErrorState message={query.error.message} onRetry={() => query.refetch()} /> : <div className="flex items-center gap-2 py-6 text-sm text-muted-foreground"><Loader2 className="size-4 animate-spin" />正在读取…</div>}</DialogContent></Dialog>
-  return action === "assignment" ? <MembershipDialog user={query.data} allOrgTree={organizations} onClose={onClose} onSaved={onSaved} /> : <RoleAssignDialog user={query.data} onClose={onClose} onSaved={onSaved} />
+  </div>
 }
 
 /** Manage account profiles and employee assignments while binding existing accounts on add. */
@@ -930,362 +929,3 @@ export function UserDirectory({ memberType, informationOnly = false, canManageAc
 }
 
 /* ============ 成员关系弹窗 ============ */
-
-interface MembershipRow {
-  organizationId: string
-  departmentId: string | null
-  position: string
-}
-
-function MembershipDialog({
-  user,
-  onClose,
-  allOrgTree,
-  onSaved,
-}: {
-  user: UserRecord | null
-  onClose: () => void
-  allOrgTree: PickerNode[]
-  onSaved: () => void
-}) {
-  const queryClient = useQueryClient()
-  const namespace = useAuthStore(state => state.contextKey)
-  const [rows, setRows] = React.useState<MembershipRow[]>([])
-  const [saving, setSaving] = React.useState(false)
-  const [initialized, setInitialized] = React.useState(false)
-
-  const query = useQuery({
-    queryKey: ["user-memberships", namespace, user?.id],
-    queryFn: async () => {
-      const rows = asArray<{ organizationId: string; tenantId: string; departmentId: string | null; position: string; memberType: string }>(await usersApi.memberships(user!.id))
-      if (rows.some(row => row.memberType !== "EMPLOYEE")) throw new Error("员工批量关系响应包含未确认的身份，请重新读取")
-      const allowed = new Set(flattenPicker(allOrgTree).map(organization => organization.id))
-      if (rows.some(row => !allowed.has(row.organizationId))) throw new Error("员工组织范围已变化，请刷新列表后重试")
-      return rows
-    },
-    enabled: !!namespace && !!user,
-    retry: 1,
-  })
-
-  React.useEffect(() => {
-    if (!initialized && query.isSuccess && !query.isFetching && query.data) {
-      setRows(query.data.map((m) => ({ organizationId: m.organizationId, departmentId: m.departmentId, position: m.position ?? "" })))
-      setInitialized(true)
-    }
-  }, [initialized, query.isSuccess, query.isFetching, query.data])
-
-  const updateRow = (i: number, patch: Partial<MembershipRow>) => {
-    setRows((rs) => rs.map((r, idx) => (idx === i ? { ...r, ...patch } : r)))
-  }
-
-  const save = async () => {
-    if (!user || !initialized || !query.isSuccess || saving) return
-    const invalid = rows.find((r) => !r.organizationId)
-    if (invalid !== undefined && rows.some((r) => !r.organizationId)) {
-      toast.error("存在未选择组织的行,请补全或删除")
-      return
-    }
-    setSaving(true)
-    try {
-      await usersApi.saveMemberships(
-        user.id,
-        rows.map((r) => ({ organizationId: r.organizationId, departmentId: r.departmentId || null, position: r.position }))
-      )
-      toast.success("成员关系已保存")
-      onSaved()
-      queryClient.invalidateQueries({ queryKey: ["user-memberships", namespace, user.id] })
-      queryClient.invalidateQueries({ queryKey: ["profile"] })
-      queryClient.invalidateQueries({ queryKey: ["permissions"] })
-      queryClient.invalidateQueries({ queryKey: ["auth-menus"] })
-      onClose()
-    } catch (e) {
-      toast.error(e instanceof Error ? e.message : "保存失败")
-    } finally {
-      setSaving(false)
-    }
-  }
-
-  return (
-    <Dialog open={!!user} onOpenChange={(o) => !o && onClose()}>
-      <DialogContent className="sm:max-w-2xl">
-        <DialogHeader>
-          <DialogTitle>员工成员关系 · {user?.realName || user?.username}</DialogTitle>
-          <DialogDescription>仅替换管理范围内的员工组织、部门与岗位。客户和范围外关系保留，已停用员工不会被自动启用；独立启停请使用成员视图。</DialogDescription>
-        </DialogHeader>
-
-        {query.isLoading || !initialized && query.isFetching ? (
-          <div className="space-y-2">
-            {Array.from({ length: 3 }).map((_, i) => (
-              <div key={i} className="h-16 animate-pulse rounded-lg bg-muted" />
-            ))}
-          </div>
-        ) : query.isError ? (
-          <ErrorState
-            message={query.error instanceof Error ? query.error.message : undefined}
-            onRetry={() => query.refetch()}
-          />
-        ) : (
-          <ScrollArea className="max-h-[55vh] pr-3">
-            <div className="space-y-2">
-              {rows.length === 0 && (
-                <EmptyState className="py-8" title="暂无成员关系" description="点击下方按钮添加第一行" />
-              )}
-              {rows.map((r, i) => (
-                <MembershipRowEditor
-                  key={i}
-                  index={i}
-                  row={r}
-                  allOrgTree={allOrgTree}
-                  onChange={(p) => updateRow(i, p)}
-                  onRemove={() => setRows((rs) => rs.filter((_, idx) => idx !== i))}
-                />
-              ))}
-              <Button variant="outline" size="sm" className="w-full" onClick={() => setRows((rs) => [...rs, { organizationId: "", departmentId: null, position: "" }])}>
-                <Plus className="size-4" />
-                添加成员关系
-              </Button>
-            </div>
-          </ScrollArea>
-        )}
-        <DialogFooter>
-          <Button variant="outline" onClick={onClose} disabled={saving}>
-            取消
-          </Button>
-          <Button onClick={save} disabled={saving || !initialized || !query.isSuccess}>
-            {saving && <Loader2 className="size-4 animate-spin" />}
-            保存成员关系
-          </Button>
-        </DialogFooter>
-      </DialogContent>
-    </Dialog>
-  )
-}
-
-function MembershipRowEditor({
-  row,
-  allOrgTree,
-  onChange,
-  onRemove,
-}: {
-  index: number
-  row: MembershipRow
-  allOrgTree: PickerNode[]
-  onChange: (patch: Partial<MembershipRow>) => void
-  onRemove: () => void
-}) {
-  const namespace = useAuthStore(state => state.contextKey)
-  const deptQuery = useQuery({
-    queryKey: ["dept-tree", "member-assignment", namespace, row.organizationId],
-    queryFn: async ({ signal }) => asArray<DeptNode>(await departmentsApi.tree(row.organizationId, signal, "member-assignment")),
-    enabled: !!namespace && !!row.organizationId,
-    staleTime: 30_000,
-    retry: 1,
-  })
-
-  return (
-    <div className="flex flex-col gap-2 rounded-lg border p-3 sm:flex-row sm:items-start">
-      <div className="grid flex-1 gap-2 sm:grid-cols-2">
-        <EntityTreePicker
-          nodes={allOrgTree as never}
-          value={row.organizationId || null}
-          onSelect={(id) => onChange({ organizationId: id ?? "", departmentId: null, position: "" })}
-          placeholder="选择组织"
-          allowClear={false}
-          icon={<Shield className="size-4 shrink-0 text-muted-foreground" />}
-        />
-        <EntityTreePicker
-          nodes={deptQuery.data ?? []}
-          value={row.departmentId}
-          onSelect={(id) => onChange({ departmentId: id })}
-          placeholder={row.organizationId ? "选择部门(可空)" : "请先选组织"}
-          disabled={!row.organizationId || !deptQuery.isSuccess}
-          icon={<Users className="size-4 shrink-0 text-muted-foreground" />}
-        />
-        {deptQuery.isError && <p role="alert" className="text-xs text-destructive sm:col-span-2">部门加载失败，请重新读取当前组织。</p>}
-        <div className="sm:col-span-2"><PositionSelect organizationId={row.organizationId} value={row.position} onChange={position => onChange({ position })} /></div>
-      </div>
-      <Button variant="ghost" size="icon" className="size-8 shrink-0 text-destructive hover:text-destructive" aria-label="删除此行" onClick={onRemove}>
-        <Trash2 className="size-4" />
-      </Button>
-    </div>
-  )
-}
-
-/* ============ 分配角色弹窗 ============ */
-
-function RoleAssignDialog({
-  user,
-  onClose,
-  onSaved,
-}: {
-  user: UserRecord | null
-  onClose: () => void
-  onSaved: () => void
-}) {
-  const queryClient = useQueryClient()
-  const [checked, setChecked] = React.useState<Set<string>>(new Set())
-  const [saving, setSaving] = React.useState(false)
-  const [initialized, setInitialized] = React.useState(false)
-
-  const userRolesQuery = useQuery({
-    queryKey: ["user-roles", user?.id],
-    queryFn: async () =>
-      asArray<{ roleId: string; organizationId: string }>(await usersApi.roles(user!.id)),
-    enabled: !!user,
-    retry: 1,
-  })
-
-  const orgIds = React.useMemo(() => {
-    const ids = new Set<string>()
-    for (const m of user ? employeeMemberships(user, true) : []) ids.add(m.organizationId)
-    return [...ids]
-  }, [user])
-
-  const rolesQueries = useQueries({
-    queries: orgIds.map((orgId) => ({
-      queryKey: ["roles", "by-org", orgId],
-      queryFn: async () => {
-        const records: RoleRecord[] = []
-        for (let page = 1; ; page++) {
-          const result = asPage<RoleRecord>(await rolesApi.list({ organizationId: orgId, page, size: 200 }))
-          records.push(...result.records)
-          if (result.records.length === 0 || records.length >= result.total) return records
-        }
-      },
-      staleTime: 30_000,
-      retry: 1,
-      enabled: !!user,
-    })),
-  })
-
-  React.useEffect(() => {
-    if (!initialized && userRolesQuery.isSuccess && !userRolesQuery.isFetching && userRolesQuery.data) {
-      setChecked(new Set(userRolesQuery.data.map((r) => r.roleId)))
-      setInitialized(true)
-    }
-  }, [initialized, userRolesQuery.isSuccess, userRolesQuery.isFetching, userRolesQuery.data])
-
-  const ready = initialized && userRolesQuery.isSuccess && rolesQueries.every((query) => query.isSuccess)
-  const save = async () => {
-    if (!user || !ready || saving) return
-    const allRoles = rolesQueries.flatMap((q) => q.data ?? [])
-    // Preserve assigned roles outside the visible candidate set, including
-    // memberships that were removed while this user's list row was cached.
-    const known = new Map((userRolesQuery.data ?? []).map((item) => [item.roleId, item]))
-    for (const role of allRoles) known.set(role.id, { roleId: role.id, organizationId: role.organizationId })
-    const items = [...known.values()].filter((item) => checked.has(item.roleId))
-    setSaving(true)
-    try {
-      await usersApi.saveRoles(user.id, items)
-      toast.success("角色分配已保存")
-      onSaved()
-      queryClient.invalidateQueries({ queryKey: ["user-roles", user.id] })
-      onClose()
-    } catch (e) {
-      toast.error(e instanceof Error ? e.message : "保存失败")
-    } finally {
-      setSaving(false)
-    }
-  }
-
-  const orgName = (orgId: string) => user?.memberships.find((m) => m.organizationId === orgId)?.organizationName ?? orgId.slice(0, 8)
-
-  return (
-    <Dialog open={!!user} onOpenChange={(o) => !o && onClose()}>
-      <DialogContent className="sm:max-w-lg">
-        <DialogHeader>
-          <DialogTitle>分配角色 · {user?.realName || user?.username}</DialogTitle>
-          <DialogDescription>仅在用户所属组织范围内分配;角色可用菜单由该组织授权范围决定</DialogDescription>
-        </DialogHeader>
-
-        {userRolesQuery.isLoading || !initialized && userRolesQuery.isFetching ? (
-          <div className="space-y-2">
-            {Array.from({ length: 3 }).map((_, i) => (
-              <div key={i} className="h-10 animate-pulse rounded-lg bg-muted" />
-            ))}
-          </div>
-        ) : userRolesQuery.isError ? (
-          <ErrorState
-            message={userRolesQuery.error instanceof Error ? userRolesQuery.error.message : undefined}
-            onRetry={() => userRolesQuery.refetch()}
-          />
-        ) : orgIds.length === 0 ? (
-          <EmptyState className="py-8" title="该用户暂无组织归属" description="请先在「成员关系」中为其添加组织" />
-        ) : (
-          <ScrollArea className="max-h-[55vh] pr-3">
-            <div className="space-y-4">
-              {orgIds.map((orgId, oi) => {
-                const roles = rolesQueries[oi]?.data ?? []
-                return (
-                  <div key={orgId}>
-                    <p className="mb-2 flex items-center gap-2 text-xs font-medium uppercase tracking-wide text-muted-foreground">
-                      <Shield className="size-3.5" />
-                      {orgName(orgId)}
-                      <Separator className="flex-1" />
-                      <span className="font-normal normal-case">{checked.size > 0 ? `${roles.filter((r) => checked.has(r.id)).length}/${roles.length}` : `${roles.length} 个角色`}</span>
-                    </p>
-                    {rolesQueries[oi]?.isLoading ? (
-                      <div className="space-y-1.5">
-                        {Array.from({ length: 2 }).map((_, i) => (
-                          <div key={i} className="h-9 animate-pulse rounded-md bg-muted" />
-                        ))}
-                      </div>
-                    ) : rolesQueries[oi]?.isError ? (
-                      <ErrorState
-                        message={rolesQueries[oi].error?.message}
-                        onRetry={() => { void rolesQueries[oi].refetch() }}
-                      />
-                    ) : roles.length === 0 ? (
-                      <p className="rounded-lg border border-dashed p-3 text-center text-xs text-muted-foreground">
-                        该组织暂无角色,请先在「角色管理」创建
-                      </p>
-                    ) : (
-                      <div className="space-y-1">
-                        {roles.map((r) => (
-                          <label
-                            key={r.id}
-                            className="flex cursor-pointer items-center gap-3 rounded-lg border px-3 py-2 transition-colors hover:bg-muted/50"
-                          >
-                            <Checkbox
-                              checked={checked.has(r.id)}
-                              onCheckedChange={(v) =>
-                                setChecked((prev) => {
-                                  const next = new Set(prev)
-                                  if (v) next.add(r.id)
-                                  else next.delete(r.id)
-                                  return next
-                                })
-                              }
-                              aria-label={`角色 ${r.name}`}
-                            />
-                            <span className="min-w-0 flex-1">
-                              <span className="flex items-center gap-2">
-                                <span className="truncate text-sm font-medium">{r.name}</span>
-                                {r.builtIn && <Badge variant="outline" className="text-[10px]">内置</Badge>}
-                              </span>
-                              <span className="block truncate font-mono text-[11px] text-muted-foreground">{r.code}</span>
-                            </span>
-                            <span className="shrink-0 text-xs text-muted-foreground">{r.menuCount} 菜单</span>
-                          </label>
-                        ))}
-                      </div>
-                    )}
-                  </div>
-                )
-              })}
-            </div>
-          </ScrollArea>
-        )}
-        <DialogFooter>
-          <Button variant="outline" onClick={onClose} disabled={saving}>
-            取消
-          </Button>
-          <Button onClick={save} disabled={saving || !ready}>
-            {saving && <Loader2 className="size-4 animate-spin" />}
-            保存角色分配
-          </Button>
-        </DialogFooter>
-      </DialogContent>
-    </Dialog>
-  )
-}
