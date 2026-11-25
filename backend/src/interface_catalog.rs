@@ -308,11 +308,23 @@ async fn application_maintainer(
     headers: &HeaderMap,
 ) -> Result<(), AppError> {
     let token = crate::extractors::bearer_token(headers)?;
+    let unverified = jsonwebtoken::decode::<crate::util::jwt::Claims>(
+        &token,
+        &jsonwebtoken::DecodingKey::from_secret(state.config.jwt_secret.as_bytes()),
+        &jsonwebtoken::Validation::new(jsonwebtoken::Algorithm::HS256),
+    )
+    .map_err(|_| AppError::unauthorized("应用接入凭证无效"))?
+    .claims;
+    let expected_audience = unverified
+        .aud
+        .clone()
+        .filter(|audience| !audience.is_empty())
+        .ok_or_else(|| AppError::unauthorized("应用接入凭证缺少受众"))?;
     let claims = crate::util::jwt::verify_internal(
         &token,
         &state.config.jwt_secret,
         crate::util::jwt::InternalUse::AppSession,
-        None,
+        Some(&expected_audience),
     )
     .map_err(|_| AppError::unauthorized("应用接入凭证无效"))?;
     if claims.typ != "app_session" {
@@ -346,11 +358,23 @@ async fn application_verifier(
     headers: &HeaderMap,
 ) -> Result<(), AppError> {
     let token = crate::extractors::bearer_token(headers)?;
+    let unverified = jsonwebtoken::decode::<crate::util::jwt::Claims>(
+        &token,
+        &jsonwebtoken::DecodingKey::from_secret(state.config.jwt_secret.as_bytes()),
+        &jsonwebtoken::Validation::new(jsonwebtoken::Algorithm::HS256),
+    )
+    .map_err(|_| AppError::unauthorized("应用接入凭证无效"))?
+    .claims;
+    let expected_audience = unverified
+        .aud
+        .clone()
+        .filter(|audience| !audience.is_empty())
+        .ok_or_else(|| AppError::unauthorized("应用接入凭证缺少受众"))?;
     let claims = crate::util::jwt::verify_internal(
         &token,
         &state.config.jwt_secret,
         crate::util::jwt::InternalUse::AppSession,
-        None,
+        Some(&expected_audience),
     )
     .map_err(|_| AppError::unauthorized("应用接入凭证无效"))?;
     if claims.typ != "app_session" {
