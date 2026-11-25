@@ -132,6 +132,12 @@ pub(crate) async fn run() -> anyhow::Result<()> {
     }
 
     let state = AppState::try_new(pool, config.clone())?;
+    database::interface_catalog::synchronize_native(&state.pool)
+        .await
+        .map_err(|error| {
+            tracing::error!(error = %error, "Interface catalog synchronization failed");
+            anyhow::anyhow!("INTERFACE_CATALOG_SYNCHRONIZATION_FAILED")
+        })?;
     artifact_distribution::start(state.clone());
 
     let mut app = axum::Router::new()

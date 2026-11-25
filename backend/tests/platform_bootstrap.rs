@@ -5,6 +5,7 @@ use argon2::{
 };
 use saas_platform_backend::database::{
     bootstrap::initialize_platform,
+    interface_catalog::{synchronize_native, NATIVE_API_DECLARATIONS},
     menu_catalog::{synchronize_system_menus, MenuCatalogResult},
     run_migrations,
 };
@@ -113,6 +114,53 @@ async fn platform_bootstrap_is_atomic_complete_and_idempotent() -> Result<()> {
 
             // 复现截图里的存量目录：客户复用员工读取权限，缺少独立维护按钮，并残留部署按钮。
             let system:Uuid=sqlx::query_scalar("SELECT id FROM applications WHERE code='system'").fetch_one(&pool).await?;
+
+            // 启动同步完整登记平台路由；重复执行不产生额外写入。
+            let declared=NATIVE_API_DECLARATIONS.len() as i64;
+            let first_sync=synchronize_native(&pool).await?;
+            ensure!(first_sync.declared==NATIVE_API_DECLARATIONS.len(),"原生接口同步数量与声明不一致");
+            let native_counts:(i64,i64)=sqlx::query_as(
+                "SELECT (SELECT count(*) FROM api_operations WHERE application_id=$1), \
+                        (SELECT count(*) FROM api_endpoints WHERE application_id=$1 AND source='NATIVE')",
+            ).bind(system).fetch_one(&pool).await?;
+            ensure!(native_counts==(declared,declared),"原生接口未完整登记: {native_counts:?}");
+            let native_snapshot:(i64,String)=sqlx::query_as(
+                "SELECT count(*),COALESCE(MAX(updated_at)::text,'') FROM api_operations WHERE application_id=$1",
+            ).bind(system).fetch_one(&pool).await?;
+            ensure!(synchronize_native(&pool).await?.declared==NATIVE_API_DECLARATIONS.len(),"原生接口重复同步数量不一致");
+            let repeated_snapshot:(i64,String)=sqlx::query_as(
+                "SELECT count(*),COALESCE(MAX(updated_at)::text,'') FROM api_operations WHERE application_id=$1",
+            ).bind(system).fetch_one(&pool).await?;
+            ensure!(native_snapshot==repeated_snapshot,"原生接口重复同步产生了写入");
+
+            let manual_endpoint=Uuid::now_v7();
+            let manual_operation=Uuid::now_v7();
+            let manual_route=format!("/api/test-manual-{}",Uuid::now_v7().simple());
+            sqlx::query("INSERT INTO api_endpoints(id,application_id,method,route_template,source,contract_digest) VALUES($1,$2,'GET',$3,'MANUAL',repeat('a',64))")
+                .bind(manual_endpoint).bind(system).bind(&manual_route).execute(&pool).await?;
+            sqlx::query("INSERT INTO api_operations(id,application_id,endpoint_id,operation_code,variant_key,name) VALUES($1,$2,$3,'test_manual_preserved','default','手工接口')")
+                .bind(manual_operation).bind(system).bind(manual_endpoint).execute(&pool).await?;
+            let stale_endpoint=Uuid::now_v7();
+            let stale_operation=Uuid::now_v7();
+            let stale_route=format!("/api/test-stale-{}",Uuid::now_v7().simple());
+            sqlx::query("INSERT INTO api_endpoints(id,application_id,method,route_template,source,contract_digest) VALUES($1,$2,'GET',$3,'NATIVE',repeat('b',64))")
+                .bind(stale_endpoint).bind(system).bind(&stale_route).execute(&pool).await?;
+            sqlx::query("INSERT INTO api_operations(id,application_id,endpoint_id,operation_code,variant_key,name) VALUES($1,$2,$3,'native-test-stale','default','失效原生接口')")
+                .bind(stale_operation).bind(system).bind(stale_endpoint).execute(&pool).await?;
+            sqlx::query("INSERT INTO api_operations(id,application_id,endpoint_id,operation_code,variant_key,name) SELECT $1,$2,e.id,'native-test-stale-on-endpoint','stale','同端点失效操作' FROM api_endpoints e WHERE e.application_id=$2 AND e.method='GET' AND e.route_template='/api/applications'")
+                .bind(Uuid::now_v7()).bind(system).execute(&pool).await?;
+            synchronize_native(&pool).await?;
+            let after_sync:(i64,i64,i64,i64)=sqlx::query_as(
+                "SELECT (SELECT count(*) FROM api_operations WHERE id=$1), \
+                        (SELECT count(*) FROM api_endpoints WHERE id=$2), \
+                        (SELECT count(*) FROM api_operations WHERE application_id=$3 AND operation_code='native-test-stale-on-endpoint'), \
+                        (SELECT count(*) FROM api_operations WHERE application_id=$3)",
+            ).bind(manual_operation).bind(stale_endpoint).bind(system).fetch_one(&pool).await?;
+            ensure!(after_sync==(1,0,0,declared+1),"失效原生操作未按声明清理或误删手工接口: {after_sync:?}");
+            let manual_source:String=sqlx::query_scalar("SELECT source FROM api_endpoints WHERE id=$1")
+                .bind(manual_endpoint).fetch_one(&pool).await?;
+            ensure!(manual_source=="MANUAL","同步覆盖了手工端点来源");
+
             let employee:Uuid=sqlx::query_scalar("SELECT id FROM menus WHERE path='/system/users'").fetch_one(&pool).await?;
             let customer:Uuid=sqlx::query_scalar("SELECT id FROM menus WHERE path='/system/customers'").fetch_one(&pool).await?;
             sqlx::query("UPDATE menus SET type='BUTTON' WHERE id=$1").bind(customer).execute(&pool).await?;

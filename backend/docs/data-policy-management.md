@@ -91,6 +91,8 @@ system 应用开放 ORGANIZATION 域 employee-member/read、employee-member/deta
 
 目录按“应用 → 目录 → 页面/按钮 → 业务操作”展示。HTTP 端点支持 GET/POST/PUT/PATCH/DELETE；同一应用、方法、规范路由模板及业务变体只登记一次，多页面/按钮通过引用共享。一个操作只有一个“支持数据权限”标识，共享引用沿用同一值。未选择支持的接口不进入新配置候选；支持但处于 `PENDING`/`INVALID` 的接口可以配置草稿，发布、启用和岗位关联统一被拒绝，`READY` 才允许生效。登记、配置和核验事实彼此独立，平台不替第三方证明实际过滤。
 
+平台自身接口在 `database::interface_catalog::NATIVE_API_DECLARATIONS` 集中声明，服务启动时按声明同步到 `system` 应用目录：新增声明会新增 `NATIVE` 端点及业务操作，删除声明会按操作编号、方法和路径移除失效操作，再清理无操作引用的原生端点。同步只管理 `NATIVE` 端点，不删除手工或第三方接口，也不会把同路径的手工端点改写为原生来源；管理员填写的名称、菜单引用、支持标识和核验状态保持不变。平台自有操作编号使用 `native-` 保留前缀，启动同步据此识别需要随声明清理的业务操作。以后平台新增或删除接口时，应同时维护该声明清单。
+
 平台根管理员使用 `system:interface`、`system:interface:write`、`system:interface:verify` 分别读取、维护和核验。获授权的应用接入方在 `DATA_GRANT_POLICY.applications[]` 中通过 `catalogMaintainers` 维护本应用目录，通过 `catalogVerifiers` 提交本应用核验结果；凭证中的应用 ID 必须匹配目标应用，且不能跨应用操作。租户策略管理权限不自动获得接口目录维护权。
 
 ```json
