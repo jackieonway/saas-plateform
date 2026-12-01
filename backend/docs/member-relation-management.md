@@ -14,7 +14,7 @@
 
 员工页面从 GET /api/memberships/capabilities 的 employeeRelations 读取 enabled、canReadDepartments、canReadPositions；角色沿用 canAssignRoles。具体关联 GET 的 canManage 独立控制编辑能力。候选模式开启后，员工行使用“员工关联”维护完整配置，并隐藏原账号级部门岗位、角色写入口；新建员工后再配置关联。字段缺省时保留既有页面行为。
 
-页面显示部门完整路径、主部门、组织级和部门级任职、带时区有效期，以及三类当前有效数和未来峰值 n/8。先预览整组新增、调整、删除和依赖任职的前后状态，再原样提交规范 request。409 后重读；未知结果按原 operationId 查询，404 不授权重发。会话存储仅保留操作类型、编号，按会话、操作者身份、目标成员隔离。组织、会话和身份代际变化阻止迟到响应更新页面。前端专项运行 npm run test:employee-relations；真实平台与普通员工浏览器验证入口见[隔离集成验证](permission-integration-validation.md)。
+页面显示部门完整路径、主部门、组织级和部门级任职、带时区有效期，以及三类当前有效数和未来峰值 n/8。先预览整组新增、调整、删除和依赖任职的前后状态，再原样提交规范 request。409 后重读；未知结果按原 operationId 查询，404 不授权重发。会话存储仅保留操作类型、编号，按会话、操作者身份、目标成员隔离。组织、会话和身份代际变化阻止迟到响应更新页面。前端专项运行 npm run test:employee-relations；真实平台与普通员工浏览器验证需制定当前计划；[历史隔离集成验证](permission-checks.md#平台权限隔离集成验证)包含已缺失脚本，不能直接执行。
 
 | 方法与路径 | 用途 | 权限 |
 | --- | --- | --- |
@@ -87,3 +87,44 @@ cargo test --locked --bin saas-platform-backend config::tests::member_relation_c
 ```
 
 每项数据库测试创建独立命名新库，结束时删除。验证结束后核查残余库，停止并删除本次集群、日志及专用构建缓存，保留正式报告。页面及权威读取均已接入；新库受限runtime验证和正式发布边界见[安装指南](fresh-installation.md)。
+
+## 成员关系存储
+
+当前 `migrations/0001_init.sql` 建立多部门、多任职、成员角色、规范功能及其依赖目录；适配器位于 `src/membership_relations.rs`。HTTP由[成员关联管理 API](member-relation-management.md)受控开放；运行权限统一使用当前成员关系与角色功能，员工页面已接入完整关联编辑器。
+
+### 结构与边界
+
+| 表或字段 | 当前用途 |
+| --- | --- |
+| membership_departments | 具体员工的所属部门、主部门标记、状态及半开有效期 |
+| membership_position_assignments | 具体员工的稳定 position_id 和每条来源独立的可空 department_id |
+| membership_roles | 绑定 membership_id 的角色关系；定义角色可来自同租户合法祖先 |
+| memberships.relationship_version | 独立成员关系修订号，关联变化在同事务推进；不替代 identity_version |
+| application_permissions | 与菜单记录分离的 UUIDv7 逻辑功能，application+code 唯一，已退役标识不可恢复或删除 |
+| application_permission_dependencies | 显式同应用功能依赖，不从 URL 或 permission 前缀推断 |
+
+规范功能依赖在内置目录中显式登记，运行时处理依赖闭包，不按菜单父子位置推导授权；重复菜单入口共享规范功能排除。
+
+关系的组织一致性由组合外键保证；角色另检查同租户祖先链。CUSTOMER 不能保存员工关系。成员、岗位、部门等关联身份不可原地更换；结束后的记录仍保留，同一对象在相邻有效期可重新建立新关系。
+
+时间按 PostgreSQL 的微秒精度保存，预览摘要及版本统一使用持久化精度，不用 Rust 纳秒时间与数据库返回值做未经规范化的字节比较。
+
+基线需要 PostgreSQL 17+ 的 `btree_gist` 扩展，以 UUID 等值和 `tstzrange(...,'[)')` 排斥约束防止并发重叠。相同成员部门、相同岗位及任职部门、相同成员角色在 ENABLED 时间段内不可重叠；主部门任一时刻最多一个。组织级 NULL 任职部门使用单独排斥约束，不借 SQL NULL 绕过重复限制，也不匹配部门范围。
+
+当前数据库已实现各 8 条与未来区间峰值的延迟约束；管理用例实现任职部门覆盖、部门结束联动、委派、完整 PUT 和审计。底层单行存储不代替管理权限检查，调用方须在同事务中锁成员、重查权限、校验完整目标并审计后提交。
+
+`lock_member` 检查精确租户/组织/成员和身份、关系版本；每个写入重新取得成员行锁并复核版本。`snapshot` 返回全部存储关系和历史，不是有效权限。适配器负责关系存储，不提供账号级合并，也不单独替代运行时授权判断。
+
+### 根组织与初始化
+
+已有 `uq_org_root_per_tenant` 索引保证至多一个实际根。新增延迟约束要求 ENABLED 租户在提交时恰好一个实际根，创建租户和根必须在同一事务；DISABLED 的准备态可暂时无根。根不得单独删除或改挂，组织不得换租户；删除整个租户时允许所属根随其级联删除。
+
+`platform-bootstrap` 的新库事务同时建立超管的候选成员角色和组织级岗位任职，并按精确菜单 permission 初始化逻辑功能。重复入口共享一条逻辑功能，重复初始化保留原 UUID 与退役状态，不产生新授权。开发/测试种子在首次创建数据时同步候选关系，不扫描已有运行库进行回填。
+
+旧 `user_roles` 及单部门/岗位字符串不再是在线授权来源；当前基线已删除旧授权表；成员的展示字段不参与授权。运行时不叠加两套来源、不在权威错误时失败回退。当前基线只用于新安装，既有库不得改写checksum接管。
+
+### 验证入口
+
+原独立测试 `tests/membership_relations.rs` 当前不存在，不能再执行对应 `cargo test --test membership_relations`。现有成员关系管理测试见 [membership_relation_management/tests.rs](../src/membership_relation_management/tests.rs)，前端脚本及运行边界见[成员与管理边界检查](permission-checks.md)。
+
+如需验证数据库约束、并发和受限 runtime，须根据当前源码制定隔离数据库测试计划，并按工作区规则核查数据库归属、临时资源与清理；前端测试不代替数据库验证。

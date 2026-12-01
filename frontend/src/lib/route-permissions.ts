@@ -7,7 +7,6 @@ const ROUTE_PERMISSIONS: Readonly<Record<string, string>> = {
   "/system/settings": "system:settings",
   "/system/applications": "system:application",
   "/system/menus": "system:menu",
-  "/system/api-catalog": "system:interface",
   "/system/organizations": "system:organization",
   "/system/departments": "system:department",
   "/system/positions": "system:position",
@@ -29,7 +28,7 @@ const ROUTE_PERMISSIONS: Readonly<Record<string, string>> = {
 }
 
 const PLATFORM_ROOT_PATHS = new Set([
-  "/system/settings", "/system/applications", "/system/menus", "/system/api-catalog", "/system/oauth/clients", "/system/sessions",
+  "/system/settings", "/system/applications", "/system/menus", "/system/oauth/clients", "/system/sessions",
 ])
 
 export type RoutePolicy =

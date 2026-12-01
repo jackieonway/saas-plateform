@@ -1,7 +1,7 @@
 # 放入宿主机 /etc/nginx/conf.d/saas.conf，由 nginx.conf 的 http 块包含。
 # 全局替换 saas.example.com 和证书路径。上游端口与 Compose 保持一致。
 # 工单、门店、通知均为可选；未部署时将对应 location 改为 return 404。
-# OAuth 演练默认关闭；启用方法见 ../existing-nginx.md 的可选 OAuth 演练。
+# 部署说明见 ../deployment.md 的“使用已有宿主机 Nginx 部署”；旧 OAuth 演练已退役。
 
 map $http_upgrade $saas_connection_upgrade {
     default upgrade;

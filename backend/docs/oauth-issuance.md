@@ -14,6 +14,8 @@ USER 客户端使用 code + S256，按登记选择 `ACCOUNT_ONLY` 或 `PLATFORM_
 
 `/system/oauth/clients` 使用唯一注册簿，可按应用、环境、人员／机器和状态筛选。平台 `GET /api/identity/clients` 代理身份私有 `/internal/identity/auth/clients`，分页使用 `limit=1..100`、`offset=0..100000`，默认 50/0，返回 `{records,page:{limit,offset,total}}`，不再提供旧数组合同或双标签客户端列表。
 
+统一客户端管理记录的 `id` 是 UUIDv7 内部键，用于管理路由、组成员和凭据操作；`clientId` 是身份服务登记的公开 OAuth 标识，可以不同于内部键，按原值显示和复制。平台按身份合同接受 1–100 个非控制字符的 Unicode 标识，不将其解析为 UUID、裁剪或转换大小写；无效响应行使整页失败关闭。
+
 客户端命令使用独立 `AUTH_ADMIN` 服务身份，配置 `IDENTITY_AUTH_ADMIN_SERVICE_CLIENT_ID` / `IDENTITY_AUTH_ADMIN_SERVICE_CLIENT_SECRET`。应用投影另用 `APPLICATION_PROJECTION`，为客户端登记提供应用资料。所有写入复核当前员工、细分权限、来源、近期 TOTP、期望版本和原 operation。提交结果未知时查询原 operation，不换编号重复创建或轮换。secret 摘要持久化，明文只在获准创建／轮换返回中短暂展示。
 
 新建 USER 客户端未指定历史分组时，认证中心在创建事务中自动建立独立的同意组，不复用其他客户端的用户授权；MACHINE 客户端不创建用户同意组。编辑保留现有客户端的原有绑定。

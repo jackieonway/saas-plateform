@@ -1,9 +1,9 @@
 # SaaS 平台前端
 
-员工管理提供多部门、多任职及成员角色配置；成员能力中的 `employeeRelations.enabled`、读取权限及 GET 返回的 `canManage` 分别控制入口、可读和可写。平台运行授权已接入成员关系与个人收缩的权威求值；管理开关默认关闭，显式开启还须启用成员生命周期，不自动切换已有预览环境。专项检查为 `npm run test:employee-relations`，相关回归为 `npm run test:management-boundaries`；合同见[成员关联管理 API](../backend/docs/member-relation-management.md)。
+导航：[运行边界](#运行边界)｜[开发环境](#开发环境)｜[静态交付](#宿主静态交付)
 
+员工管理提供多部门、多任职及成员角色配置；成员能力中的 `employeeRelations.enabled`、读取权限及 GET 返回的 `canManage` 分别控制入口、可读和可写。平台运行授权使用成员关系、功能权限和组织边界；当前基线没有历史个人数据收缩管理功能。管理开关默认关闭，显式开启还须启用成员生命周期，不自动切换已有预览环境。专项检查为 `npm run test:employee-relations`，相关回归为 `npm run test:management-boundaries`；合同见[成员关联管理 API](../backend/docs/member-relation-management.md)。
 
-编辑前完整读取所有应用，预览和 PUT 使用同一完整目标集合；空数组清空、遗漏旧项恢复继承，恢复可能扩权并由服务端复核委派。换应用清理未保存草稿，身份代际变更隔离旧响应。结果未知保留原 operationId 并冻结写入，404 不等于未执行。专项：`npm run test:member-customizations`；Windows Chrome 浏览器流程：先 `npm run build`，再 `npm run test:member-customizations:browser`。浏览器使用真实页面、构建 CSS 和隔离 HTTP 夹具，只证明界面及请求行为；服务端边界由独立真实数据库测试验证。
 
 本目录是平台的 React 19、TypeScript、Vite 6 宿主，可以独立安装、检查、构建和制作静态镜像。独立微应用的运行入口为 `/micro/:appCode/*`，统一使用 qiankun 2.10.16 加载 HTML，并通过已固定的微应用 SDK 3.0.0 接收平台授权上下文。
 
@@ -15,7 +15,7 @@
 
 SDK 3.0.0、MicroProps 2.0、上下文 1.0 与通知 1.0 保持现行协议；`phase` 和 `switchId` 仅用于宿主标签页协调。当前浏览器入口仅列出实际存在的测试文件，真实后端验证按下述隔离流程运行。
 
-真实后端普通员工闭环使用 `npm run test:permissions:live-browser`，须先按[隔离集成验证指南](../backend/docs/permission-integration-validation.md)启动本轮专属桥接测试。它不同于个人收缩HTTP夹具：权限、成员列表、配置写入和审计均由真实平台后端与任务自有PostgreSQL产生；登录完成态仍为显式测试适配器。
+现存脚本及范围以 `package.json` 为准。历史成员个人收缩和真实后端浏览器脚本已不在当前工作区，不作为可执行验收步骤。
 
 ## 运行边界
 
@@ -35,7 +35,7 @@ OAuth 客户端页使用身份服务的统一注册簿，按应用、环境、�
 
 “组织机构 → 岗位管理”按组织维护岗位，提供新增、编辑、启停和删除。员工新增及“部门岗位”中的岗位统一使用选择控件；切换员工所属组织会清空原部门与岗位，重新加载该组织可分配的目录。下级组织只能查询自身及下级，部门、岗位和成员关系缓存按登录身份隔离。停用岗位保留原分配，但不再接受新分配；有员工使用的岗位不可删除。
 
-客户端登出配置使用 `logoutMode`、`backchannelLogoutUri` 和 `backchannelTargetId`。新客户端先使用 `SHORT_SESSION_ONLINE_CHECK`；部署责任人核验该客户端的具体接收目标后，才可编辑为 `BACK_CHANNEL`。第三方地址还须与当前环境独立审核的同域精确 HTTPS 地址一致。填写 UUID 不会建立核验事实，目标缺失、过期或不匹配时服务端拒绝启用；纯停用或退役保留这三项配置。合作方申请只提交待审核地址，不管理 owner 核验目标。字段与后端边界见[Phase 20 合同](../backend/docs/designs/unified-auth/phase-20-logout-delivery-contract.md)。隔离 HTTP 浏览器夹具只证明表单和请求行为，不能作为实际 owner 核验或投递成功的证据。
+客户端登出配置使用 `logoutMode`、`backchannelLogoutUri` 和 `backchannelTargetId`。新客户端先使用 `SHORT_SESSION_ONLINE_CHECK`；部署责任人核验该客户端的具体接收目标后，才可编辑为 `BACK_CHANNEL`。第三方地址还须与当前环境独立审核的同域精确 HTTPS 地址一致。填写 UUID 不会建立核验事实，目标缺失、过期或不匹配时服务端拒绝启用；纯停用或退役保留这三项配置。合作方申请只提交待审核地址，不管理 owner 核验目标。登出接口及源码入口见[私有服务接口索引](../backend/docs/private-service-interfaces.md#登出与监控)；原完整合同缺失。隔离 HTTP 浏览器夹具只证明表单和请求行为，不能作为实际 owner 核验或投递成功的证据。
 
 当前客户端管理页面提供客户端登记、应用认证配置、编辑、凭据轮换、撤销和退役。合作方申请审核与账号邀请尚未作为当前页面入口接入，不作为现版本已交付能力；相关历史设计不能替代当前路由和实际验收。
 
@@ -136,4 +136,82 @@ npm run build
 | `tests/` | 契约、组件和浏览器场景 |
 | `deploy/` | 静态镜像、缓存策略和历史资源工具 |
 
-生产镜像使用本目录作为构建上下文，由非特权 Nginx 在 8080 提供宿主静态文件，健康路径为 `/healthz`。镜像构建、网关分工和旧 hash 资源保留见[静态交付](deploy/README.md)；CI 实际门禁见[持续集成说明](../.github/README.md)。
+生产镜像使用本目录作为构建上下文，由非特权 Nginx 在 8080 提供宿主静态文件，健康路径为 `/healthz`。镜像构建、网关分工和旧 hash 资源保留见[静态交付](#宿主静态交付)；CI 实际门禁见[持续集成说明](../.github/README.md)。
+
+## 宿主静态交付
+
+本节介绍 `frontend/Dockerfile` 的静态运行配置与构建辅助工具。运行镜像只提供宿主 `dist/`，微应用入口、版本选择、业务 API 和 URL 资源代理由边缘网关及 Rust 后端负责。完整生产拓扑与配置见[部署指南](../backend/docs/deployment.md)。
+
+### 构建与运行
+
+以下命令均在 `frontend` 目录执行。使用真实 Git revision 和合法构建标识：
+
+```powershell
+$sourceRevision = git rev-parse HEAD
+$hostBuildId = 'host-local-20261023'
+docker build --build-arg "SOURCE_REVISION=$sourceRevision" --build-arg "HOST_BUILD_ID=$hostBuildId" -t saas-platform-web:local .
+docker run --rm --read-only --tmpfs /tmp:rw,noexec,nosuid,size=32m -p 127.0.0.1:8080:8080 saas-platform-web:local
+```
+
+构建阶段使用 Node 24.22.1、npm 11.16.0，安装锁定依赖且禁用安装脚本，再校验 SDK、运行 TypeScript/Vite 构建、qiankun 交付检查和 `finalize-build.mjs`。交付检查会拒绝宿主 public 或 dist 中夹带微应用副本、旧桥接代码或非宿主 HTML 的 module 脚本。运行阶段使用 `nginxinc/nginx-unprivileged:1.28.0-alpine`，UID/GID 为 `101:101`，端口 8080。PID、请求临时文件和代理临时目录均在 `/tmp`，只读根文件系统需要可写 `/tmp`。镜像包含健康检查，访问 `http://127.0.0.1:8080/healthz` 返回 `ok`。
+
+`SOURCE_REVISION` 为空时元数据记录 `null`；提供时必须是完整的 40～64 位十六进制 revision。`HOST_BUILD_ID` 允许字母、数字、点、下划线、连字符，最长 128 字符，未提供时从源码摘要生成。
+
+### 路由与 qiankun 的部署分工
+
+| 请求 | 宿主镜像行为 | 正式入口责任方 |
+| --- | --- | --- |
+| `/assets/*` | 只返回现存文件；缺失返回文本 404 | 宿主静态服务 |
+| `/micro/:appCode/*` | 合法 HTML 导航回退到宿主 `index.html` | 宿主 React Router 与 qiankun |
+| `/sub-apps/*` | 固定返回 404 | 网关的已登记版本静态路由 |
+| `/micro-proxy/*` | 固定返回 404 | 网关转发至 Rust URL 资源代理 |
+| `/api/*`、`/auth/*`、业务 API、`/socket.io` | 不提供服务，不回退 HTML | 网关及对应后端 |
+
+`nginx.conf` 只对明确的宿主导航路径、GET/HEAD 方法和允许 HTML 的 Accept 开启 SPA fallback，缺失脚本、样式或 API 不会伪装成成功页面。宿主的 `/micro/*` 导航与 `/micro-proxy/*` 资源代理必须分别配置，不能将后者回退至 React 页面。
+
+qiankun 在宿主 DOM 内挂载 HTML 应用，不需要把宿主变成可嵌入页面。宿主响应设置 `X-Frame-Options: DENY`、`frame-ancestors 'none'`、`object-src 'none'` 和 `base-uri 'self'`。这不妨碍宿主 `/embed` 页面加载菜单外链 iframe。
+
+### 缓存与发布元数据
+
+HTML 和一般静态文件使用 `no-cache`，`/assets/*` 成功响应使用一年 `immutable`；健康检查、发布元数据和错误响应使用 `no-store`。
+
+`finalize-build.mjs` 在 `dist/release-metadata.json` 中写入：
+
+- `sourceSha256`、可选 `sourceRevision` 和 `buildId`；
+- 本次构建的 `currentAssets`；
+- 合并历史后的完整 `assets`，每项包含路径、长度、SHA-256；
+- `retainedReleases`，记录历史镜像身份和元数据摘要。
+
+该文件公开可读，只用于产物追踪，不得加入凭据。源码摘要覆盖脚本中列明的源码、public、包锁与构建输入，不应将其当作整个 Git 仓库的摘要。
+
+### 保留旧 hash 资源
+
+已打开的页面可能继续请求旧 hash chunk。后续发布以及回退候选都应导入当前在线版本的全部 assets，单纯保留旧镜像不能让旧 URL 继续可用。首次构建允许没有 `deploy/history`。
+
+从当前在线镜像的不可变 registry digest 提取历史：
+
+```powershell
+# 先将以下变量设为当前在线镜像的真实不可变引用。
+$onlineImage = 'registry.example.com/platform/host@sha256:<实际64位摘要>'
+node deploy/prepare-history.mjs --image $onlineImage --output deploy/history
+docker build --build-arg "SOURCE_REVISION=$sourceRevision" --build-arg "HOST_BUILD_ID=$hostBuildId" -t saas-platform-web:candidate .
+```
+
+输出目录若已有 `assets` 或 `manifest.json`，工具会拒绝覆盖。将现有历史明确归档到构建上下文之外，再提取新历史。离线环境可以改用完整本地镜像 ID：
+
+```powershell
+$localImageId = docker image inspect --format '{{.Id}}' saas-platform-web:local
+node deploy/prepare-history.mjs --image-id $localImageId --output deploy/history
+```
+
+`--image` 与 `--image-id` 只能选择一个。前者会拉取不可变镜像；后者检查完整本地 ID 并且不拉取。工具创建禁用网络的停止容器、导出 assets 和元数据，验证后写出 manifest，最后移除导出容器，不启动应用。
+
+构建会拒绝符号链接、路径遍历、文件集合/摘要不符及同一资源 URL 内容变化，再合并历史文件。工具不自动决定历史保留期限，不自动清理历史文件。
+
+### 验证入口
+
+```powershell
+npm run test:static
+```
+
+该入口检查资源保留、元数据、篡改拒绝、导出控制流和静态配置策略，属于 Node 文件/fixture 测试。真实镜像构建、Nginx 路由、TLS、微应用 URL 代理、版本激活和业务连通性需要在部署环境另行验收；`npm run build` 也不会替代这些检查。

@@ -7,7 +7,6 @@ use std::str::FromStr;
 use std::{borrow::Cow, sync::LazyLock};
 pub mod bootstrap;
 mod imported;
-pub mod interface_catalog;
 pub mod menu_catalog;
 mod migrate_only;
 pub mod permissions;
@@ -120,7 +119,7 @@ mod tests {
                 .fetch_one(&pool)
                 .await?;
         assert_eq!(history, (1, 1));
-        let installed: bool = sqlx::query_scalar("SELECT to_regclass('public.api_operations') IS NOT NULL AND to_regclass('public.application_permissions') IS NOT NULL AND EXISTS (SELECT FROM information_schema.columns WHERE table_schema='public' AND table_name='api_operations' AND column_name='remarks')").fetch_one(&pool).await?;
+        let installed: bool = sqlx::query_scalar("SELECT to_regclass('public.application_permissions') IS NOT NULL AND to_regclass('public.api_operations') IS NULL").fetch_one(&pool).await?;
         assert!(installed);
         sqlx::query("UPDATE _sqlx_migrations SET checksum = decode('00','hex') WHERE version=1")
             .execute(&pool)

@@ -4285,55 +4285,6 @@ $$;
 REVOKE ALL ON FUNCTION public.authorization_identity_deadline(uuid,uuid,uuid) FROM PUBLIC;
 
 
--- Independent operation catalog: administrative registration is distinct from
--- executable data-scope contracts and from third-party integration evidence.
-CREATE TABLE IF NOT EXISTS public.api_endpoints (
- id uuid PRIMARY KEY,
- application_id uuid NOT NULL REFERENCES public.applications(id) ON DELETE CASCADE,
- method text NOT NULL CHECK(method IN ('GET','POST','PUT','PATCH','DELETE')),
- route_template text NOT NULL CHECK(length(route_template) BETWEEN 1 AND 300 AND route_template LIKE '/%' AND route_template NOT LIKE '//%'),
- source text NOT NULL CHECK(source IN ('MANUAL','APPLICATION_IMPORT','NATIVE')),
- contract_digest text NOT NULL CHECK(contract_digest ~ '^[0-9a-f]{64}$'),
- created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
- updated_at timestamptz NOT NULL DEFAULT clock_timestamp(),
- CONSTRAINT api_endpoints_id_uuid_v7 CHECK (public.is_uuid_v7(id)),
- CONSTRAINT api_endpoints_identity UNIQUE (application_id,method,route_template),
- CONSTRAINT api_endpoints_app_id UNIQUE (application_id,id)
-);
-
-CREATE TABLE IF NOT EXISTS public.api_operations (
- id uuid PRIMARY KEY,
- application_id uuid NOT NULL REFERENCES public.applications(id) ON DELETE CASCADE,
- endpoint_id uuid NOT NULL REFERENCES public.api_endpoints(id) ON DELETE CASCADE,
- operation_code text NOT NULL CHECK(operation_code ~ '^[a-z0-9][a-z0-9_-]{0,99}$'),
- variant_key text NOT NULL CHECK(variant_key ~ '^[a-z0-9][a-z0-9_-]{0,99}$'),
- name text NOT NULL CHECK(length(name) BETWEEN 1 AND 100),
- function_requirement text NOT NULL DEFAULT '' CHECK(length(function_requirement)<=100),
- status text NOT NULL DEFAULT 'ENABLED' CHECK(status IN ('ENABLED','DISABLED')),
- primary_menu_id uuid REFERENCES public.menus(id) ON DELETE SET NULL,
- config_version bigint NOT NULL DEFAULT 1 CHECK(config_version>=1),
- created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
- updated_at timestamptz NOT NULL DEFAULT clock_timestamp(),
- CONSTRAINT api_operations_id_uuid_v7 CHECK (public.is_uuid_v7(id)),
- CONSTRAINT api_operations_code_unique UNIQUE (application_id,operation_code),
- CONSTRAINT api_operations_app_id UNIQUE (application_id,id),
- CONSTRAINT api_operations_variant_unique UNIQUE (endpoint_id,variant_key),
- CONSTRAINT api_operations_endpoint_app FOREIGN KEY (application_id,endpoint_id) REFERENCES public.api_endpoints(application_id,id) MATCH SIMPLE
-);
-CREATE INDEX IF NOT EXISTS api_operations_endpoint ON public.api_operations(endpoint_id);
-CREATE INDEX IF NOT EXISTS api_operations_primary_menu ON public.api_operations(primary_menu_id);
-
-CREATE TABLE IF NOT EXISTS public.api_menu_operation_refs (
- application_id uuid NOT NULL REFERENCES public.applications(id) ON DELETE CASCADE,
- menu_id uuid NOT NULL REFERENCES public.menus(id) ON DELETE CASCADE,
- operation_id uuid NOT NULL REFERENCES public.api_operations(id) ON DELETE CASCADE,
- sort_order integer NOT NULL DEFAULT 0,
- created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
- PRIMARY KEY (application_id,menu_id,operation_id),
- CONSTRAINT api_menu_operation_refs_application FOREIGN KEY (application_id,operation_id) REFERENCES public.api_operations(application_id,id)
-);
-CREATE INDEX IF NOT EXISTS api_menu_operation_refs_operation ON public.api_menu_operation_refs(operation_id);
-
 -- Identity administration calls this only after proving the actual platform root.
 -- Resolve canonical member roles, logical exclusions and transitive dependencies.
 CREATE FUNCTION public.platform_member_function_allowed(session_ref uuid, permission_ref text)
@@ -4382,13 +4333,6 @@ END $$;
 
 REVOKE ALL ON FUNCTION public.platform_member_function_allowed(uuid,text) FROM PUBLIC;
 
-
--- 合并来源：0002_interface_operation_remarks.sql
--- 当前接口目录增加可编辑备注；保留已执行的 0001 和既有业务数据。
--- NULL 表示尚未初始化描述，显式空串表示管理员清空，启动同步不重新填充。
-ALTER TABLE public.api_operations ADD COLUMN remarks text;
-ALTER TABLE public.api_operations ADD CONSTRAINT api_operations_remarks_length CHECK (remarks IS NULL OR char_length(remarks)<=1000);
-COMMENT ON COLUMN public.api_operations.remarks IS '接口用途与注意事项；NULL为尚未初始化，空串为显式清空';
 
 -- 合并来源：0009_responsibility_scope.sql
 -- 负责范围：客户成员到当前有效负责员工的受控关联。

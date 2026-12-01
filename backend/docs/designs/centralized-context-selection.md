@@ -1,5 +1,7 @@
 # 认证中心统一租户、组织与成员身份选择方案
 
+导航：[身份选择方案](#1-目标与结论)｜[历史验证记录](#统一身份选择实施验证记录)｜[协议实施合同](#统一身份选择协议-v1实施合同)
+
 日期：2026-10-27  
 状态：实施中；认证中心分步选择页、code 扩展、员工 BFF 消费及客户门户消费/恢复已加入；真实 HTTPS 串联、完整浏览器与部署验收仍未完成。本文不是完整功能验证通过记录。  
 涉及项目：saas-identity、saas-plateform、saas-customer-portal；门店、工单和 SDK 按接入方式配合。
@@ -21,7 +23,7 @@
 | 现有能力 | 源码或文档 | 本方案中的处理 |
 | --- | --- | --- |
 | 账号、SSO、OIDC 由独立认证中心提供 | [身份服务说明](../../../../saas-identity/README.md) | 保留 |
-| 平台拥有成员、组织与授权 | [成员与访问控制](../identity-and-access.md)、[架构](../architecture.md) | 保留权威归属 |
+| 平台拥有成员、组织与授权 | [成员与访问控制](../organization-and-delegation.md#成员身份与会话)、[架构](../../README.md#架构与数据归属) | 保留权威归属 |
 | 平台完成 SSO 回调后选择员工成员 | [SSO 唯一登录](../sso-only.md)、[BFF 路由](../../src/bff/routes.rs) | 将选择交互移至认证中心 |
 | 平台校验成员、会话版本并建立上下文 | [BFF 上下文](../../src/bff/context.rs) | 提取和复用现有业务规则 |
 | 平台顶部发起组织与成员身份切换 | [TopBar](../../../frontend/src/components/layout/TopBar.tsx)、[认证 API](../../../frontend/src/api/auth.ts) | 保留入口，改为发起统一选择流程 |
@@ -241,10 +243,10 @@ sequenceDiagram
 
 2026-10-27 已开始执行，完整目标和第 10 节验收范围保持不变。
 
-- [实施合同 v1](context-selection-contract.md)已明确路由设计、RP 映射、独立服务用途、交互绑定、code 扩展、消费和恢复语义；尚未上线的路由在合同中明确标注。
+- [实施合同 v1](#统一身份选择协议-v1实施合同)已明确路由设计、RP 映射、独立服务用途、交互绑定、code 扩展、消费和恢复语义；尚未上线的路由在合同中明确标注。
 - [协议核心](../../src/context_selection.rs)已实现规范 UUIDv7/版本解析、员工与客户类型隔离、完整来源及会话版本绑定、120 秒截止上限、重放拒绝和有限恢复判定。
 - [PostgreSQL 存储适配器](../../src/context_selection_store.rs)已实现仅存摘要、有限容量、事务内消费和结果引用恢复。初始化基线新增平台所有的短期选择表及绑定不可修改触发器；尚未修改任何已有数据库。
-- [协议测试](../../tests/context_selection.rs)和[真实数据库测试](../../tests/context_selection_database.rs)已有本次执行证据，范围和限制见[本次验证记录](centralized-context-selection-verification.md)。
+- 原独立协议和数据库测试文件当前不存在；[验证记录](#统一身份选择实施验证记录)仅供历史追溯，不能用于认定当前版本通过。现存 HTTP 测试见 [context_selection_http/tests.rs](../../src/context_selection_http/tests.rs)。
 
 本轮已新增认证中心的后端交互创建、授权请求绑定和在线来源核验；平台已加入 RP/服务登记结构、成员与应用资格查询及确认处理器。双向服务用途及 RP 范围分别校验，并已用真实受限数据库角色验证表权限边界。
 
@@ -254,4 +256,306 @@ sequenceDiagram
 
 客户门户现已加入独立消费身份、CUSTOMER 选择消费和同结果恢复。平台先原子提交选择与客户证明，再由门户保存本地会话；门户保存失败时保留加密的原操作，通过结果查询恢复同一证明。待完成操作不能读取普通会话或资料；切换撤销原门户会话版本下所有历次续期的客户证明，保持与员工及其他独立 RP 隔离。
 
-下一步仍需完成真实三服务 HTTPS 联调、员工切换竞争与取消的完整浏览器验证、跨标签页冻结与微应用同步验收，以及部署登记和当前文档收敛。现有测试的隔离边界见[验证记录](centralized-context-selection-verification.md)；完整链路接通前不得启用生产 RP 的统一选择能力。
+下一步仍需完成真实三服务 HTTPS 联调、员工切换竞争与取消的完整浏览器验证、跨标签页冻结与微应用同步验收，以及部署登记和当前文档收敛。现有测试的隔离边界见[验证记录](#统一身份选择实施验证记录)；完整链路接通前不得启用生产 RP 的统一选择能力。
+
+## 统一身份选择：实施验证记录
+
+> **历史验证汇编**：本页合并身份选择与持久授权的阶段记录。旧表、旧接口、运行状态和通过数量仅适用于当时，不代表当前部署状态。
+
+日期：2026-10-27。状态：部分实现验证，完整功能尚未完成。
+
+本记录对应本次[总体方案](centralized-context-selection.md)的持续实施，不替代总体方案验收矩阵。各节仅记录当时版本及环境，不能作为当前代码的验收依据。
+
+### 本次代码范围
+
+平台后端新增 `context_selection`、`context_selection_store` 和 `context_selection_http`，在当前 `0001_init.sql` 增加平台所有的选择表、RP/服务登记及身份域的交互表。独立身份服务新增 `oidc::context`，接入交互创建、授权绑定和来源核验；权限交接及 readiness 核验同步扩展。未执行已有库升级、清库或成员数据搬迁。客户门户和前端尚未接入。
+
+### 已执行检查
+
+| 命令 | 结果与证明范围 |
+| --- | --- |
+| `rustfmt --edition 2021 --check src/context_selection.rs src/context_selection_store.rs tests/context_selection.rs tests/context_selection_database.rs` | 通过；仅检查本次新增 Rust 文件 |
+| `cargo test --locked --lib --test context_selection --test context_selection_database` | 库测试 8 项、协议核心 9 项通过；需要显式测试库配置的数据库测试在此命令中忽略，随后单独执行 |
+| `cargo test --locked --test context_selection_database -- --ignored --nocapture` | 已显式设置任务自有 `CONTEXT_SELECTION_TEST_ADMIN_URL`，真实 PostgreSQL 18 测试 1 项通过 |
+| `cargo clippy --locked --lib --test context_selection --test context_selection_database -- -D warnings` | 通过；范围为库与上述测试目标 |
+
+数据库测试从空库执行当前完整初始化基线，覆盖：仅保存凭据摘要，同一交互不能重复签发、消费服务隔离、员工/客户结果类型隔离、消费后事务回滚、两个并发消费只允许一个提交且失败方写入回滚、原结果恢复、原会话绑定校验、保留恢复窗口占用和容量限制。数据库触发器验证包括拒绝延长原截止时间与拒绝覆盖已提交结果。
+
+并发测试中的业务上下文以事务内专属标记表模拟，因此证明的是选择存储的事务行为，不证明真实员工会话、客户资源证明或派生 token 撤销链路已接通。
+
+### 环境与清理
+
+首次尝试在 WSL Ubuntu、Docker context `default` 拉取 PostgreSQL 17 Alpine 镜像，因 Docker Hub 网络超时失败。未创建容器，也未形成镜像、卷、网络或构建缓存。失败后的 `docker system df` 仍为：镜像 0B、容器 0B、卷 0B、构建缓存 0B，与尝试前一致。
+
+随后使用 WSL 已安装的 PostgreSQL 18 工具，作为当前普通用户建立任务专属临时集群，端口 55437，独立于既有 5432 主集群。Rust 测试创建自己的随机命名空库并在成功、失败或测试任务 panic 后删除该精确数据库；没有修改既有主集群或已有业务库。
+
+外层 PowerShell `finally` 已停止本次临时 PostgreSQL 进程，并在检查绝对路径、目录名和实际解析路径后删除专属 `/tmp` 数据与日志目录。未导出临时数据库日志，未创建应用镜像或应用容器。实际创建/复用容器数量均为 0。
+
+本次没有执行 WSL 虚拟磁盘压缩，不声明 Windows 虚拟磁盘文件已缩小。Rust 本地构建输出保留供后续实现复用。
+
+### 尚未证明的要求
+
+OIDC code 扩展及 refresh 隔离、认证中心选择页、员工与客户 BFF 接入、真实业务会话与派生凭据撤销、跨库恢复、跨标签页及宿主微应用状态同步、完整浏览器和独立部署验收均待继续实现与验证。查询/确认测试的来源端口使用受控假实现；真实身份来源处理器另有数据库测试，尚未证明两服务通过真实 HTTPS 串联的完整链路。
+
+当前记录不能作为统一身份选择功能已可部署或总体目标已完成的依据。
+
+### 本轮新增验证
+
+全部数据库验证复用一个新的任务专属 PostgreSQL 18 临时集群，仍使用 55437 端口；各测试自行创建并删除不同的随机空库。没有创建容器。环境通过 [原生测试集群脚本](../../scripts/context-selection-postgres.sh)运行，脚本有退出清理、信号处理和最长 30 分钟租约，可在修复重试时复用同一集群。
+
+| 项目与命令 | 结果与范围 |
+| --- | --- |
+| 身份服务：`cargo check --locked --all-targets`、`cargo clippy --locked --all-targets -- -D warnings`、`cargo fmt --all -- --check` | 通过 |
+| 身份服务：`cargo test --locked --all-targets` | 常规 43 项通过，4 项要求显式环境的数据库测试默认忽略；新来源数据库测试另行显式执行 |
+| 身份服务：显式配置 `CONTEXT_SELECTION_TEST_ADMIN_URL` 及绝对路径 `CONTEXT_SELECTION_BASELINE_FILE` 后，`cargo test --locked --lib oidc::context -- --include-ignored --nocapture` | 2 项通过，包含本次新建数据库的真实 HTTP 处理器测试 |
+| 平台：`cargo check --locked --all-targets`、`cargo clippy --locked --all-targets -- -D warnings` | 通过 |
+| 平台：`cargo fmt --all -- --check` | 未通过：既有未提交的 `identity_ui_tests.rs` 和 `seed.rs` 存在格式差异，本轮保留这些其他工作改动；本轮新增 Rust 文件另行执行定向格式检查 |
+| 平台：`cargo test --locked --bin saas-platform-backend context_selection_http::tests -- --ignored --nocapture` | 真实数据库与平台 HTTP 处理器测试通过；账号来源端口采用假实现 |
+| 平台：`cargo test --locked --bin saas-platform-backend context_selection_source_credentials_require_a_separate_remote_pair` | 凭据配置成对与独立身份要求测试通过 |
+| 平台：显式配置 `IDENTITY_PHASE12_TEST_DATABASE_URL` 后，`cargo test --locked --bin saas-platform-backend phase12_real_roles_enforce_mixed_user_columns_and_no_ddl_owner_escape -- --ignored --nocapture` | 实际受限角色权限验证通过，包含新增身份/平台上下文表的互相拒绝读取；测试库及专属角色已删除 |
+| 平台：`cargo test --locked --test context_selection_database -- --ignored --nocapture` | 当前完整基线下的存储事务与并发回归通过 |
+
+身份来源测试验证：后端交互创建、nonce 替换拒绝、交互重复绑定拒绝、服务 RP 范围隔离、SSO 撤销失效、混合证明模式拒绝、事务标识不能替代原始 grant，以及平台持有账号写锁时来源核验仍能完成。
+
+平台处理器测试验证：员工查询不返回客户身份、客户成员确认拒绝、组织应用准入撤销后的重新校验、确认凭据创建、同一交互重复签发拒绝、来源撤销失败关闭、服务用途与 RP 范围隔离。响应同时检查 `Cache-Control: no-store`。
+
+初始化测试最初发现测试 fixture 使用了不存在的 `org_type` 列，已改为当前基线的 `organization_type` 并在同一临时集群重跑通过；没有修改正式数据库。身份来源数据库测试首次误带 `--include-ignored` 且未设置显式环境变量，按预期拒绝启动，随后在任务自有集群配置后通过。
+
+本轮临时集群已停止并输出 `TASK_POSTGRES_CLEANED`，专属数据和日志目录已删除；既有主集群未停止。未创建/复用 Docker 容器、镜像或卷，未压缩 WSL 虚拟磁盘。
+
+### 分步页面与两个 BFF 接入
+
+日期：2026-10-27。已加入认证中心分步页面与一次性 code 扩展、员工 BFF 同库消费、客户门户独立消费和同结果恢复。当前基线仍只有 `0001`；本轮没有升级或删除已有业务库。
+
+| 项目及检查 | 实际结果与边界 |
+| --- | --- |
+| 身份服务 `cargo check --locked --all-targets`、`cargo clippy --locked --all-targets -- -D warnings`、`cargo fmt --all -- --check` | 通过 |
+| 身份服务 `cargo test --locked --all-targets` | 常规 44 项通过；5 项要求显式环境的数据库检查默认忽略，当前上下文的 2 项数据库检查另行执行 |
+| 身份服务 `tests/run-context-selection.ps1 -BaselineFile <当前平台0001绝对路径>` | 4 项上下文检查通过，含真实来源及真实 OIDC 页面/code/refresh 处理器；平台查询/确认端口使用明确的测试实现 |
+| 身份页面 `node tests/context-selection-ui.mjs`，显式安装的 Chrome 路径 | 6 个真实浏览器场景通过；使用生产静态文件与 HTTP fixtures，见[页面报告](../../../../saas-identity/artifacts/context-selection/report.json) |
+| 平台 `cargo check --locked --all-targets`、`cargo clippy --locked --all-targets -- -D warnings` | 通过；修改文件的定向格式检查通过，全仓格式门禁仍有之前记录的无关文件差异 |
+| 平台 `cargo test --locked --bin saas-platform-backend centralized_ -- --ignored --nocapture` | 2 项测试通过，员工测试含正常提交及强制消费失败回滚两个新库场景；客户测试含初次消费、恢复、重放、错误消费方/新会话、续期、切换和撤销 |
+| 平台 `context_selection_http::tests` 显式数据库测试 | 查询与确认处理器回归通过 |
+| 平台协议与存储 `cargo test --locked --test context_selection --test context_selection_database -- --include-ignored` | 9 项协议测试和 1 项真实数据库并发/回滚检查通过 |
+| 平台 `phase12_real_roles_enforce_mixed_user_columns_and_no_ddl_owner_escape` 显式数据库测试 | 当前完整基线的真实最小角色权限隔离通过；测试库和角色删除成功 |
+| 员工前端 `node --test tests/bff-session.mjs tests/bff-integration.mjs tests/bff-login-recovery.mjs` 与 TypeScript 检查 | 35 项通过；新增认证中心切换的 CSRF/版本请求、导航校验、旧数据冻结，保留既有会话和延迟响应回归 |
+| 门户后端 `cargo check`、`cargo clippy --locked --all-targets -- -D warnings`、`cargo fmt --all -- --check` | 通过 |
+| 门户后端 `cargo test --locked --all-targets` | 常规 12 项通过，显式数据库测试另行运行 |
+| 门户后端 `tests::pg`，显式任务集群 URL 和 `CONTEXT_SELECTION_TEST_CLUSTER_ID` | 6 项真实数据库测试通过，包括本地 UPDATE 被触发器抑制后保留原加密操作，再次仅查询原 COMMITTED 结果完成保存，没有再次签发/消费 |
+| 门户前端 `npm test`、`npm run typecheck`、`npm run build` | 56 项通过，类型检查和生产构建通过 |
+| 门户前端 `node tests/centralized-browser.mjs` | 生产 bundle 的桌面/390px 移动端共 2 场景通过：显示当前租户组织、隐藏本地成员按钮、以原版本发起认证中心切换；见[浏览器报告](../../../../saas-customer-portal/frontend/artifacts/centralized-selection/report.json) |
+
+身份服务真实处理器验证：应用授权与身份选择分离；未授权提交成员返回冲突；确认授权不签发 code；刷新后仍保留本次授权确认；最终选择才签发 code。选择凭据使用 AEAD 绑定事务/flow/RP/issuer，code 兑换时只交付一次并清除数据库密文，refresh 不交付，重放拒绝，浏览器回调只含标准 code/state/iss。
+
+员工测试执行真实 OIDC token/JWKS/introspection/userinfo 处理器、平台回调、续期和业务 API；新的身份选择扩展及来源交互通过明确测试端口提供。测试证明选择消费与真实 BFF/业务会话在同一事务提交；预先消费导致最终失败时，BFF、业务会话和浏览器指针均回滚，不留下半完成会话。该测试不证明认证中心新页面通过真实 HTTPS 到平台已完整串联。
+
+客户测试执行真实客户资源证明和平台事务，身份交互来源仍为明确测试端口。恢复返回逐字段相同的原 DTO 和同一 cpc 能力，不新增上下文；通用结果 JSON 不含 token，能力只在独立用途的 AEAD 密文列中保存。客户证明绑定门户 BFF ID/版本；切换同时撤销该旧版本全部历次续期证明。成员停用并递增代际后，原结果不能恢复。客户结果不会成为员工业务会话。
+
+本轮还将旧客户资源测试 fixture 对“第 19 次迁移及旧二元成员约束”的要求改为只读检查当前空库 `0001` 与三元成员唯一键；门户数据库测试改为要求显式提供任务集群 system identifier，避免依赖旧机器集群编号。没有在正式数据库执行兼容 DDL。
+
+尚未验收：三服务通过真实 CA/HTTPS 的完整登录和切换，两个新流程的完整浏览器回调和并发竞争，选择期间所有标签页统一冻结、宿主微应用重挂载及通知重订阅，部署登记与私网网关配置，空闲时的定时到期清理。当前平台签发时已有有限批次过期选择清理；不能将其表述为独立定时清理任务。公开网关已固定拒绝 `/internal/*`，部署必须提供独立的受限 HTTPS 私有入口，不能把公网控制台 origin 直接当作私有服务地址。
+
+本轮只使用 WSL 原生 PostgreSQL 18，实际创建/复用 Docker 容器均为 0。第一个专属临时集群按 30 分钟租约自动回收，后续验证使用新建的单个专属集群并复用至本轮结束；没有同时创建多套验证环境。两次专属数据和日志目录均已核查不存在；第二个集群主动结束并输出 `TASK_POSTGRES_CLEANED`。清理前仅剩默认 postgres 数据库，测试库、临时角色和签名 fixture 已分别清除；55437 无监听，既有 5432 主集群仍在线。
+
+Docker context 为 `default`；前后 `docker system df` 的镜像、容器、卷及构建缓存均为 0B，复查没有任何容器或命名卷。未创建 Docker 临时网络或专用镜像，没有执行全局 prune 或 WSL 虚拟磁盘压缩。保留正式验证报告、截图和常规 Rust/前端构建产物，不声明 Windows 虚拟磁盘已缩小。
+
+---
+
+### 附录 持久授权与选择交互验证
+
+> 以下保留 2026-10-27 的独立历史验证记录，旧 `oidc_consents` 等描述仅适用于当时版本，不能作为当前实现或验收依据。
+
+#### 认证中心持久授权与选择交互
+
+日期：2026-10-27。本记录仅覆盖本次源码和本机验证，不代表统一身份选择总体方案的全部验收。
+
+##### 行为
+
+认证中心将应用同意独立保存在账号与 RP 维度的 `oidc_consents`，与 SSO、grant、access/refresh token 的期限分离。后端覆盖检查当前请求 scope；未撤销且范围已覆盖时复用授权，新增 scope 重新确认。退出账号和组织切换不会撤销同意记录。
+
+选择页只显示必要步骤：只有一个租户直接展示组织；选定租户下只有一个真实可用成员身份时，自动通过相同 CSRF 确认接口继续。搜索过滤出一条不会触发自动确认。多租户用卡片选择，多个组织继续显式选择。最终服务端仍核验来源、应用资格、成员状态和版本。
+
+`/sso/applications` 提供独立账号登录及应用授权管理，分已授权和已撤销列表，展示 scope、时间、应用状态，并支持逐个撤销。撤销需当前 SSO、来源和 CSRF，并在账号锁内重新核验会话，同时撤销该 RP 的现有 grant 和未完成授权请求。其他 RP 及 SSO Cookie 不因这个操作直接撤销。已撤销记录可确认删除，后端通过同一账号锁与活动状态校验拒绝删除重新授权的记录，保留已失效 grant 和安全审计；删除后仍需重新授权。
+
+##### 验证
+
+| 检查 | 结果 |
+| --- | --- |
+| 身份服务 `cargo test --locked --all-targets` | 常规 44 项通过，6 项要求显式外部环境的检查默认忽略；本次相关数据库检查另行执行 |
+| 身份服务 `cargo fmt --all -- --check`、`cargo clippy --locked --all-targets -- -D warnings` | 通过 |
+| 身份服务 `tests/run-context-selection.ps1 -BaselineFile <当前平台0001>` | 5 项通过，包含持久授权、scope 覆盖、账号隔离、CSRF/来源拒绝、显式撤销、失效旧 flow、重新授权，以及已有来源/code/refresh 回归 |
+| `node tests/context-selection-ui.mjs`，显式 Chrome 路径 | 11 个真实浏览器场景通过，包含撤销记录删除的取消、确认、计数与空态；HTTP 数据使用显式 fixtures，不能单独证明真实后端链路 |
+| 平台 `cargo test --locked --lib database::tests` | 2 项通过 |
+| 平台 `phase12_real_roles_enforce_mixed_user_columns_and_no_ddl_owner_escape`，显式专属测试集群 | 通过；新增平台 runtime 不能读写持久授权表的断言；测试库、角色和连接完成清理 |
+| 身份、平台当前源码 Linux `cargo build --offline --locked --bin ...` | 通过，新程序已替换本机运行文件 |
+| 本机 Chrome 与真实 HTTPS、两个 BFF 和真实数据库 | 首次平台同意一次；新浏览器/新 SSO 会话登录不再确认；管理页撤销后原平台会话接口返回 401；再次访问重新确认；客户门户单租户/单身份授权后自动进入；管理页显示两个已授权应用；390px 页面无横向溢出 |
+| 本机服务探针 | 17 项均返回 200 |
+| 已撤销授权删除的真实 HTTPS 检查 | 确认后记录从列表消失；活动授权 DELETE 返回 409；删除后客户门户重新出现授权确认，并在单组织条件下自动进入；认证程序已单独更新，未重建数据库 |
+
+UI fixtures 报告位于身份服务 `artifacts/context-selection/report.json`。真实环境验证、程序哈希、数据库基线和资源清理记录保存在本机私有 `.local-run/authux-*.json`；这些本机文件含运行环境引用，不应提交。
+
+##### 数据与资源边界
+
+使用 WSL 原生 PostgreSQL 18 专属临时集群执行数据库测试，复用同一集群至本轮检查结束；脚本有退出处理和限时租约。测试随机库由测试包装器负责删除。没有使用 Testcontainers、Compose 或 Docker 容器。
+
+运行验证新增独立本机平台库 `saas_platform_authux_dev`，使用当前 `0001` 全新初始化并执行角色交接，没有改写旧库 checksum。既有平台库及门店、工单、门户三个库保持保留。新库和应用服务继续运行供用户验证；专属测试集群、一次性初始化文件和无用构建缓存另行清理。
+
+Docker context 为 `default`，创建和复用容器均为 0；Docker 镜像、容器、卷和构建缓存前后均为 0B。未执行 WSL 虚拟磁盘压缩。保留当前程序、必要运行配置/日志和正式验证报告，不将逻辑缓存删除量等同于 Windows 物理空间回收量。
+
+## 统一身份选择协议 v1：实施合同
+
+> 本节保留原实施合同及历史阶段状态；当前接口和完成情况以源码与本次验证为准。
+
+状态：核心校验、存储、交互创建/来源核验、查询/确认接口、认证中心分步页面与 code 扩展已加入；员工 BFF 已接入同库消费，客户门户已接入消费及原结果恢复。Phase 12 验证了 canonical `/oauth/*` 交互、账号/业务上下文分流、一次性结果恢复与来源代际栅栏。管理平台和客户门户的真实 HTTPS 登录/续期仍分别由 Phase 13/14 验收，不得据此声明完整登录流程已经可部署。
+
+本合同细化[总体方案](centralized-context-selection.md)，是后续认证中心、平台与客户门户接入的共同约束。接口上线时，必须将此状态更新为实际验证范围，再纳入现行文档索引。
+
+### 1. 编码与版本
+
+合同版本固定为 `context-selection/1`。所有请求与响应使用 UTF-8 JSON，字段为 camelCase，拒绝未知字段和重复字段。标识使用规范小写、有连字符的 RFC UUIDv7；代际和会话版本使用无前导零的十进制字符串，范围为 `1..=i64::MAX`。客户端策略、应用策略、会话版本以及新账号与成员代际从 1 开始。
+
+选择凭据和交互秘密均为 32 字节密码学随机数的 64 位小写十六进制编码。选择凭据由平台生成，平台只保存其 SHA-256 摘要；认证中心为了向后端 code 兑换结果交付凭据，只能短期加密保存原文。禁止将原文写入日志、审计、公开 URL 或浏览器持久化存储。
+
+平台核心类型及判定见 [context_selection.rs](../../src/context_selection.rs)，当前可定位的 HTTP 测试见 [context_selection_http/tests.rs](../../src/context_selection_http/tests.rs)；原独立协议测试文件已不存在。这些类型只能判断已取得的权威证明是否匹配，不能代替调用方认证、在线来源核验或数据库锁。
+
+### 2. RP 登记与服务用途
+
+身份服务的 RP 登记新增统一选择能力标记；启用或停用都必须改变 RP 策略版本。`ACCOUNT_ONLY` 模式不启用业务身份选择。已启用 RP 在 code 兑换时必须携带完整选择扩展，缺失即拒绝建立业务会话；refresh 不产生该扩展。
+
+平台持有对应 RP 的上下文登记：RP 标识、登记版本、用途、目标应用、允许成员类型和状态。员工控制台为 EMPLOYEE；客户门户为 CUSTOMER。统一 `AUTH` 客户端必须绑定目标应用和其策略版本；仅阶段性 `OIDC` 员工登记可不绑定单一业务应用。平台检查应用、租户应用及组织应用准入，客户端不能自行指定另一个目标应用。
+
+反向私有调用分开登记服务用途：
+
+| 服务用途 | 凭据拥有方 | 允许操作 |
+| --- | --- | --- |
+| `CONTEXT_SELECTION_AUTHORITY` | 认证中心 | 调用平台查询可选成员、确认并签发选择凭据 |
+| `CONTEXT_SELECTION_SOURCE` | 平台 | 调用认证中心核验交互账号来源及消费来源 |
+| `CONTEXT_SELECTION_CONSUMER` | 独立应用 BFF | 调用平台消费和恢复本人 RP 的选择结果 |
+
+服务登记需限定允许的 RP 集合。员工平台 BFF 在进程内使用同一个平台用例，不通过共享服务密码伪装成外部 BFF。客户门户的消费凭据与原有本人资料资源凭据分开。全部用途与 OIDC RP secret、账号命令及 OIDC_ADMIN 凭据分开。
+
+认证中心和平台都不接受浏览器 Cookie 作为私有接口认证。私有接口使用精确一个规范 Basic Authorization、独立登记的 UUIDv7 服务 ID 和随机秘密，验证状态、用途、RP 范围与凭据隔离；网关限制私有网络，客户端启用 HTTPS、CA 验证、禁止重定向和自动重试。
+
+### 3. 发起交互
+
+已实现 `POST /internal/identity/auth/context-interactions`，由 BFF 使用其 OIDC RP Basic 认证调用。此接口是已登记 RP 的后端端口，不能挂载到认证页面的公开浏览器调用路径。
+
+请求包含 `contractVersion`、`transactionId`、`intent`、`redirectUri`、`stateHash`、`nonceHash`、`codeChallenge`。后四项绑定 BFF 随后发出的授权请求。平台保存返回路径，禁止把返回路径传入身份服务作为任意重定向目标。
+
+`intent` 仅允许两个结构：
+
+```json
+{"kind":"LOGIN"}
+```
+
+```json
+{"kind":"SWITCH","sessionId":"019a1163-0000-7000-8000-000000000007","expectedVersion":"1"}
+```
+
+响应包含短期、不透明的 `contextRequest` 引用与 `expiresAt`。BFF 将此引用作为 `/oauth/authorize` 的扩展参数提交。身份服务把它与本次 flow 原子绑定，逐项检查 RP、回调、state/nonce 摘要与 PKCE challenge；不能将同一引用绑定另一个 flow。确认使用的账号由该 flow 的当前 SSO 来源决定。
+
+页面按需推进账号登录、应用授权、租户和组织选择。首次授权通过独立 CSRF `consent` 操作写入身份所有的 `auth_consents`；后端在账号锁内检查当前账号、RP 和 scope，已有未撤销的覆盖授权不再重复展示，退出登录/令牌过期/组织切换不清除记录。请求新增 scope 需要重新确认。授权有效前不得查询成员或提交 `membershipId`，确认授权时不签发 code。只有一个租户时直接展示组织；选定租户下只有一个可用成员身份时，页面自动通过相同的 CSRF `approve` 与完整服务端来源/成员校验继续，包括 SWITCH。搜索过滤不改变自动选择的真实候选数。`prompt=none` 仍不能绕过受管 RP 所需的服务端选择交互。
+
+认证中心 `/sso/applications` 提供账号级授权管理；列表和撤销 API 在 `/api/sso/consents` 下。撤销与 code 签发使用同一个账号锁，原子撤销该账号对 RP 的持久授权、现有 grants 及未完成请求；旧标签页不能恢复授权。其他 RP 的持久授权保持有效。平台 runtime 不能直接读写此表。
+
+### 4. 来源证明
+
+认证中心为已绑定且已认证的交互创建短期来源证明引用。该引用只通过服务通道交付平台，不能依赖可猜测 flow ID 作为秘密。
+
+已实现 `POST /internal/identity/auth/context-selection/source`。平台以 CONTEXT_SELECTION_SOURCE 身份发送合同版本、来源证明引用和预期 RP。认证中心核对原 flow、SSO 会话、账号代际、RP 策略和有效期后，返回：
+
+- 账号来源：`issuer`、`userId`、`accountVersion`、`globalSessionId`、`interactionId`、`authTime`。
+- 原 RP 登记与回调、本次 `transactionId` 和 `intent`。
+- 来源及交互的原始截止时间。
+
+在 code 兑换后消费阶段，该操作还需要验证原 RP 的 access token 与同一 interaction 派生的原始 grant。仅有 ID token 或 refresh token 不构成消费来源。不能接受浏览器上报的 userId、sessionId 等字段作为来源证明。
+
+请求有两个互斥模式：选择前使用 `sourceProof` 与 `expectedClientId`；消费时使用 `transactionId`、`oidcAccessToken` 与 `expectedClientId`。消费方不需要取得绑定认证中心浏览器的来源秘密。两种模式不能混传；事务 ID 自身不构成授权，消费模式必须证明与此交互关联的原 grant。
+
+此核验处理器只能读取身份域账号、SSO、OIDC 与交互数据，不调用平台；因此不会形成“平台查来源 → 身份服务查成员 → 平台查来源”的循环。
+
+### 5. 查询与确认
+
+拟新增平台私有接口：
+
+- `POST /internal/platform/context-selection/choices`：认证中心提供合同版本和来源证明引用；平台在线解析权威来源，验证 RP 登记并返回当前有效成员及展示信息。
+- `POST /internal/platform/context-selection/confirm`：同一来源引用与所选 `membershipId`；平台重新核验成员、租户、组织链、成员类型及应用资格，生成一次性凭据。
+
+确认时不允许用账号、组织、租户或成员类型覆盖来源。DTO 只返回选择所需的名称、组织路径、身份类型和标识。不得返回其他账号的成员、完整角色菜单或员工/客户用途之外的信息。
+
+平台保存不可变绑定：transaction、issuer、账号及代际、SSO session、OIDC interaction、RP 及策略、精确回调、应用及策略、intent、原 BFF session/version、成员及代际。确认有效期为 `min(数据库当前时间+120秒, 原来源截止, 原交互截止)`。
+
+### 6. code 扩展交付
+
+OIDC code 消费事务需绑定选择结果，后端 token 响应新增独立的 `context_selection` 字段：
+
+```json
+{
+  "contractVersion":"context-selection/1",
+  "transactionId":"019a1163-0000-7000-8000-000000000001",
+  "credential":"abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
+}
+```
+
+标准 `id_token`、`access_token`、`refresh_token` 与既有 OIDC 校验继续生效。选择结果不能成为另一个账号的凭据，也不能由 refresh 响应重新生成。浏览器回调只携带原有 code/state/issuer 或标准错误字段。
+
+code 重放沿用现有拒绝/撤销规则，不再次交付有效选择授权。其他 RP 未启用扩展时保留标准 OIDC 行为。
+
+### 7. 消费、提交与恢复
+
+拟新增 `POST /internal/platform/context-selection/consume`，独立 BFF 以 CONTEXT_SELECTION_CONSUMER 认证调用；员工平台使用同一消费用例的进程内适配器。
+
+消费方提交合同版本、事务 ID、选择凭据和原 RP 的 access token；SWITCH 还必须证明原 BFF session/version。平台在线核验原始账号/interaction/grant，重新读取当前登记及成员，把完整绑定与确认时的原始值逐项比较。任何代际变化都拒绝，不能修补绑定后继续。
+
+在同一个平台事务内完成凭据消费、旧上下文撤销、新上下文建立与审计。选择表必须对凭据摘要和交互结果建立唯一性约束。按现有锁顺序锁定账号、RP/应用、成员与会话，同一旧版本只能有一个切换提交。
+
+消费结果按 RP 用途区分：员工结果只关联员工业务会话；客户结果只关联客户专用上下文及原有客户资源证明。每个结果保存新上下文引用和版本，不将可直接使用的明文 token pair 存入通用 JSON。
+
+拟新增 `POST /internal/platform/context-selection/result`：只允许原消费服务、RP、事务、原始来源以及原 BFF session/version 查询已提交结果。查询不能重新消费凭据、建立另一个上下文、重新签发 token pair 或延长有效期。还需校验已提交的新上下文仍然有效。
+
+恢复期限不晚于原选择凭据截止时间。跨库门户先完成平台提交，再保存本地加密会话；本地失败期间冻结交互，通过结果恢复完成保存，超时后要求重新登录。员工平台优先在同库事务内完成全部更新。
+
+### 8. 错误与生命周期
+
+| HTTP 状态 | 稳定错误标识 | 行为 |
+| --- | --- | --- |
+| 400 | `invalid_selection_request` | 编码、版本、字段、组合或绑定格式错误 |
+| 401 | `invalid_selection_source` | 人员认证来源、grant 或账号代际失效 |
+| 403 | `selection_not_allowed` | 服务身份、RP 用途、成员或应用准入不匹配 |
+| 409 | `selection_changed` | 原会话版本、策略代际或已确认成员状态变化 |
+| 409 | `selection_consumed` | 一次性选择已消费；只能走受认证结果恢复 |
+| 410 | `selection_expired` | 交互、来源或凭据截止；必须重新发起 |
+| 429 | `selection_rate_limited` | 限流，附带 Retry-After |
+| 503 | `selection_unavailable` | 权威服务、数据库、容量或网络不可用；失败关闭 |
+
+公开 OIDC 接口继续使用标准 OAuth 错误封装；上表用于私有选择合同，不能改变既有 token 端点的协议。
+
+每次外部调用总截止时间不超过 3 秒，连接时限不超过 1 秒；响应体上限 64 KiB、查询结果分页或限制数量，内部并发信号量有界。失败不回退为浏览器自报身份。日志只记录事务 ID、操作、结果、耗时和脱敏错误类别。
+
+已过期交互、来源引用和选择摘要通过有范围、有限批次的任务清理；恢复窗口内不得提前清理结果。正式安全审计按其独立保留策略处理，不与短期凭据一同删除。
+
+### 9. 实施证据要求
+
+核心类型测试通过，只证明编码和绑定判定，不能证明服务认证、事务原子性或真实登录可用。后续分别补齐：真实数据库与最小角色权限验证、私有 HTTP 合同测试、OIDC 兑换绑定测试、跨标签页及跨应用浏览器验证、故障和恢复验证。
+
+总体方案的完整验收矩阵继续有效。未实施或未验证项不得以“协议兼容”“单元测试通过”替代。
+
+### 10. 当前代码接入说明
+
+目前已接入的路由为认证中心 `/internal/identity/auth/context-interactions`、`/internal/identity/auth/context-selection/source`，以及平台 `/internal/platform/context-selection/choices`、`confirm`、`consume` 和 `result`。员工 BFF 使用进程内消费适配器；外部消费和结果恢复端口目前只允许登记的 CUSTOMER 门户用途。员工 `POST /auth/context-switch` 必须携带 Cookie、CSRF、`expectedVersion` 与经过校验的站内 `returnPath`，仅返回服务器构建的认证中心授权地址。
+
+平台来源传输逐次读取已启用的 `context_selection_registrations.client_registry`：`AUTH` 固定调用 canonical `/internal/identity/auth/context-selection/source`，过渡期 `OIDC` 只调用其明确登记的 `/internal/identity/context-selection/source`。返回 proof 的 `clientRegistry` 必须与原登记一致；canonical 拒绝、超时或不可用都不能尝试旧入口。过渡 OIDC 路径在 Phase 24 删除。
+
+客户消费/恢复请求采用平铺字段：`contractVersion`、`transactionId`、`credential`、`expectedClientId`、`oidcAccessToken`、新门户 `bffSessionId` 和十进制字符串 `version`。LOGIN 不带 `oldOidcAccessToken`（可为 null）；SWITCH 必须带原门户 access，原会话 ID/版本来自身份服务的不可变 intent。新门户版本必须大于原版本。原客户证明记录关联原 BFF ID/版本，平台在切换事务内撤销该版本的全部客户证明；同一旧版本只允许一笔选择消费提交。
+
+`result` 在未消费时返回 `{"status":"PENDING"}`，已消费且原来源、消费方、成员、新门户会话和版本仍匹配时返回 `status=COMMITTED` 与原客户资源 DTO。`consume` 成功也返回相同 COMMITTED DTO。通用结果 JSON 只保存上下文 ID/版本；可恢复的原客户能力单独使用平台 BFF AES keyring、独立 `customer-selection-result` 用途加密，并绑定事务、issuer 和 RP。恢复不创建上下文、不换 token、不延长期限。查询和消费复用 120 秒原截止，当前私有错误转换仍使用 409 表达选择变化/过期，410 的细分尚未单独落地。
+
+门户通过 `CONTEXT_SELECTION_ENABLED=true` 及独立 `CONTEXT_SELECTION_CONSUMER_ID/SECRET` 明确启用；回调先加密保存待完成操作，随后才能外呼消费。受同源读取保护的 `GET /auth/session` 只恢复服务端已保存的操作，不从查询串、Cookie 或浏览器表单创建新选择。待完成记录不会进入普通 session/profile 用例。已启用模式的 `/auth/context` 拒绝本地直接选择。
+
+统一身份域通过 `auth_clients` 的 `context_mode=PLATFORM_CONTEXT` 与允许成员类型登记能力，使用 `auth_context_interactions` 绑定原交互；策略变更使原 grant 失效。平台使用 `context_selection_registrations` 登记 RP 策略快照和应用映射，使用 `context_selection_services` 登记反向调用的服务用途与允许 RP。身份来源服务登记继续位于身份域 `identity_service_clients`，以 `CONTEXT_SELECTION_SOURCE` 用途与 `allowed_auth_clients` 精确限定统一客户端范围。
+
+平台外呼来源核验使用独立配置 `CONTEXT_SOURCE_SERVICE_CLIENT_ID` 和 `CONTEXT_SOURCE_SERVICE_CLIENT_SECRET`。必须成对提供，要求独立身份部署，并禁止复用账号命令、OIDC 管理、客户证明或 BFF RP 的凭据；HTTPS/CA、连接超时、禁止重定向及禁止自动重试复用既有身份服务传输配置。未配置时私有选择接口失败关闭，不改用本地身份表。
+
+当前授权端点将受管选择交互与精确回调、state/nonce 摘要及 PKCE challenge 绑定，并保留尚处于来源核验窗口内的授权请求。来源核验是只读账号证明，不请求平台调用方可能已经持有的账号写锁。受管 RP 只有在本次应用授权和成员选择完成后才能签发 code；code 兑换只交付一次选择凭据，refresh 不交付。员工 BFF 校验发起时能力快照与当前登记，并在同一事务完成选择消费、旧上下文及派生凭据撤销、新业务会话和续期证明建立；缺少选择扩展时失败关闭。
+
+Phase 12 已将交互比较扩展到 scope、state/nonce、CSRF、prompt、max-age 与原 session 快照；查询、确认和消费都重新验证原始授权来源。平台用选择凭据摘要实现一次性消费，并以受配置 AES-GCM keyring 加密保存仅用于不确定提交恢复的短期凭据；恢复只能返回原交易结果，不能重签发凭据或延长原来源期限，成功消费后删除密文。canonical `0001` 限制恢复密文不可替换且消费后必须清空。`ACCOUNT_ONLY` 路径不调用平台成员服务；受管上下文确认仍按未过滤前的服务端候选和当前业务资格判定。

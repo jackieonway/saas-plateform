@@ -102,7 +102,6 @@ BEGIN
         ('system','角色管理','/system/roles','Shield','system:role',8,'用户与角色'),
         ('system','应用管理','/system/applications','Grid3x3','system:application',9,'平台配置'),
         ('system','菜单管理','/system/menus','ListTree','system:menu',10,'平台配置'),
-        ('system','接口管理','/system/api-catalog','Webhook','system:interface',12,'平台配置'),
         ('system','平台设置','/system/settings','Settings','system:settings',11,'平台配置'),
         ('system','地区管理','/system/regions','MapPinned','system:region',13,'平台配置'),
         ('system','客户端管理','/system/oauth/clients','Key','system:oauth',12,'开放平台'),
@@ -127,8 +126,6 @@ BEGIN
         ('/system/customers','维护客户成员','system:customer:write',1),
         ('/system/tenants','授权','system:tenant:auth',1),
         ('/system/sessions','吊销会话','system:session:revoke',1),
-        ('/system/api-catalog','维护接口目录','system:interface:write',1),
-        ('/system/api-catalog','核验执行接入','system:interface:verify',2),
         ('/system/oauth/clients','查看客户端','system:oauth:view',1),
         ('/system/oauth/clients','新增客户端','system:oauth:register',2),
         ('/system/oauth/clients','轮换客户端凭据','system:oauth:rotate',3),
@@ -156,9 +153,7 @@ BEGIN
         ('system:customer:write','system:customer'),
         ('system:role:assign','system:role'),
         ('system:position:assign','system:user'),
-        ('system:position:assign','system:position'),
-        ('system:interface:write','system:interface'),
-        ('system:interface:verify','system:interface')
+        ('system:position:assign','system:position')
     ) AS dependency(operation_code,required_code)
     JOIN applications app ON app.code='system'
     JOIN application_permissions operation ON operation.application_id=app.id

@@ -42,7 +42,7 @@
 
 平台到身份的资源证明另用 `RESOURCE_PROOF_SERVICE_CLIENT_ID` / `RESOURCE_PROOF_SERVICE_CLIENT_SECRET`，身份登记用途为 `RESOURCE_ACCESS_PROOF` 且 `allowed_auth_resources` 精确列出可证明的 canonical `auth_resources.id`。该服务不能复用账号命令、客户证明、上下文来源、管理审核／邀请或 RP secret。`platform_resource_bindings` 明确每个目标业务应用资源动作的 canonical key、audience、scope；它不是 OAuth scope 签发器。MACHINE 必须另有 `platform_machine_delegations` 的明确源 client／OAuth 应用、目标业务应用、原凭据版本及数据范围登记；空表就是拒绝。
 
-四个资源／能力表归 platform owner，身份 runtime 无读写权限；平台 runtime 使用自己的最小 DML 和中央 `platform_app_capability_active` / `platform_machine_scope_valid`，仍无 auth_* 表权限。当前验证器与私有 DTO 见 [资源能力合同](../../docs/designs/unified-auth/phase-15-resource-capability-contract.md)。
+四个资源／能力表归 platform owner，身份 runtime 无读写权限；平台 runtime 使用自己的最小 DML 和中央 `platform_app_capability_active` / `platform_machine_scope_valid`，仍无 auth_* 表权限。授权接口与源码入口见[应用授权契约](../../docs/application-authorization-contract.md)；原完整资源合同缺失。
 
 `context_selections` 的 120 秒截止只约束一次性选择凭证。已消费记录保留不可变原来源、成员与 SWITCH fence，供后续外部资源和客户续期复验；普通 runtime DELETE 被数据库约束拒绝。定时清理仅移除未消费的过期行。RP／源应用授权撤销会永久标记原记录，重新启用或重新授权不能清除该标记；安全归档须由独立受控流程核对保留义务，不放宽普通 runtime 的删除权限。
 
@@ -57,7 +57,7 @@ Phase 20 的注销与投递继续在同一 canonical `0001` 中建立。`auth_rp
 
 owner-only 核验事实不能授给 runtime UPDATE。需要事务共享锁时，identity runtime 只调用准确 tuple/version 的 `identity_delivery_target_active` 和 `identity_invitation_verification_active` 布尔 fence；函数归 identity owner、固定 search_path，先锁 target 再锁 verification，并在锁等待后用新 statement 重新核对截止。它们不写核验事实，也不让平台读身份数据。内部派生 job ID、enqueue 和来源失效 trigger 支持函数不授给任何 runtime 作为任意目标 RPC。
 
-grant 撤销事务原子创建一个稳定 event_key 的 LOGOUT job，账号／SSO 失效统一推进 canonical USER grants；consent 和 security source outbox 原子展开为中央 jobs，网络不在撤销事务内执行。没有 back-channel 或可信收件渠道时明确 DEGRADED；lease、重试和终态由统一 worker 按[Phase 20 合同](../../docs/designs/unified-auth/phase-20-logout-delivery-contract.md)处理。邀请领取 receipt 还保存原邀请、verification、target 版本和新账号，CONSUMED 必须绑定这组准确事实，不能用服务 ID 或任意 verification UUID 冒充公开领取。
+grant 撤销事务原子创建一个稳定 event_key 的 LOGOUT job，账号／SSO 失效统一推进 canonical USER grants；consent 和 security source outbox 原子展开为中央 jobs，网络不在撤销事务内执行。没有 back-channel 或可信收件渠道时明确 DEGRADED；lease、重试和终态由统一 worker 按当前身份服务投递实现处理（原 Phase 20 合同缺失）。邀请领取 receipt 还保存原邀请、verification、target 版本和新账号，CONSUMED 必须绑定这组准确事实，不能用服务 ID 或任意 verification UUID 冒充公开领取。
 
 `identity_phase20_schema_ready()` 仅查询 catalog 和部署 marker，两个 runtime 都可执行；它核对完整最小 ACL、owner、来源函数用途和 BFF 不可变字段，不能读取账号秘密或业务成员。provision、verify、平台启动和身份 readiness 共同执行此闭包检查。门户独立库使用自己的五张业务表和只读 schema readiness，见[门户说明](../../../../saas-customer-portal/backend/README.md)。
 

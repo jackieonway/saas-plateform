@@ -1,10 +1,12 @@
 # 统一 OAuth / OIDC / SSO 与第三方接入总体方案
 
+导航：[总体方案](#1-核心结论与范围)｜[历史开放问题决策](#统一认证开放问题决策)｜[历史实施合同与调用点盘点](#unified-oauthoidc-implementation-contract)
+
 日期：2026-10-27。状态：目标架构待实施；开放问题已按用户授权采纳建议。
 
-执行阶段、依赖、验收与最新进度统一维护在[项目任务台账](unified-oauth-oidc-sso-task-ledger.md)。创建台账不等于已经开始实施，本方案不代替台账的执行指针。
+本方案记录目标架构与验收要求；当前实现和验证状态应结合源码与本次实际检查确认。
 
-本文依据当前工作区源码与本轮产品讨论编写。本文中的目标模型、接口、配置项和验收要求，除明确说明“当前已有”外，均为设计约定，不代表已实现、已部署或已通过验证。后续实施必须以实际源码和当次验证结果更新实施状态。
+本文依据 2026-10-27 的工作区源码与当时产品讨论编写；以下“当前”均为当时的历史描述。本文中的目标模型、接口、配置项和验收要求，除明确说明“当前已有”外，均为设计约定，不代表已实现、已部署或已通过验证。后续实施必须以实际源码和当次验证结果更新实施状态。
 
 ## 1. 核心结论与范围
 
@@ -44,9 +46,9 @@
 | 业务身份 | 平台成员、会话、统一上下文选择 | 继续归平台，认证中心经私有接口使用 |
 | 登录门户 | 管理平台和客户门户各有 BFF | 保留独立 BFF、Cookie 与会话空间，统一认证来源 |
 
-当前平台登录客户端由数据库登记，并由 BFF 的部署配置引用，不是固定写死在业务客户端列表中。当前两个管理标签仅解决可见性，尚未完成底层统一。
+方案编写时，平台登录客户端由数据库登记并由 BFF 部署配置引用；当时两个管理标签尚未完成底层统一。该描述不代表现行源码状态。
 
-当前源码入口包括：[身份服务](../../../../saas-identity/README.md)、[平台架构](../architecture.md)、[OAuth 边界](../oauth-issuance.md)、[上下文选择合同](context-selection-contract.md)、[持久授权交互验证](auth-approval-ux-verification.md)。这些资料描述当前实现；与本文目标不同的部分须在实施时同步调整，不能直接继承其通过结论。
+当前源码入口包括：[身份服务](../../../../saas-identity/README.md)、[平台架构](../../README.md#架构与数据归属)、[OAuth 边界](../oauth-issuance.md)、[上下文选择合同](centralized-context-selection.md#统一身份选择协议-v1实施合同)、[持久授权交互验证](centralized-context-selection.md#附录-持久授权与选择交互验证)。前四项用于定位当前代码和合同；末项为历史验证汇编，不代表当前实现或通过结论。
 
 ## 3. 概念与职责
 
@@ -549,7 +551,7 @@ SLA／RTO／RPO 的数值需由资源与运营能力确认，不能只在方案�
 
 ## 19. 已采纳政策与待核实发布事实
 
-用户于 2026-10-27 授权“开放问题你给建议按建议执行”。Q1–Q10 的具体政策、期限、验收目标及发布门禁统一见[开放问题决策](unified-oauth-oidc-sso-policy-decisions.md)，其决策优先于本文此前的建议值。
+用户于 2026-10-27 授权“开放问题你给建议按建议执行”。Q1–Q10 的具体政策、期限、验收目标及发布门禁统一见[开放问题决策](#统一认证开放问题决策)，其决策优先于本文此前的建议值。
 
 已确定：显式同应用同意组、按应用与环境隔离 pairwise sub、人工第三方审核、受控账号与邀请、第三方最小 openid/profile、管理员 TOTP 与敏感操作二次认证、在线／离线分开的期限、留存默认值和受邀试点容量目标。
 
@@ -570,4 +572,364 @@ SLA／RTO／RPO 的数值需由资源与运营能力确认，不能只在方案�
 - [授权响应 issuer 标识，RFC 9207](https://www.rfc-editor.org/rfc/rfc9207)
 - [OpenID Connect Back-Channel Logout 1.0](https://openid.net/specs/openid-connect-backchannel-1_0.html)
 
-工作区参考：[数据库边界](../fresh-installation.md)、[身份角色与权限](../../ops/identity-deployment/README.md)、[业务访问控制](../identity-and-access.md)、[当前 OAuth 签发](../oauth-issuance.md)、[上下文合同](context-selection-contract.md)。这些文档在相应实施阶段同步更新，本文目标没有落地前不改写为“当前已统一”。
+工作区参考：[数据库边界](../fresh-installation.md)、[身份角色与权限](../../ops/identity-deployment/README.md)、[业务访问控制](../organization-and-delegation.md#成员身份与会话)、[当前 OAuth 签发](../oauth-issuance.md)、[上下文合同](centralized-context-selection.md#统一身份选择协议-v1实施合同)。这些文档在相应实施阶段同步更新，本文目标没有落地前不改写为“当前已统一”。
+
+## 统一认证开放问题决策
+
+> 历史设计材料，包含已调整或移除的管理能力；现行行为以源码、当前协议和本次验证为准。
+
+日期：2026-10-27。状态：用户已授权按建议采纳的实施政策，尚未实现／部署。
+
+依据用户“开放问题你给建议按建议执行”，本文件确定 Q1–Q10 的建议和后续验收要求。关联[总体方案](unified-oauth-oidc-sso-architecture.md)。政策决策完成不等于实现阶段完成；真实环境事实仍需核实。
+
+### Q1：同意共享
+
+默认一个应用、一个环境一个同意组。同一责任主体、相同用途与数据范围的 Web／移动客户端可经显式管理操作加入同组，避免重复授权；开发／生产、人员／机器以及 ACCOUNT_ONLY／PLATFORM_CONTEXT 隔离。新增客户端不能默认为已加入；变更用途、资源或 scope 必须重新确认，跨公司不共享。用户撤销组内授权须清晰展示影响客户端。
+
+验收：同组复用与组级撤销、组外隔离、权限扩大重新确认均有回归。归属 Phase 4／5／7。
+
+### Q2：用户标识与关联
+
+首版按应用及环境隔离 pairwise sub，同一应用已登记客户端共用稳定 sector；不同应用、合作方之间不共享 sector。不开放跨应用账号关联，不以邮箱／手机号自动合并账号。映射不因更名改变，注销后不复用。未来跨应用关联需单独隐私评审和用户明确同意。
+
+验收：同应用稳定、跨应用不同、未批准 sector 拒绝；第三方得不到内部 UUID。归属 Phase 6。
+
+### Q3：第三方审核
+
+首版采用邀请、人工审核和受控生产登记。产品／运营负责主体、联系方式、用途与域名控制证明；安全审核负责回调、数据范围、保管及删除措施；生产启用由有权限的发布人操作。申请人不得自批，审核与发布保留独立操作记录；人员不足可一人兼任审核与发布，但不得兼任同一申请的申请人。scope 扩大、域名／回调归属改变须重新审核。
+
+申请资料至少包括主体、责任联系人、隐私说明、用途、环境、回调、资源／scope 和退出方式。流程为申请→审核→测试验收→生产批准→启用；停用／退出撤销凭据和授权并记录资料处置。审核目标为材料齐全后 3 个工作日，作为内部处理目标，不作外部 SLA 承诺。真实责任账号在 Phase 19／26 绑定，未绑定不得生产启用。
+
+### Q4：首版开放范围
+
+第三方首版默认仅 openid/profile，profile 仅包含用户同意展示的名称、头像等已有可信资料；不返回内部用户 ID、成员关系或角色。email、phone 及相应验证声明暂不开放，也不返回虚构 verified 值。业务资源默认不对第三方开放；后续按明确资源、scope、用户实际权限及合作方用途逐项审批。自有业务系统继续按 PLATFORM_CONTEXT 授权，第三方不继承其资格。
+
+验收：未批准字段和业务 scope 拒绝；声明只反映真实来源。归属 Phase 6／9／19／21。
+
+### Q5：账号来源与恢复
+
+首版关闭公开自助注册。平台管理员创建或发送单次、短期邀请；邀请有效 24 小时，绑定接收人／用途，摘要存储，使用后失效。允许创建无业务成员的纯账号用户。恢复由受控支持流程核验身份，不能只凭公开个人资料或未验证邮箱找回；恢复通知通过已验证渠道发送，无可信渠道则人工核验。恢复成功撤销旧会话、refresh 和恢复凭据，保留审计。外部文档明确“已有／受邀账号可登录”，不宣称支持任何人注册。
+
+归属 Phase 1 明确合同、Phase 8 复用或补齐受控账号与恢复边界、Phase 21 接入说明。
+
+### Q6：管理员与敏感操作强度
+
+生产管理员必须启用 TOTP；创建／轮换客户端密钥、授权范围扩大、生产审核启用、MFA 重置和全局安全设置要求最近 5 分钟内二次认证。普通用户首版不强制 MFA。TOTP 秘钥以独立加密密钥保护，一次性恢复码仅展示一次并摘要保存，限制猜测、校验窗口和同时间步重放；机器认证不伪装 MFA。
+
+首次绑定要求近期主认证并确认 TOTP，绑定／停用均通知及审计。无恢复码的管理员恢复需两个不同授权人员核验，撤销旧会话后重绑；无法满足则禁止恢复操作，不设万能后门。实现前不能声明 MFA 的 acr/amr，不满足此要求不得正式开放。Phase 8 实现认证及恢复能力，Phase 19 在管理敏感写入与审核路径强制执行，Phase 25／26 验证门禁。
+
+### Q7：期限与轮换
+
+| 对象 | 采纳值 | 限制 |
+| --- | --- | --- |
+| authorization code | 60 秒、一次性 | 摘要保存，重放拒绝 |
+| 登录／租户组织选择交互 | 5 分钟 | 不超过原始来源期限 |
+| ID Token | 5 分钟 | 不用作 API 凭据 |
+| Access Token | 5 分钟 | opaque，在线校验撤销与来源 |
+| SSO 与在线 BFF 会话 | 空闲 30 分钟，绝对 12 小时 | 不因刷新突破来源上限；首版无“记住登录” |
+| 在线 refresh family | 不晚于原 SSO／业务来源最早绝对到期 | 同时检查空闲／撤销／账号和业务状态 |
+| ACCOUNT_ONLY 离线 family | 绝对 7 天、空闲 24 小时 | 仅显式批准 offline_access；轮换不延长绝对期限 |
+| 机器 Access Token | 5 分钟 | 无 refresh，按 client 凭据重新申请 |
+| 敏感操作二次认证 | 最近 5 分钟 | 强度和用途校验 |
+| 客户端 secret 轮换 | 常规最长 90 天，重叠最长 24 小时 | 泄露立即撤销，不能等待窗口结束 |
+
+并发刷新由 BFF 串行化；重用已消费 refresh 撤销 family。浏览器自然到期不撤销独立离线 grant，显式全局退出／账号停用／应用授权撤销则撤销。以上为实施配置默认值，须经过 Phase 10／22／25 实测，调整需记录决策和回归。
+
+### Q8：隐私、审计与删除
+
+首批生产接入按中国大陆部署与数据留境设计，不自动允许跨境，适用法域仍由实际运营主体在发布前核实。以下是采纳的产品默认值，不能作为法律合规结论：安全／管理审计保留 180 天；普通访问日志 30 天；撤销／重放防护事实至少覆盖最长凭据寿命及备份恢复窗口，默认 180 天；备份轮换 30 天。日志不记录秘密或不必要个人资料，审计仅限授权安全人员查询。
+
+用户可立即删除已撤销的授权展示记录，不能同时清掉防止旧凭据复活所需的最小安全事实；安全事件与调查冻结须有限范围、到期复核和审计。账号注销先立即停用并撤销凭据，默认 30 天内清理可删除在线个人资料；备份随 30 天窗口自然退出，恢复必须先重放删除／撤销事实再开放流量。依法需保留的记录隔离限权，不恢复账号。合作方退出立即停止处理并撤销接入，合同要求 30 天内删除或匿名化资料并回执。法域、法定留存或合同冲突由实际运营负责人核实，不能通过本文件宣称已合规。
+
+归属 Phase 7／19／23／25／26；待核实事实单独记录，不阻止按默认值实现。
+
+### Q9：容量、服务保障与责任
+
+首批仅受邀试点，默认最多 10 家合作方、50 个生产客户端、1 万个账号。首轮验收目标：授权码兑换／刷新合计稳定 50 请求/秒、资源内省稳定 200 请求/秒，连续 30 分钟；用实际 HTTPS、数据库、撤销和正常错误场景测量，正常负载成功请求 p95 不高于 500ms，非业务预期服务错误率低于 0.1%。这些是待验证的工程预算，不能当作当前能力或外部承诺；限制值可按实测收紧。
+
+内部可用性目标 99.9%／月；在完成演练前不签署对外 SLA。灾难恢复目标 RPO≤15 分钟、RTO≤4 小时，须配套受保护全量备份与持续 WAL 归档，并验证数据库、密钥、撤销事实恢复。未达到目标则禁止承诺并在 Phase 25 记录缺口。
+
+告警覆盖登录／兑换／内省错误与延迟、数据库／连接池、outbox 堆积、密钥到期、备份失败。Phase 22 制定实际阈值、容量和轮值表，试点期间必须有明确值班及升级联系人；角色先定义为运维主责、安全升级、产品对接，真实姓名／账号与联系渠道在发布前绑定，不虚构人员。
+
+### Q10：部署与切换
+
+默认采用隔离的新环境、新数据库、新密钥及独立非生产 issuer 完成验证；不默认清空任何现有数据库。生产只保留一个准确配置的 issuer，生产域名、主机、数据库、证书、回调和受保护秘密引用须形成清单后核实。秘密不写入本文件或台账。
+
+本轮授权足以采纳上述政策与更新方案，不包含未知生产目标的数据删除或正式切换。Phase 25 形成具体目标、影响、备份、回退及操作清单，Phase 26 在用户核对具体清单并授权后执行。现有本机域名与旧清库许可不自动当成生产参数或新授权。
+
+### 决策状态与执行边界
+
+Q1／Q2／Q4／Q5／Q6／Q7 的政策决策已完成；Q3／Q8／Q9／Q10 的实施默认值也已采纳，但其真实责任人、法域／合同、容量证据及环境／操作授权仍未核实。这些是明确的发布门禁，无需重新询问已决定的产品偏好。
+
+本次完成开放问题决策与文档同步，不执行任务台账 Phase 1–26。后续执行阶段遵循本文件，只有调整采纳决策或补齐真实环境事实时才更新问题状态与变更日志。
+
+## Unified OAuth/OIDC Implementation Contract
+
+> 历史设计材料，包含已调整或移除的管理能力；现行行为以源码、当前协议和本次验证为准。
+
+Status: Phase 1 contract baseline, 2026-10-27. This freezes the target behavior from the architecture and adopted policy documents; it does not claim implementation or production approval.
+
+Inputs: [architecture](unified-oauth-oidc-sso-architecture.md), [policy decisions](#统一认证开放问题决策), eight repository READMEs and current source at the commits recorded in [the callsite inventory](#unified-oauthoidc-callsite-inventory).
+
+### 1. Authority and boundaries
+
+- `saas-identity` is the only authority for account authentication, SSO, application/client authentication projection, OAuth/OIDC issuance, user consent, subject mapping, credentials, signing keys, token state, introspection and revocation.
+- `saas-plateform` owns partner and application business records, staff/customer memberships, tenant/organization context, resource policy and management authorization. It sends versioned, authenticated commands to identity; it does not read or write identity-owned tables or issue public OAuth/OIDC credentials.
+- Each resource API enforces its registered audience and scopes, then checks the current business membership/context against platform authority. Identity does not infer roles or query the full membership set.
+- Platform and customer portal remain separate relying parties (BFFs), with distinct callbacks, cookies, sessions, refresh storage and staff/customer policy.
+- Notification remains a context-bound transport, not a login or token issuer. The micro-app SDK transports a host-issued business context and does not authenticate users.
+- No service-unavailable fallback may restore platform OAuth issuance. Private proof tokens/capabilities are purpose-bound and are not a second public authorization server.
+
+### 2. Identity and authorization dimensions
+
+Application ownership (`FIRST_PARTY` / `THIRD_PARTY`), partner, environment, client type, runtime, subject mode, context mode, grant types, resource permissions and consent group are separate fields. None implies another permission.
+
+| Dimension | Contract | Rejected inference |
+|---|---|---|
+| `subject_mode` | `USER` or `MACHINE`; one mode per client | A machine token is not a user or employee token |
+| `context_mode` | `ACCOUNT_ONLY` or `PLATFORM_CONTEXT`; machine clients have no user context | Account-only login does not require a platform member |
+| client type | `CONFIDENTIAL` or `PUBLIC`; auth method is explicit | Public clients never receive a shared secret |
+| environment | Explicit test/production boundary on every client and credential | Test callbacks, grants, consent or credentials do not cross to production |
+| member type | `EMPLOYEE` / `CUSTOMER`, only when platform context is requested | A customer does not inherit employee permissions |
+| ownership | `FIRST_PARTY` / `THIRD_PARTY` | First-party is not preapproval; partner is not a tenant |
+| audience/scope | Fixed registered resource plus approved scope set | Client input cannot choose an arbitrary URL or resource |
+
+Third-party default is USER + ACCOUNT_ONLY + `openid profile`. Email, phone, business scopes, offline access and cross-application account linking remain denied unless separately approved by the policy gate. No dynamic registration, password/implicit grant, device flow, SAML/SCIM, external IdP, or `private_key_jwt` is advertised until implemented and accepted.
+
+### 3. Target records and version rules
+
+The following are logical records; Phase 2 fixes canonical SQL names, owner/runtime roles, constraints and initialization procedures. Identity-owned tables have UUIDv7 IDs and monotonically increasing `version` / policy generation where mutable. Secret material is never returned by read/list APIs.
+
+| Record | Required binding / invariant |
+|---|---|
+| `auth_applications` | Platform application ID, ownership, partner projection, review status, approved purpose/scopes and projection version |
+| `auth_clients` | One application + environment + subject mode; explicit runtime/client/context mode, grant/auth methods, exact callbacks, status, policy version |
+| `auth_client_credentials` | Client, version, secret digest/public key, validity/revocation; secret is one-time response only |
+| `auth_resources`, `auth_scopes`, `auth_client_permissions` | Fixed audience and scope ownership; client grant is a subset of reviewed application permission |
+| `auth_consent_groups` | Explicit same application/environment/owner/purpose/USER context group and enumerated client membership; adding a member advances the group version and forces each existing account consent to be confirmed again |
+| `auth_consents`, `auth_consent_scopes` | Account + group + acknowledged group version + resource-qualified scope set + generation + state + timestamps; new grant generation after revoke |
+| `auth_subject_links` | Internal account + approved sector + stable opaque sub; uniqueness prevents reuse; no UUID disclosure |
+| authorization requests/codes, grants, access/refresh tokens | Immutable client, original user/session/context and policy/consent generations, scopes/audiences, expiry and revocation source |
+| operation receipts and audit/outbox | Actor/service, operation ID, canonical request digest, outcome/version; no secrets or bearer material |
+
+Every state-changing management request carries `expectedVersion` (or `If-Match`) and an operation ID. A stale version returns `version_conflict` without mutation. A client's application, environment, subject mode, owner and consent meaning are immutable after creation; change those by registering a new client and retiring the old one.
+
+### 4. Command and DTO contracts
+
+#### 4.1 Application projection
+
+Platform sends only the minimum reviewed projection. Example (illustrative IDs, no credentials):
+
+```json
+{
+  "operationId": "019a0000-0000-7000-8000-000000000001",
+  "applicationId": "019a0000-0000-7000-8000-000000000002",
+  "expectedVersion": 3,
+  "projection": {
+    "ownership": "THIRD_PARTY",
+    "partnerId": "019a0000-0000-7000-8000-000000000003",
+    "status": "APPROVED",
+    "displayName": "Example CRM",
+    "purpose": "Customer sign-in",
+    "approvedScopes": ["openid", "profile"]
+  }
+}
+```
+
+Projection status is `DRAFT`, `PENDING_REVIEW`, `APPROVED`, `SUSPENDED`, or `RETIRED`. `APPROVED` is necessary, not sufficient: each client, callback, resource/scope and environment remains independently constrained. A timeout never means a projection succeeded; caller queries the same operation receipt.
+
+#### 4.2 Client management shape
+
+Create/update commands use typed fields, not a free-form `client_type` shortcut.
+The platform API accepts the client fields at the top level; the operation ID and
+digest are forwarded in the private service headers, not as client-controlled JSON:
+
+```json
+{
+  "expectedVersion": null,
+  "applicationId": "019a0000-0000-7000-8000-000000000002",
+  "environment": "TEST",
+  "displayName": "Example CRM Web",
+  "clientType": "CONFIDENTIAL",
+  "runtimeKind": "WEB_BFF",
+  "subjectMode": "USER",
+  "contextMode": "ACCOUNT_ONLY",
+  "allowedMemberTypes": [],
+  "grantTypes": ["authorization_code", "refresh_token"],
+  "tokenEndpointAuthMethod": "client_secret_basic",
+  "redirectUris": ["https://client.example.test/callback"],
+  "postLogoutRedirectUris": [],
+  "status": "DISABLED",
+  "permissions": [{"resourceKey": "userinfo", "scopes": ["openid", "profile"]}],
+  "consentGroupId": null
+}
+```
+
+The service validates cross-field combinations, exact HTTPS callback/logout URL registration, approved application status, scope/resource subset, environment and group membership. The API normalizes environment names to lowercase before storage. MACHINE permits only approved machine grants and no member/context fields. PUBLIC permits no secret-based auth or client_credentials. `refresh_token` policy differs between online PLATFORM_CONTEXT and approved offline ACCOUNT_ONLY; a grant request cannot widen client policy.
+
+#### 4.3 Operation ID / receipt
+
+Mutating private commands carry one canonical UUIDv7 `operationId`, authenticated service identity, typed method/path, canonical JSON digest and optional expected version. Receipt key is operation ID scoped to the authenticated service. Same ID + same digest returns the original receipt/result; same ID + different digest returns `operation_conflict`. On timeout or connection loss, query `GET /internal/identity/operations/{operationId}` with the same service identity. `PENDING` remains pending; do not create a replacement ID or infer success from transport status. Secret creation response is reproducible only for the same authorized service, operation ID and digest, and is never included in ordinary receipt/listing.
+
+Receipt states: `APPLIED`, `REJECTED`, `PENDING`, `NOT_FOUND`. An operation not found may be resubmitted only with the identical operation ID and digest. Receipt retention must exceed the longest recovery/retry window and remain consistent with Q8; Phase 1 sets no unsupported legal retention assertion.
+
+### 5. Public protocol contract
+
+One explicit HTTPS issuer. Public discovery advertises only live, implemented features. Target endpoints are `/.well-known/openid-configuration`, `/oauth/authorize`, `/oauth/token`, `/oauth/userinfo`, `/oauth/jwks`, authenticated `/oauth/introspect`, `/oauth/revoke`, and a declared logout endpoint. Context interaction and account consent management are authenticated, CSRF-protected endpoints; private platform management/proof endpoints are never routed through the public gateway.
+
+Authorization request requires registered `client_id`, exact registered `redirect_uri`, `response_type=code`, S256 PKCE (`code_challenge_method=S256`), opaque state, nonce for OIDC, approved scopes, correct issuer and supported prompt/max_age semantics. Code is single use, digest-stored, client/callback/verifier-bound, and expires after 60 seconds. The client/BFF verifies state, issuer and nonce. `prompt=consent` forces explicit confirmation; default login reuses a sufficient active consent.
+
+Token grants:
+
+- `authorization_code`: one-time code + matching verifier + exact client/callback + client authentication when confidential; returns signed ID Token only for USER/OIDC, opaque resource-bound access token, and policy-allowed refresh.
+- `refresh_token`: atomically consumes and rotates one refresh token; grant/client/user/consent/source versions and original absolute expiry must remain valid. Reuse of a consumed token revokes its family and the family's access tokens. It never adds scope/audience or renews the absolute deadline; an optional `scope` can only narrow the access token.
+- Refresh lifetime follows its source. An online family expires no later than its original SSO/business source and uses a 30-minute idle limit. Only an ACCOUNT_ONLY grant that explicitly includes the registered, client-approved and user-consented `offline_access` scope may use the 7-day absolute / 24-hour idle limits. Natural browser-session expiry alone does not invalidate that offline grant; source-session revocation, account-generation changes, consent revocation and application/client policy changes do.
+- `client_credentials`: confidential MACHINE only; approved fixed audiences/scopes; short access token, no ID Token, no user identity and no refresh token. The grant records the exact source `credential_version`; token verification rechecks that version's live revocation/expiry state and the client/application policy versions.
+
+ID Token is for the client only. Access Token is opaque, digest-stored, audience- and scope-bound, online-introspected by an authenticated resource client. UserInfo returns only approved consented profile and exactly the same opaque `sub` as ID Token. `sub` is stable within an approved application/environment sector and is never an internal UUID. Scope/audience failures are deny-by-default.
+
+Resource scopes resolve only through the exact active client permission rows and the application's approved-scope ceiling; scope names alone never grant a resource. `openid` is bound to the `userinfo` resource. Introspection uses a confidential MACHINE resource client authenticated with `client_secret_basic`; its current resource permissions bound the `aud` and `scope` returned. An optional `resource` parameter narrows that response. User-token introspection returns the pairwise `sub`; MACHINE introspection returns `subject_mode=MACHINE` without `sub` or `auth_time`. UserInfo rejects MACHINE tokens. Malformed, expired, revoked, wrong-audience, or unverifiable-source tokens are inactive; a client authentication failure is rejected, and a database/source failure fails closed.
+
+The Phase 9 revoke endpoint initially accepted only confidential-client authentication and revoked an owned access token. Phase 10 extends `/oauth/revoke` to an owned refresh token: it revokes the whole refresh family and all access tokens attached to its grant. Unknown or foreign tokens receive the same successful response; clients cannot use the endpoint to discover another client's token. Revocation still works after the account/session source has become invalid because it only removes authority; online introspection remains responsible for revalidating that source.
+
+#### 5.1 Error surface
+
+OAuth token/authorization endpoints use standard errors where defined: `invalid_request`, `invalid_client`, `unauthorized_client`, `unsupported_grant_type`, `invalid_grant`, `invalid_scope`, `access_denied`, `interaction_required`, `login_required`, `consent_required`, `server_error`, `temporarily_unavailable`. Never put secret, token, code, verifier, user UUID or internal SQL detail in an error.
+
+Authenticated management APIs use stable machine codes: `version_conflict` (409), `operation_conflict` (409), `operation_pending` (202), `not_found` (404), `forbidden` (403), `step_up_required` (403), `invalid_projection` (422), `scope_not_approved` (422), `environment_mismatch` (422), `temporarily_unavailable` (503). HTTP status and code are both part of the contract.
+
+### 6. Consent, grant and revocation state machines
+
+Consent states: `UNGRANTED → ACTIVE → REVOKED → DISPLAY_DELETED`. Re-consent after revocation uses the already advanced generation; it never reactivates old grants. Consent key is account + explicit consent group; group membership is explicit, same application/environment/owner/purpose/context, and USER clients only. The consent records the group version last confirmed by the user. Adding or registering another member advances that version; existing consents remain insufficient until the user confirms the new group membership. Scopes are a resource-qualified set. Scope/resource/data-purpose expansion requires new user confirmation. Deleting a revoked UI row records `display_deleted_at`, removes its displayed scope rows, and retains the minimum consent generation/version fact needed to stop old credentials and reject stale delete requests.
+
+Refresh-family states: `ACTIVE → ROTATED → REVOKED` or `EXPIRED`. Each successful rotation consumes one token and creates one successor in the same family with the original absolute expiry. Concurrent use serializes in the database. Reuse revokes the whole family. Access-token and grant validation checks original consent, client/application status and policy generations, subject/account status and business-source validity.
+
+Revocation is local and transactional: lock/validate the original grant/source; advance consent/account/client generation as appropriate; revoke affected grant/families/tokens/codes; invalidate pending interactions; insert audit and logout outbox records in the same transaction; commit before bounded delivery. Current-app logout affects only its local session/associated grant policy and retains consent. Global SSO logout, account disable and consent revoke have distinct scope. Back-channel delivery is not the revocation authority and remote failure cannot undo local revocation.
+
+#### 6.1 Lock order
+
+All grant issuance, code redemption, refresh, consent revoke/delete and client/application disable paths use one database lock order: account/security generation → application projection → client/policy row → consent group → account consent → authorization transaction/code → grant → refresh family/token rows (stable UUID order) → audit/outbox. A transaction locks only applicable rows in that order and rechecks session/source, policy and expiry after acquiring locks and immediately before commit. Cross-service platform selection is not held inside a database transaction: persist a short-lived bound interaction, obtain platform's one-time result, then revalidate interaction/client/account versions and consume that result once. Any ordering exception requires a documented deadlock analysis and concurrency regression before implementation.
+
+### 7. Subject, context and account policy
+
+- Pairwise opaque sub is persisted per approved application/environment sector. Same app's explicitly grouped clients may share a sector; cross-app/partner linking is out of scope. Names, email and phone do not merge users. Retired identifiers are never reassigned.
+- ACCOUNT_ONLY login never queries or requires platform membership. PLATFORM_CONTEXT requests are explicitly employee/customer constrained and revalidated by platform at selection and use time. One actual eligible identity may continue through the same protected server-side confirmation; search filtering to one result is not automatic authorization.
+- BFF internal proofs may carry internal UUID and business context only to the intended private platform/resource service, authenticated and audience/use bound. Public sub remains opaque.
+- Invitation-only accounts; no public self-registration. Recovery requires trusted verification, revokes old sessions/refresh/recovery credentials, and records an audit. MFA assurance claims are not emitted before implementation.
+
+### 8. Permission and step-up rules
+
+Separate permissions: view, register/edit, review/approve, manage application scopes/resources, create/rotate/revoke credentials, disable client/application, manage signing keys, view security/audit, and operate user consent. A requester cannot approve their own application. A partner admin sees only expressly assigned applications and cannot gain tenant/platform administration from partner ownership. Production-admin TOTP is mandatory; credential creation/rotation, scope expansion, production approval/enablement, MFA recovery and global security changes require second authentication within five minutes. Server-side authorization is mandatory even when UI controls are hidden.
+
+Resource servers require: approved application ∩ active client permission ∩ active user consent when USER grant applies ∩ correct audience ∩ token scope ∩ current subject/client/policy generations ∩ current business membership and data range. Authentication-center/database failure is `503`/deny; it is never converted into cached allow or account-data purge.
+
+### 9. Adopted default limits and retained policy gates
+
+| Item | Default | Gate |
+|---|---|---|
+| code / interaction | 60 seconds / up to 5 minutes | Reject replay and enforce original-source expiry |
+| ID / opaque access token | 5 minutes / 5 minutes | ID Token never accepted by APIs; access is online introspected |
+| SSO / online BFF session | 30 minute idle, 12 hour absolute | Refresh cannot exceed earliest original SSO/context source expiry |
+| offline ACCOUNT_ONLY family | 7 day absolute, 24 hour idle | Explicit approved `offline_access`; no business API delegation |
+| machine access | 5 minutes, no refresh | Reissue using machine credential |
+| secret overlap | at most 24 hours | Regular rotation target at most 90 days; incident revoke immediately |
+| security/admin audit | 180 days default | Q8 real jurisdiction/contract verification before production |
+| ordinary access logs / backup rotation | 30 days defaults | Q8 is a product default, not a legal conclusion |
+| capacity/trial | 10 partners, 50 clients, 10,000 accounts; target 50 code/refresh rps and 200 introspection rps for 30 minutes | Q9 measured evidence and named operations owners required before commitment |
+| recovery | RPO 15 minutes / RTO 4 hours targets | Q9 protected backup/WAL and actual drill required |
+| production launch | single issuer, verified environment | Q3/Q8/Q9/Q10 facts, Phase 25 candidate and task-specific Phase 26 target/operation authorization required |
+
+Q3 reviewer/publisher accounts, Q8 jurisdiction/contracts and retention basis, Q9 capacity/drill/on-call identity, and Q10 real production target/secrets/backup/rollback remain deployment gates. Their adopted defaults may guide implementation but are not evidence that those conditions exist.
+
+### 10. Version and rollout rules
+
+The goal is canonical fresh-install `0001`; no old UUID migration, checksum takeover, dual write/read, automatic DDL or runtime fallback. Intermediate schemas used during phases must be on the Phase 24 retirement list. Issuer and endpoint changes must update both BFFs, discovery, gateway and third-party configuration. SDK 3.0.0 and its contract versions remain fixed unless an explicit consumer-verified version change is approved. Each implementation phase must record exact repository HEADs, dirty files, commands, verification level, risks and cleanup in its phase report.
+
+### Unified OAuth/OIDC Callsite Inventory
+
+> 历史快照：以下内容记录 2026-10-27 的旧实现与阶段计划，不能作为当前源码、可执行流程或验收结论。
+
+Phase 1 source inventory, read on 2026-10-27. Paths and behavior below describe the current worktree; this is not an implementation or passing-test report. HEADs and complete porcelain worktree status were rechecked after the first formatted summary hid multiline status entries.
+
+#### Repository baseline
+
+| Repository | HEAD | Worktree | Auth-related responsibility |
+|---|---|---|---|
+| `saas-identity` | `7025a0a39cff5577bc3aabf239aaae8df529714e` | pre-existing modified `README.md`; Phase 2 modifies readiness in `src/readiness.rs` | Account SSO, OIDC RP registry/protocol, grants, keys, private identity operations |
+| `saas-plateform` | `34105757b040165daa5477bf6afff9637f617466` | pre-existing modified `backend/docs/README.md`; pre-existing untracked architecture, policy and task-ledger inputs; Phase 1/2 outputs are new untracked files; Phase 2 modifies migration, ACL scripts and PostgreSQL tests | Business OAuth registry/issuer, OIDC admin proxy, management UI, platform BFF/context |
+| `saas-customer-portal` | `648e71e082929605c67e4e9f7e19fc9ecdbd89d4` | clean | Independent customer OIDC BFF and business-context consumer |
+| `saas-stores` | `01ea4eb30801e89429b4a4f1469cc0792f17b1f9` | clean | Resource API token introspection + platform context/permission checks |
+| `saas-work-orders` | `f0c87d7aea301dddb38ac4a3435431660b8b7632` | clean | Resource API token introspection + platform context/permission checks |
+| `saas-notification` | `6a16d74be2e079892d2528f68058c9556ffc3b37` | clean | Revalidates platform sessions/context for notification sockets |
+| `saas-micro-app-sdk` | `155f5cc04f98509f5eee3e092f716d4d8f5013d8` | clean | Consumes host platform context; no authentication or token issuer |
+| `saas-examples` | `f22ee4f0fe601b94a0f38783d3a76ef113ee47b0` | clean | OAuth playground flow consumer and independent demo APIs |
+
+Workspace Rust baseline is 1.97.0 and Node/npm baseline 24.22.1/11.16.0. Each repository has its own Git history; there is no top-level Cargo workspace.
+
+#### Current registration and issuance authority split
+
+| Capability / source | Current implementation | Target replacement / responsible phase |
+|---|---|---|
+| Identity-side login RP records | `saas-identity/src/oidc/clients.rs` reads/writes `oidc_clients`; shared physical schema is in `saas-plateform/backend/migrations/0001_init.sql` (`oidc_clients`, `oidc_consents`) | Identity canonical `auth_clients` and related model: Phases 2, 4, 6–10; remove old path in 24 |
+| Identity OIDC protocol | `saas-identity/src/oidc/protocol.rs`, `src/oidc/mod.rs`, `src/oidc/store.rs`, `src/oidc/tokens.rs`, `src/oidc/context.rs`; public paths currently `/oidc/*` | One `/oauth/*` issuer/route set in identity: Phases 8–12, 20–23; route retirement in 24 |
+| Identity user application approvals | `saas-identity/src/oidc/consents.rs`, `src/sso/routes/applications.rs`; per-client `oidc_consents` / grants and revoke/delete routes | Explicit consent groups, resource/scope generations, cross-client revoke/delete: Phases 6–10, 20 |
+| Identity private admin/operations | `saas-identity/src/admin_operations.rs`, `src/oidc/clients.rs`, `src/internal.rs`; current `/internal/identity/oidc/*`, operation receipts and service auth | Projection plus unified management command/receipt protocol: Phases 3–4; old command retirement in 24 |
+| Business client registry and OAuth | `saas-plateform/backend/src/routes/oauth_admin.rs` serves `/api/oauth/clients`; `src/routes/oauth2.rs` serves `/oauth/authorize`, token, userinfo, introspection, revoke, device and discovery; SQL reads/writes `oauth_clients` | One management facade in platform calling identity and identity-only public issuer: Phases 4, 8–11, 13, 15; remove platform issuance in 24 |
+| Identity client admin proxy | `saas-plateform/backend/src/oidc/remote_admin.rs` serves `/api/oidc/clients`, keys and operations and calls identity private API | Merge into one management API and client page: Phases 3–5, 19; keep only explicit platform command boundary |
+| Admin user interface | `saas-plateform/frontend/src/pages/system/oauth/ClientsPage.tsx`, `src/api/oauth.ts`; separate OAuth/OIDC API/list paths | One typed client list/form, stable filtering/paging and permissions: Phases 5, 19 |
+| Shared schema / ACL | `saas-plateform/backend/migrations/0001_init.sql`; deployment role scripts in `backend/ops/identity-deployment/`; readiness/bootstrap in platform and identity | Canonical clean baseline, owner/runtime ACL, readiness and PostgreSQL proof: Phase 2; remove transitional entities Phase 24 |
+
+#### Current relying parties and resource consumers
+
+| Consumer | Source locator / current call | Replacement responsibility |
+|---|---|---|
+| Identity login page | `saas-identity/static/identity/identity.js` requests `/oidc/interaction/*` | Unified authorize/consent/context UX: Phase 8/12; static page follows route contract |
+| Platform employee BFF | `saas-plateform/backend/src/bff/routes.rs`, `bff/protocol.rs`, `bff/transport.rs`, `bff/store.rs`; current issuer discovery/authorize/token/refresh/introspection and context selection | Preserve employee-only BFF session, opaque `sub` plus private internal proof, new issuer/route: Phases 13, 15, 18, 20 |
+| Customer portal BFF | `saas-customer-portal/backend/src/routes.rs`, `protocol.rs`, `transport.rs`, `resource.rs`, `store.rs`; hardcoded `/oidc/*` discovery contract, ID Token/UserInfo/refresh/introspection/revoke/context proof | New issuer and opaque-sub/internal-proof adapter; retain customer DB/session boundary: Phases 14, 15, 18, 20 |
+| Stores API | `saas-stores/backend/src/authorization/client.rs` calls `/oauth/introspect` and platform context/resource checks; `src/http.rs` mounts stores routes | Enforce new audience/scope and current business source; no DB sharing: Phases 15–16, 18 |
+| Work orders API | `saas-work-orders/backend/src/authorization/client.rs` calls `/oauth/introspect` and platform context/resource checks; `src/http.rs` mounts ticket APIs | Enforce new audience/scope and current business source; no DB sharing: Phases 15, 17–18 |
+| Notification service | `saas-notification/src/platform.rs` calls `/api/internal/notifications/context-proof`; `src/server.rs` binds/revalidates browser session and member identity generation | Continue session/context source invalidation, disconnect/re-subscribe on identity switch: Phase 18; never use SSO alone for staff delivery |
+| Host + micro-app SDK | `saas-plateform/frontend/src/components/micro/MicroAppContainer.tsx` remounts by `contextEpoch`; `saas-micro-app-sdk/src/context-client.mjs`, `context-updates.mjs`, `notification-publisher.mjs` consume host context | Freeze old requests, remount, drop stale response and notification subscription on context change: Phase 18 |
+| OAuth playground | `saas-examples/oauth-playground/backend/src/upstream.rs`, `src/http.rs`; uses configured platform origin/client and authorization-code, device, machine, refresh, introspection/revoke sample flows; `README.md` documents proxy/callback | Replace with independent third-party standard OIDC example, no platform DB/internal proof: Phase 21 |
+
+#### Phase responsibility map
+
+| Replacement concern | Phase(s) |
+|---|---|
+| DTO/permissions/scope/error/lock/idempotency/call map | 1 |
+| Canonical empty schema and role boundary | 2 |
+| Application/partner projection and operation receipts | 3 |
+| Unified CRUD, paging, versions and credentials | 4 |
+| Single management UI | 5 |
+| Pairwise subject/profile projection | 6 |
+| Consent groups and revoke/delete | 7 |
+| Unified USER authorization code/OIDC issuer | 8 |
+| Audience/scope access tokens, introspection and revoke | 9 |
+| Refresh family lifecycle | 10 |
+| MACHINE credentials | 11 |
+| Account-only/platform context interactions | 12 |
+| Platform BFF | 13 |
+| Customer portal BFF | 14 |
+| Fixed resources and internal derived capabilities | 15 |
+| Stores API | 16 |
+| Work-orders API | 17 |
+| Host/SDK/notification context change | 18 |
+| Partner review/production enrollment | 19 |
+| Logout outbox/back-channel | 20 |
+| Independent external example | 21 |
+| Runtime metrics/bounds/capacity | 22 |
+| Key lifecycle/backup recovery | 23 |
+| Old table/route/config retirement | 24 |
+| Candidate full fresh install and matrix | 25 |
+| Authorized production switch only | 26 |
+
+#### Open release facts and gates
+
+| Question | Implementable default | Evidence/owner still required | Gate |
+|---|---|---|---|
+| Q3 review | Invitation + manual review, applicant cannot self-approve, controlled production enable | Bind real reviewer/publisher accounts and response process (product/operations/security) | No production enable in 19/26 until bound |
+| Q8 privacy/retention | Adopted 180-day security audit, 30-day ordinary logs/backups, deletion defaults | Operating jurisdiction, contract and applicable legal basis (operations/compliance) | Must verify before production in 26 |
+| Q9 capacity/recovery | Adopted trial/capacity/RPO/RTO targets | Real measured load, backup/WAL drill, on-call names/contact (operations/security) | Must measure/report in 22/23/25 and bind before 26 |
+| Q10 deployment | New isolated environment/database/key by default | Exact host/issuer/DB/certificate/callback/backup/rollback target and task-specific authorization (environment owner/user) | Phase 26 remains blocked until exact target and authorization |
+
+Q1/Q2/Q4/Q5/Q6/Q7 decisions are closed in the linked policy document; no preference needs to be re-asked. The current source differences and historical reports are not acceptance evidence for later phases.

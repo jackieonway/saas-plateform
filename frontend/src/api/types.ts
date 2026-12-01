@@ -1,5 +1,5 @@
 /**
- * SaaS Platform API 强类型定义；接口入口与边界见 backend/docs/architecture.md#api-catalog。
+ * SaaS Platform API 强类型定义。
  */
 
 import type { OrganizationType, TenantType } from "@/lib/entity-types"

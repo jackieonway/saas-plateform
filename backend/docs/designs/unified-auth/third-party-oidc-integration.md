@@ -1,6 +1,6 @@
 # 独立第三方 OIDC 接入指南
 
-本文对应统一台账 Phase 21。[可运行独立示例](../../../../../saas-examples/oidc-rp/README.md)使用通用 `openid-client 6.8.8`，不需要平台 SDK、内部 Rust 实现、平台成员或身份数据库。运营方先按[合作方审核合同](phase-19-partner-onboarding.md)完成当前环境申请、独立审核和准确登记，再将公开客户端配置与自身秘密经受保护部署通道交给接入方。
+本文介绍第三方 OIDC 接入的协议和部署边界。[独立示例](../../../../../saas-examples/oidc-rp/README.md)不需要平台 SDK、平台成员或身份数据库。身份服务仍提供受保护的审核同步接口，但当前平台合作方审核管理服务位于测试编译范围，前端也没有完整审核与邀请入口；不得据此认为可通过平台页面完成正式接入。审核事实、环境登记与实际开放须由运营方按当前可用能力和授权另行完成。
 
 ## 取得配置与最小资格
 
@@ -14,9 +14,9 @@
 | back-channel | 运营方核实域名／目标后登记的 `https://rp.example.com/auth/backchannel-logout`，与当前审核 manifest、client 和 target 版本一致 |
 | trust | 公共 CA 或部署提供的 CA 文件，保留 hostname 和证书链校验；不关闭 TLS 验证 |
 
-ACCOUNT_ONLY 登录不要求门店、平台员工、客户成员或组织选择。账号由受控创建／邀请取得，没有公开自助注册。邀请投递和单次领取遵循[Phase 20 合同](phase-20-logout-delivery-contract.md)，第三方不能通过创建业务成员来代替账号来源核验。
+ACCOUNT_ONLY 登录不要求门店、平台员工、客户成员或组织选择。账号由受控创建／邀请取得，没有公开自助注册。邀请和投递的身份服务接口见[内部接口说明](../../../../../saas-identity/docs/internal-api.md#manual-partner-admission-and-controlled-invitations)，第三方不能通过创建业务成员来代替账号来源核验。
 
-当前审核实现不允许 THIRD_PARTY 申请离线或 MACHINE。独立示例的离线配置与机器 CLI 是显式资格下的协议用法；环境变量不能扩大审核上限。Phase 21 正向离线／机器实测使用另外登记的获批 FIRST_PARTY fixture，报告与默认第三方证据分开说明。
+身份服务当前审核清单仅允许 `openid` 和 `profile`；第三方离线或 MACHINE 接入不在该审核范围。独立示例的离线配置与机器 CLI 是显式资格下的协议用法；环境变量不能扩大审核上限。Phase 21 正向离线／机器实测使用另外登记的获批 FIRST_PARTY fixture，报告与默认第三方证据分开说明。
 
 ## 标准登录与身份绑定
 
@@ -62,4 +62,4 @@ Access Token 是 opaque。资源端在线内省时以自身独立资源客户端
 
 示例按单进程、单副本有界内存运行，重启会失去本地会话及待确认操作。多副本、跨重启恢复和持久业务账号关联需要生产接入方选择原子共享存储并单独验收，不能把这个演练实现当作这些能力的证据。运行日志不输出请求 URL 查询、Cookie、code、verifier、token、秘密文件内容或完整上游正文。
 
-当前阶段的具体输入版本、标准库测试、实际 HTTPS 矩阵、owner fixture 时间边界与清理见 [Phase 21 验证报告](validation/phase-21.md)。通用客户端互操作通过不等于身份服务已获得 OpenID 官方认证；真实运营责任、正式域名、发布授权和外部开放仍受后续发布阶段门禁约束。
+原 Phase 21 验证报告缺失，不能据此确认当前版本互操作通过或已获得 OpenID 官方认证；真实运营责任、正式域名、发布授权和外部开放仍受后续发布阶段门禁约束。

@@ -33,7 +33,7 @@
 
 当前基线包含按组织归属的 `positions` 岗位目录，岗位名称和编码在组织内唯一。员工岗位由目录选择，初始化超管和组织联系人管理员的默认岗位同时登记目录；普通客户不具有员工部门或岗位。旧结构库缺少该表时须按本流程建立当前新库，不能通过改写 `_sqlx_migrations` 接管。
 
-当前 `0001` 包含[成员关系存储](member-relation-storage.md)与规范功能目录。运行授权统一使用当前成员角色与有效岗位任职。旧账号关联及直接数据授权接口已移除。ENABLED租户及唯一实际根须同事务创建，根不可单独删除或改挂。管理入口默认关闭，显式开启要求 `MEMBERSHIP_LIFECYCLE_ENABLED=true` 与 `MEMBERSHIP_RELATIONS_ENABLED=true`。
+当前 `0001` 包含[成员关系存储](member-relation-management.md#成员关系存储)与规范功能目录。运行授权使用当前成员角色、功能权限和组织边界；岗位任职是成员关系，不代表当前数据策略功能已实现。旧账号关联及直接数据授权接口已移除。ENABLED租户及唯一实际根须同事务创建，根不可单独删除或改挂。管理入口默认关闭，显式开启要求 `MEMBERSHIP_LIFECYCLE_ENABLED=true` 与 `MEMBERSHIP_RELATIONS_ENABLED=true`。
 
 平台会话必须具有真实 BFF/OIDC 绑定；schema 不预建旧控制台 OAuth 客户端，也不导入旧账号、会话、令牌、审计、工单或门店记录。平台租户、根组织、超管及基础菜单授权由显式初始化步骤创建，RP 和业务授权按实际部署另行登记。
 
@@ -70,7 +70,7 @@ unset BOOTSTRAP_ADMIN_PASSWORD
 
 先通过[受限运行角色交接](../ops/identity-deployment/README.md)和verify/readiness，再以平台runtime连接运行API；runtime不得执行DDL、读取users.password_hash或身份私有表。真实SSO issuer、RP、TLS、服务凭据必须由具体部署登记，测试fixture不替代它们。
 
-正式发布前按[候选核验与回退](permission-release.md)核对源码、0001 SHA384、初始化文件和候选SHA256，获取具体环境授权后再操作。不支持原地旧库升级；不能改写checksum、删除迁移账本或把新个人条件降级为更大的旧scope。
+正式发布前按[候选核验与回退](permission-checks.md#平台权限候选核验正式发布与回退)核对源码、0001 SHA384、初始化文件和候选SHA256，获取具体环境授权后再操作。不支持原地旧库升级；不能改写checksum、删除迁移账本或把新个人条件降级为更大的旧scope。
 
 ### 查询接口权限增量
 

@@ -40,8 +40,37 @@ token 再认证通知。重复 jti 返回 `409 BACKCHANNEL_REPLAY`。
 先于本地会话写入，该旧 sid 也不能后来建立或恢复会话。迟到通知和注销回包只影响
 原来源；新的浏览器来源保持有效，旧请求不能清除新 Cookie 或将其报告为已退出。
 本地检查点不代表跨服务网络与独立数据库构成原子事务。目的核验、可靠投递和
-不支持通知时的短会话合同见[登出与投递合同](designs/unified-auth/phase-20-logout-delivery-contract.md)。
+不支持通知时的短会话与登出配置参见[身份服务说明](../../../saas-identity/README.md)；原登出投递合同缺失，完整故障语义需另行核实。
 
 ## 验证
 
 检查重定向只能到固定 issuer；state、nonce、PKCE、Cookie、CSRF、回调来源与版本均有效；选择成员、刷新、切换、跨标签页恢复及注销保留身份隔离。故障时不显示备用登录入口。机器客户端和 SSO 派生的微应用授权按自己的合同校验，不借用浏览器 Cookie。
+
+## SSO 登录保护
+
+账号密码仅提交给认证中心，平台不处理密码登录。认证中心使用受限的密码工作线程、队列、验证期限和登录来源限流；预算饱和与权威不可用均失败关闭。
+
+全局 SSO 会话使用 Secure/HttpOnly Cookie，预认证挑战与 CSRF 绑定。用户名、邮箱和电话等标识的候选核验不能把未验证账号放入成功结果，也不能用候选部分完成的状态签发凭据。
+
+OIDC 客户端使用精确 HTTPS redirect URI、用途与成员类型准入、code + S256、state、nonce 和独立 RS256 签名密钥。平台 BFF 验证发现文档与 issuer，服务端加密保存上游凭据；浏览器只得到最小状态和内存短期 Bearer。
+
+账号禁用、密码变化、全局踢出、成员/组织失效和客户端政策变化通过真实代际与原始来源证明拒绝旧请求。刷新未知结果不能重放旧上游 refresh；注销未知结果必须按既有请求恢复，不删除后来建立的新会话。
+
+认证日志、管理审计和指标不能记录密码、哈希、Cookie、Authorization、token、私钥、完整请求或数据库连接串。当前参数以身份服务和平台 `config` 模块为准；验证需覆盖预算、CSRF、会话代际和并发撤权。
+
+## 管理员设备与会话
+
+平台根组织通过“开放平台 → 设备与会话”（`/system/sessions`）查看平台登录设备和按用户汇总的会话。查询需要 `system:session`，吊销额外需要 `system:session:revoke`。租户和非平台根组织不能使用全局会话管理；个人中心的本人设备管理独立保留。
+
+| 接口 | 行为 |
+| --- | --- |
+| `GET /api/admin/sessions` | 分页查询平台设备，支持 `keyword`、`activeOnly`、`page`、`size` |
+| `GET /api/admin/session-users` | 按用户汇总平台会话，支持相同过滤和分页参数 |
+| `POST /api/admin/sessions/{id}/revoke` | 撤销指定平台设备及绑定的 BFF 会话和本地刷新能力，其他设备不受影响 |
+| `POST /api/admin/session-users/{id}/revoke-all` | 通过认证中心的 `REVOKE_ALL` 命令撤销账号全部认证会话与授权令牌，再按原账号代际收敛平台会话 |
+
+设备吊销与 `ADMIN_REVOKE_SESSION` 审计在同一事务内，重复操作不重复记录；审计失败会回滚设备、BFF 和刷新能力的撤销。全账号吊销沿用持久化账号命令和 `KICK_SESSIONS` 审计，未知结果保留原操作编号，通过原账号操作恢复接口查询／完成，不重新提交。页面按登录上下文保存待恢复操作，并在操作前再次检查上下文与权限。
+
+初始化语句 [`0001_platform.sql`](../initialization/0001_platform.sql) 包含地区管理、设备与会话及吊销按钮，并在同一事务内授予平台租户、总部组织和管理员角色。已有库再次运行 bootstrap 只核对已有初始化，不补写菜单；需要按明确的运维变更授权更新菜单，或在获准重置的专用库执行全新初始化。
+
+会话后端检查源码见 [sessions_tests.rs](../src/routes/sessions_tests.rs)，涉及数据库时须先核对测试要求与隔离资源；原 `tests/platform_bootstrap.rs` 已不存在。前端可在 `frontend` 目录执行 `node --test tests/session-management.mjs`，该文件也纳入 `npm test`。这些专项不代表真实登录或部署验收。

@@ -65,27 +65,3 @@ test('员工与客户页面使用独立权限码，包括路径大小写与尾�
   assert.equal(routePermission('/SYSTEM/CUSTOMERS/'), 'system:customer')
   assert.notEqual(routePermission('/system/users'), routePermission('/system/customers'))
 })
-
-const { evaluateRouteAccess } = await compile('../src/lib/route-policy.ts')
-const { navigationMenuTree } = await compile('../src/lib/navigation-menu-tree.ts')
-
-test('平台接口管理的路由和侧栏共用权限规则，缺少平台上下文、权限或菜单均拒绝', () => {
-  const menu = { id: 'interfaces', type: 'MENU', title: '接口管理', path: '/system/api-catalog', permission: 'system:interface', visible: true }
-  const tree = [{ id: 'settings', type: 'DIR', title: '平台配置', visible: true, children: [menu] }]
-  const input = {
-    profile: { applications: [{ id: 'system' }], platformContext: true },
-    permissions: { status: 'success', data: { permissions: ['system:interface'] } },
-    applicationMenus: [{ applicationId: 'system', status: 'success', data: tree }],
-  }
-  assert.equal(routePermission('/SYSTEM/API-CATALOG/'), 'system:interface')
-  assert.equal(evaluateRouteAccess({ ...input, pathname: menu.path }).status, 'allowed')
-  assert.equal(navigationMenuTree(tree, input)[0].children[0].id, menu.id)
-  for (const denied of [
-    { ...input, profile: { ...input.profile, platformContext: false } },
-    { ...input, permissions: { status: 'success', data: { permissions: [] } } },
-    { ...input, applicationMenus: [{ ...input.applicationMenus[0], data: [] }] },
-  ]) {
-    assert.equal(evaluateRouteAccess({ ...denied, pathname: menu.path }).status, 'denied')
-    assert.deepEqual(navigationMenuTree(tree, denied), [])
-  }
-})

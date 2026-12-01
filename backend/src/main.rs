@@ -21,7 +21,6 @@ mod error;
 mod extractors;
 mod grant_policy;
 mod identity_policy;
-mod interface_catalog;
 mod login_limits;
 mod membership_lifecycle;
 mod membership_relation_management;

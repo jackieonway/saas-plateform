@@ -2,26 +2,30 @@
 
 `workflows/ci.yml` 在 push、pull request 和手动触发时运行。工作流仅检出 `saas-plateform`，权限为 `contents: read`，checkout 不保留凭据。它检查单仓库可构建性，不拉取同工作区业务仓库，也不发布镜像或执行部署。
 
+> **源码静态核查（2026-12-01）**：现有 workflow 含失效路径，不能作为当前可完整重放或已通过的 CI。`contracts` 引用的 `backend/tests/nginx-render-policy.mjs` 不存在；`backend` 引用的 `native_operation_inventory` 示例和 `backend/tests` 目录不存在；`backend-integration` 的 `platform_bootstrap`、`contact_uniqueness` 独立测试目标缺失。修复工作流或补齐目标后，仍须实际运行并核对各筛选命中数。本次为文档与源码静态核查，未执行 GitHub Actions。
+
 ## 任务与门禁
 
-| Job | 实际执行内容 |
+| Job | 工作流配置内容与当前缺口 |
 | --- | --- |
-| `contracts` | 仓库交付结构、SDK 3 固定发行物/跨端 Rust DTO、后端 Nginx 渲染策略 |
+| `contracts` | 结构与 SDK 测试存在；Nginx 测试文件缺失，原命令无法完整执行 |
 | `frontend` | Node 24.22.1、npm 11.16.0、锁定安装、SDK/qiankun 校验、ESLint、TypeScript、Node 测试、Vite 构建及产物门禁 |
-| `backend` | Rust 1.97.0、格式检查、check、严格 Clippy、普通测试、独立 deployment-contract 测试 |
-| `backend-integration` | PostgreSQL 17 服务下明确列出的 ignored 数据库回归 |
+| `backend` | 配置 Rust 检查与测试；原生路由审计依赖的示例和测试目录缺失 |
+| `backend-integration` | 配置 PostgreSQL 17 与多组 ignored 回归；两个独立测试目标缺失，部分旧筛选的当前命中数待核实 |
 | `operations` | monitoring、recovery 两个独立 Rust 工具的锁定测试 |
 | `images` | 分别以 frontend、backend、backend/ops/monitoring 为上下文构建三份镜像 |
 
 `images` 传入 `SOURCE_REVISION=github.sha` 和本次 run/attempt 构建标识，但不会 push registry。任务没有定义 `needs` 依赖，会由 GitHub 并行调度；应以整个工作流全部必要任务的状态判断通过，不能只看镜像构建完成。
 
-### 本地重放：前端与契约
+### 本地检查：前端与现存契约
 
-在仓库根目录运行：
+在仓库根目录可运行现存的两项契约检查；这不是完整的 `contracts` job：
 
 ```powershell
-node --test .github/tests/repository-structure.mjs .github/tests/sdk-consumer-contract.mjs backend/tests/nginx-render-policy.mjs
+node --test .github/tests/repository-structure.mjs .github/tests/sdk-consumer-contract.mjs
 ```
+
+Nginx 测试文件当前不存在，须先补齐或调整 workflow 并验证覆盖，再声称完整门禁可运行。
 
 然后进入 `frontend`：
 
@@ -55,11 +59,13 @@ cargo test --locked --manifest-path crates/deployment-contract/Cargo.toml
 
 monitoring、recovery 分别进入 `backend/ops/monitoring`、`backend/ops/recovery` 执行 `cargo test --locked`。CI 安装 Rust 1.97.0；本地应按各 crate 的 toolchain 配置使用相同工具链。
 
-## PostgreSQL 回归
+## PostgreSQL 回归配置
 
-`backend-integration` 使用独立 runner、30 分钟任务期限和 `postgres:17` 服务。连接串由任务内 `TEST_DATABASE_URL` 明确提供，`pg_isready` 检查健康后执行测试；账号密码是该临时实例的测试值，不读取生产配置或仓库 secrets。
+工作流计划中的 `backend-integration` 使用独立 runner、30 分钟任务期限和 `postgres:17` 服务。连接串由任务内 `TEST_DATABASE_URL` 明确提供，`pg_isready` 检查健康后执行测试；账号密码是该临时实例的测试值，不读取生产配置或仓库 secrets。
 
-| 测试筛选 | 线程数 | 覆盖内容 |
+以下为 workflow 中的筛选与原标注，不是当前运行结果；`oauth_issuance_tests`、`data_grant_tests`、`data_grant_discovery_tests` 未找到同名源码模块，必须检查实际匹配数。
+
+| 测试筛选 | 线程数 | 配置中的覆盖说明 |
 | --- | --- | --- |
 | `oauth_issuance_tests::` | 2 | 签发、刷新、撤销与并发消费 |
 | `management_audit_tests::oauth_` | 1 | OAuth 管理、PKCE 迁移与审计回滚 |
@@ -76,7 +82,7 @@ monitoring、recovery 分别进入 `backend/ops/monitoring`、`backend/ops/recov
 | `platform_session_refresh_tests::` | 2 | 会话刷新和成员变更 |
 | `routes::application_setup::tests::` | 2 | 微应用就绪、授权、审计与锁顺序 |
 
-在专用可丢弃的 PostgreSQL 实例上设置 `TEST_DATABASE_URL`，于 `backend` 执行对应命令。例如：
+例如，以下两个筛选在源码中有对应模块；只有在核对测试源码、隔离资源与清理后才能执行，且应确认实际测试数：
 
 ```powershell
 cargo test --locked --bin saas-platform-backend release_tests::qiankun_only:: -- --ignored --test-threads=1
@@ -87,7 +93,7 @@ cargo test --locked --bin saas-platform-backend release_tests::url_entries:: -- 
 
 ## 覆盖限制与维护
 
-当前CI不安装真实浏览器，也不执行本平台权限的Chrome专项；本地真实后端与普通员工交互入口见[隔离集成验证](../backend/docs/permission-integration-validation.md)。不能将历史已删除的浏览器测试目录视为当前可执行入口。Nginx 测试中有依赖本机运行条件的真实进程专项，出现 SKIP 时应保留该状态。Docker 构建不代表镜像运行、TLS、网关路由、外部上游、数据库迁移或正式发布已验收。
+当前CI不安装真实浏览器，也不执行本平台权限的Chrome专项；现存前端专项见[成员与管理边界检查](../backend/docs/permission-checks.md)；原[隔离集成验证](../backend/docs/permission-checks.md#平台权限隔离集成验证)含缺失脚本，仅供历史追溯。当前 Nginx 测试文件缺失，须单独建立并验证检查。Docker 构建不代表镜像运行、TLS、网关路由、外部上游、数据库迁移或正式发布已验收。
 
 `retired-paths.json` 和 `scripts/cleanup-retired.ps1` 是限定退役路径的历史维护清单，不参与构建。脚本默认预览，`-Apply` 才删除；清单含历史项目名和跨仓库布局，维护时必须先核对解析后的绝对根目录与当前 checkout，不能把旧清单直接当作本次文档清理指令。
 

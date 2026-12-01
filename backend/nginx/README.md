@@ -75,24 +75,6 @@ docker build -t saas-platform-gateway:local nginx
 
 ## 检查
 
-在平台 `backend` 执行策略测试：
-
-```sh
-node --test tests/nginx-render-policy.mjs
-```
-
-Linux 已安装 Nginx/OpenSSL 时可增加临时真实 HTTPS 验证：
-
-```sh
-PLATFORM_TEST_NGINX=/usr/sbin/nginx PLATFORM_TEST_OPENSSL=/usr/bin/openssl node --test tests/nginx-render-policy.mjs
-```
-
-便携 Nginx 可用 `PLATFORM_TEST_NGINX_MIME_TYPES` 指定已存在的 `mime.types` 绝对路径，无需安装系统包或启动系统服务。测试使用自有随机回环端口；PID、临时目录和启动日志都位于测试目录。
-
-该验证从实际网关样例开始，仅替换自有随机监听、证书和测试上游。Node 请求显式信任临时证书并验证 `localhost` 主机名，另以缺少该信任和错误主机名两个负对照确认 TLS 在请求到达上游前拒绝。验证还检查真实宿主 HTTPS CSP、上游旧策略替换、BFF Cookie/来源代理、回调日志脱敏、公开应用 context 转发，以及旧签发和私有服务入口拒绝。
-
-嵌套浏览器测试由 `PLATFORM_TEST_BROWSER_PACKAGE` 指向 Playwright `index.mjs` 的绝对路径启用，`PLAYWRIGHT_BROWSERS_PATH` 指向已准备的 Chromium。浏览器必须具备对该次临时证书的有效信任；Node 的显式 CA 设置不会传给浏览器。当前自签名夹具不会自动建立浏览器信任，且没有 TLS 绕过选项，因此仅提供浏览器包不足以形成浏览器通过证据。未准备受信任的浏览器环境时，保持该项未运行并单独报告；不要为此修改用户全局信任库。该测试检查真实 qiankun HTML/UMD 挂载、更新和卸载，以及未批准来源被 `connect-src` 拒绝。
-
-可选测试使用临时证书与回环上游，不连接部署服务器；进程和文件在结束后清理。上线前仍须在实际镜像执行 `nginx -t`，用真实域名验收 TLS、最终 CSP、qiankun 生命周期、API、MIME、缺资源 404 和 Cookie 隔离。具体部署见[平台部署](../docs/deployment.md)和[已有 Nginx](../docs/existing-nginx.md)。
+原 `tests/nginx-render-policy.mjs` 当前不存在，旧 Node 策略测试、临时 HTTPS 夹具和浏览器结果不能作为当前版本验收。部署前应针对实际生成的配置执行 Nginx 配置检查，并在独立环境验证证书、路由、CSP、缺失资源 404、Cookie 和私有入口边界。具体部署见[平台部署](../docs/deployment.md)和[已有 Nginx](../docs/deployment.md#使用已有宿主机-nginx-部署)。
 
 私有 `POST /api/apps/{code}/authorize` 由独立 APP_RESOURCE 服务调用，公开网关固定返回 404；浏览器 `/api/apps/session-token` 和应用 context 继续转发。业务 API 的 `PLATFORM_API_ORIGIN` 与通知服务的 `PLATFORM_API_BASE_URL` 必须使用另行配置的私有 HTTPS listener，且证书主机名、CA 和精确路径可达性经过核对。当前公开网关模板不创建该私有 listener；配置缺口属于发布前置，不能改用公开 origin 绕过隔离。

@@ -99,4 +99,4 @@ saas-platform-admin access-policy-save --manifest /srv/saas/config/application-a
 
 优先核对完整产物声明后再登记。未提供产物对的兼容登记路径不验证 digest；离线绑定也只证明本地材料一致，不证明平台元数据、远端静态 URL、容器就绪或 qiankun 生命周期。
 
-写入结果未知时，保留同一文件与原意图，先 `release-reconcile` 或读取当前状态。不能换文件、换版本或换请求编号重复写入。完整交付见[独立业务交付](../../docs/independent-business-delivery.md)。
+写入结果未知时，保留同一文件与原意图，先 `release-reconcile` 或读取当前状态。不能换文件、换版本或换请求编号重复写入。完整交付见[独立业务交付](../../docs/micro-application-onboarding.md#独立业务应用接入与交付)。
