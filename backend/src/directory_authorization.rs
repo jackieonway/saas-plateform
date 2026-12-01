@@ -156,28 +156,11 @@ impl PrivateAccess {
         }
         let caller = confidential_clients::authenticate(state, &headers).await?;
         let resource = resource_authority::resource(state, &caller, code, resource, action).await?;
-        let policy = &state.config.data_grant_policy;
+        // 目录用途只按受登记的资源动作与通知固定语义判断。
         let registered = match purpose {
-            Purpose::Members => policy
-                .assignment_members(
-                    caller.application_id,
-                    &resource.resource_code,
-                    &resource.action_code,
-                )
-                .is_some(),
-            Purpose::Organizations => policy
-                .organization_lookup(
-                    caller.application_id,
-                    &resource.resource_code,
-                    &resource.action_code,
-                )
-                .is_some(),
+            Purpose::Members | Purpose::Organizations => true,
             Purpose::Notification => {
-                resource.resource_code == "notification"
-                    && resource.action_code == "publish"
-                    && policy
-                        .operation(caller.application_id, "notification", "publish")
-                        .is_some()
+                resource.resource_code == "notification" && resource.action_code == "publish"
             }
         };
         if !registered {

@@ -28,7 +28,7 @@ pub(super) fn routes() -> Router<AppState> {
 
 fn operation(
     context: &Value,
-    binding: &crate::app_token::AppTokenInfo,
+    _binding: &crate::app_token::AppTokenInfo,
     input: &Request,
 ) -> Result<(), AppError> {
     let permission = format!("{}:{}", input.resource, input.action);
@@ -37,22 +37,6 @@ fn operation(
         .is_some_and(|items| items.iter().any(|item| item.as_str() == Some(&permission)))
     {
         return Err(AppError::OperationDenied);
-    }
-    let user = binding.user_id.to_string();
-    let tenant = binding.tenant_id.to_string();
-    let count = context["dataGrants"].as_array().map_or(0, |items| {
-        items
-            .iter()
-            .filter(|grant| {
-                grant["resource"] == input.resource
-                    && grant["action"] == input.action
-                    && grant["subjectUserId"].as_str() == Some(&user)
-                    && grant["tenantId"].as_str() == Some(&tenant)
-            })
-            .count()
-    });
-    if count != 1 {
-        return Err(AppError::forbidden("缺少当前成员独立数据授权"));
     }
     Ok(())
 }
@@ -86,11 +70,6 @@ async fn execute(
     let caller = confidential_clients::authenticate(state, headers).await?;
     let resource =
         resource_authority::resource(state, &caller, code, &input.resource, &input.action).await?;
-    let capability = state
-        .config
-        .data_grant_policy
-        .operation(caller.application_id, &input.resource, &input.action)
-        .ok_or_else(|| AppError::bad_request("应用资源动作未登记"))?;
     let reply = if resource_authority::is_internal(state, &input.token).await? {
         let checked = app_authorization::request_context_bound(
             state,
@@ -116,13 +95,6 @@ async fn execute(
         if proof.subject_mode == "MACHINE" {
             let delegation =
                 resource_authority::machine_delegation(state, &proof, &resource).await?;
-            let scope = delegation["scope"]
-                .as_str()
-                .and_then(crate::data_grants::policy::GrantScope::from_str_value)
-                .ok_or_else(|| AppError::forbidden("机器数据范围未登记"))?;
-            if !capability.scopes.contains(&scope) {
-                return Err(AppError::forbidden("机器数据范围超出资源策略"));
-            }
             let fresh = resource_authority::verify(state, &input.token, &resource).await?;
             if fresh != proof
                 || resource_authority::machine_delegation(state, &fresh, &resource).await?

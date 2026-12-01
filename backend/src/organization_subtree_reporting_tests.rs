@@ -87,7 +87,7 @@ impl Database {
         if !matches!(
             tokio::time::timeout(
                 Duration::from_secs(30),
-                sqlx::migrate!("./migrations").run(&database.pool),
+                crate::database::MIGRATIONS.run(&database.pool),
             )
             .await,
             Ok(Ok(()))

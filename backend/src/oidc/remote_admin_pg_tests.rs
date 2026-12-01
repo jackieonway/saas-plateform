@@ -56,7 +56,7 @@ impl Owned {
                 return Err(anyhow!("owned test database unavailable"));
             }
         };
-        if let Err(error) = sqlx::migrate!("./migrations").run(&pool).await {
+        if let Err(error) = crate::database::MIGRATIONS.run(&pool).await {
             pool.close().await;
             sqlx::query(&format!("DROP DATABASE \"{name}\" WITH (FORCE)"))
                 .execute(&admin)

@@ -7,7 +7,6 @@ export type {
   MicroTenant,
   MicroOrganization,
   MicroRole,
-  MicroDataGrant,
   AppAuthorizationContext,
   MicroProps,
 } from "../../../vendor/micro-app-sdk/types"

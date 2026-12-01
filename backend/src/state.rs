@@ -168,10 +168,6 @@ impl AppState {
                 | "system:settings"
                 | "system:application"
                 | "system:menu"
-                | "system:deployment:read"
-                | "system:deployment:write"
-                | "system:distribution:read"
-                | "system:distribution:write"
         ) {
             self.require_platform(user).await?;
         }

@@ -4,8 +4,6 @@ use sqlx::{postgres::PgPoolOptions, PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
 const RETIRED_PERMISSIONS: &[&str] = &[
-    "system:data-grant:read",
-    "system:data-grant:write",
     "system:deployment:read",
     "system:deployment:write",
     "system:distribution:read",
@@ -103,16 +101,19 @@ pub async fn synchronize_system_menus(pool: &PgPool) -> Result<MenuCatalogResult
             .fetch_all(&mut *tx)
             .await
             .context("需要已初始化的当前平台数据库")?;
-    let baseline = super::MIGRATIONS
-        .iter()
-        .next()
-        .context("缺少平台结构基线")?;
+    let expected: Vec<_> = super::MIGRATIONS.iter().collect();
     ensure!(
-        current.len() == 1
-            && current[0].0 == baseline.version
-            && current[0].1.as_slice() == baseline.checksum.as_ref()
-            && current[0].2,
-        "平台数据库结构基线不匹配，不能同步菜单"
+        expected.first().is_some_and(|m| m.version == 1),
+        "缺少平台结构基线"
+    );
+    ensure!(
+        current.len() == expected.len()
+            && current.iter().zip(&expected).all(|(actual, migration)| {
+                actual.0 == migration.version
+                    && actual.1.as_slice() == migration.checksum.as_ref()
+                    && actual.2
+            }),
+        "平台数据库结构基线或功能迁移不匹配，不能同步菜单"
     );
     let (tenant, root): (Uuid, Uuid) = sqlx::query_as("SELECT t.id,o.id FROM tenants t JOIN organizations o ON o.tenant_id=t.id WHERE t.is_platform AND o.parent_id IS NULL")
         .fetch_one(&mut *tx).await.context("缺少已初始化的平台根组织")?;
@@ -224,21 +225,6 @@ pub async fn synchronize_system_menus(pool: &PgPool) -> Result<MenuCatalogResult
         &mut result,
     )
     .await?;
-    let interface_verify = sync_entry(
-        &mut tx,
-        app,
-        Some(interface_menu),
-        Entry {
-            kind: "BUTTON",
-            title: "核验执行接入",
-            path: "",
-            icon: "",
-            permission: "system:interface:verify",
-            sort: 2,
-        },
-        &mut result,
-    )
-    .await?;
     let position_menu = sync_entry(
         &mut tx,
         app,
@@ -254,32 +240,11 @@ pub async fn synchronize_system_menus(pool: &PgPool) -> Result<MenuCatalogResult
         &mut result,
     )
     .await?;
-    // Preserve grants on the candidate read button when it becomes a route.
-    sqlx::query("UPDATE menus SET type='MENU',path='/system/data-policies',parent_id=$2,visible=true WHERE application_id=$1 AND type='BUTTON' AND permission='system:data-policy:read' AND NOT EXISTS(SELECT 1 FROM menus WHERE application_id=$1 AND path='/system/data-policies')")
-        .bind(app).bind(organization_directory).execute(&mut *tx).await?;
-    ids.push(
-        sync_entry(
-            &mut tx,
-            app,
-            Some(organization_directory),
-            Entry {
-                kind: "MENU",
-                title: "数据权限",
-                path: "/system/data-policies",
-                icon: "ShieldCheck",
-                permission: "system:data-policy:read",
-                sort: 6,
-            },
-            &mut result,
-        )
-        .await?,
-    );
     ids.extend([
         organization_directory,
         position_menu,
         interface_menu,
         interface_write,
-        interface_verify,
     ]);
     for (path, title, icon, permission, sort, buttons) in [
         (
@@ -292,14 +257,8 @@ pub async fn synchronize_system_menus(pool: &PgPool) -> Result<MenuCatalogResult
                 ("维护员工成员", "system:user:write"),
                 ("分配员工角色", "system:role:assign"),
                 ("维护岗位任职", "system:position:assign"),
-                ("维护公共策略", "system:data-policy:write"),
-                ("发布公共策略", "system:data-policy:publish"),
-                ("关联岗位策略", "system:position:data-policy"),
-                ("读取个人收缩", "system:member-customization:read"),
-                ("维护个人收缩", "system:member-customization:write"),
                 ("管理全局账号", "system:account:write"),
                 ("重置账号密码", "system:account:reset-password"),
-                ("读取有效授权", "system:effective-authorization:read"),
             ][..],
         ),
         (

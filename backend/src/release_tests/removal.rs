@@ -58,16 +58,6 @@ async fn release_removal_checks_references_permissions_and_audit_rollback() -> R
             .bind(vec![current,previous]).fetch_one(&database.pool).await?;
         ensure!(rows == 2, "protected records changed");
 
-        let bound = release_id(&h.register(release_body("remove-bound", "HTML")).await?)?;
-        let artifact = crate::util::uuid7::new_uuid();
-        sqlx::query("INSERT INTO managed_image_artifacts(id,application_id,version,target_id,template_id,image_ref,policy_revision,public_url) \
-            VALUES($1,$2,'remove-bound','fixture','fixture','example.invalid/app:fixture','fixture','https://example.invalid/')")
-            .bind(artifact).bind(h.main_app).execute(&database.pool).await?;
-        sqlx::query("INSERT INTO managed_deployment_bindings(release_id,artifact_id) VALUES($1,$2)")
-            .bind(bound).bind(artifact).execute(&database.pool).await?;
-        let (status, _) = call(&h.app, Method::DELETE,
-            &format!("/api/applications/{}/releases/{bound}",h.main_app), &h.platform, None).await?;
-        ensure!(status == StatusCode::CONFLICT, "managed binding was ignored");
         Ok(())
     }.await;
     database.finish(result).await

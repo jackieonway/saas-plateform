@@ -22,11 +22,9 @@ cargo run --locked --bin platform-migrate
 
 当前 `0001` 同时建立组织级 `positions` 岗位目录。“组织机构 → 岗位管理”使用 `system:position` 权限，员工新增及部门岗位通过已启用岗位选择分配，服务端验证岗位归属；目录同步命令也可补齐当前基线中的岗位菜单。增加岗位表后，旧预览库需按全新安装流程建立新库，不能改写已有 SQLx checksum。
 
-当前基线包含多部门、多任职、成员角色、发布策略与成员持续收缩；平台运行时已统一读取新关系与权威求值，不叠加旧 user_roles 或直接成员 grant。结构见[成员关系存储](docs/member-relation-storage.md)，完整GET/PUT、预览与原操作恢复见[成员关联管理 API](docs/member-relation-management.md)。管理开关默认关闭，开启还须启用成员生命周期；关闭管理开关不会恢复旧授权读取。
+当前基线包含多部门、多任职与成员角色；平台使用功能权限和组织边界，不再提供数据权限策略。结构见[成员关系存储](docs/member-relation-storage.md)，完整GET/PUT、预览与原操作恢复见[成员关联管理 API](docs/member-relation-management.md)。管理开关默认关闭，开启还须启用成员生命周期；关闭管理开关不会恢复旧授权读取。
 
 ## 开发与检查
-
-公共策略提供草稿、不可变发布、启停、岗位关联和预览/原操作恢复，运行时仅使用已发布且有效的公共来源。管理员从「数据权限」配置策略，在岗位关联，再从精确成员配置部门、任职、角色及个人收缩。操作步骤见[数据权限使用指南](docs/data-grant-user-guide.md)，内部合同与消费者限制见[公共策略管理](docs/data-policy-management.md)。
 
 ```sh
 cargo fmt --all -- --check

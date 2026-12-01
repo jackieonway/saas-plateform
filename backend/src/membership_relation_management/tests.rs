@@ -200,12 +200,7 @@ pub(crate) async fn fixture(pool: &PgPool) -> Result<Fixture> {
         "system:position",
         "system:department",
         "system:role",
-        "system:settings",
-        "system:data-policy:read",
-        "system:data-policy:write",
-        "system:data-policy:publish",
-        "system:position:data-policy",
-        "system:member-customization:read",
+        "system:settings",        "system:member-customization:read",
         "system:member-customization:write",
         "system:effective-authorization:read",
     ] {
@@ -332,7 +327,6 @@ pub(crate) async fn fixture(pool: &PgPool) -> Result<Fixture> {
         ("JWT_SECRET".into(), SECRET.into()),
         ("MEMBERSHIP_LIFECYCLE_ENABLED".into(), "true".into()),
         ("MEMBERSHIP_RELATIONS_ENABLED".into(), "true".into()),
-        ("DATA_GRANT_POLICY".into(), json!({"applications":[],"managementScopes":[{"tenantId":tenant,"organizationId":org,"includeDescendants":true,"read":true,"write":true}]}).to_string()),
     ]))?;
     let state = crate::sso_test_fixture::state(pool.clone(), Arc::new(config));
     let app = crate::routes::api_router().with_state(state.clone());
@@ -690,9 +684,6 @@ async fn phase03_preview_contract_and_stale_boundaries() -> Result<()> {
     db.finish(result).await
 }
 
-#[path = "../data_policies/integration_tests.rs"]
-mod phase05;
-
 #[tokio::test]
 #[ignore = "requires owned phase03 PostgreSQL cluster"]
 async fn phase09_legacy_routes_remain_retired_when_management_disabled() -> Result<()> {
@@ -712,10 +703,7 @@ async fn phase09_legacy_routes_remain_retired_when_management_disabled() -> Resu
             (
                 Method::PUT,
                 format!("/api/users/{}/memberships", f.users[0]),
-            ),
-            (Method::GET, "/api/data-grants/options".into()),
-            (Method::PATCH, "/api/data-grants".into()),
-        ] {
+            ),        ] {
             call(
                 &f,
                 &f.root_token,
@@ -731,48 +719,6 @@ async fn phase09_legacy_routes_remain_retired_when_management_disabled() -> Resu
     .await;
     db.finish(result).await
 }
-
-/// Canonical phase09 source fixture; no legacy grants or role links are written.
-pub(crate) async fn native_source(
-    pool: &PgPool,
-    member: Uuid,
-    app: Uuid,
-    allow: Value,
-) -> Result<(Uuid, Uuid)> {
-    let mut tx = pool.begin().await?;
-    let (org,tenant):(Uuid,Uuid)=sqlx::query_as("SELECT o.id,o.tenant_id FROM memberships m JOIN organizations o ON o.id=m.organization_id WHERE m.id=$1").bind(member).fetch_one(&mut *tx).await?;
-    let role = Uuid::now_v7();
-    let position = Uuid::now_v7();
-    let policy = Uuid::now_v7();
-    sqlx::query("INSERT INTO roles(id,tenant_id,organization_id,name) VALUES($1,$2,$3,'reader')")
-        .bind(role)
-        .bind(tenant)
-        .bind(org)
-        .execute(&mut *tx)
-        .await?;
-    sqlx::query("INSERT INTO role_menus(role_id,menu_id) SELECT $1,id FROM menus WHERE application_id=$2 AND permission='system:user'").bind(role).bind(app).execute(&mut *tx).await?;
-    sqlx::query("INSERT INTO membership_roles(id,membership_id,tenant_id,organization_id,role_id,valid_from) VALUES($1,$2,$3,$4,$5,now()-interval '1 minute')").bind(Uuid::now_v7()).bind(member).bind(tenant).bind(org).bind(role).execute(&mut *tx).await?;
-    sqlx::query("INSERT INTO positions(id,organization_id,name,code) VALUES($1,$2,'reader',$3)")
-        .bind(position)
-        .bind(org)
-        .bind(position.simple().to_string())
-        .execute(&mut *tx)
-        .await?;
-    sqlx::query("INSERT INTO membership_position_assignments(id,membership_id,organization_id,position_id,valid_from) VALUES($1,$2,$3,$4,now()-interval '1 minute')").bind(Uuid::now_v7()).bind(member).bind(org).bind(position).execute(&mut *tx).await?;
-    sqlx::query("INSERT INTO data_policies(id,organization_id,application_id,name,code,draft) VALUES($1,$2,$3,'reader',$4,'[]')").bind(policy).bind(org).bind(app).bind(policy.simple().to_string()).execute(&mut *tx).await?;
-    sqlx::query("INSERT INTO data_policy_revisions(policy_id,version,name,code) VALUES($1,1,'reader','reader')").bind(policy).execute(&mut *tx).await?;
-    sqlx::query("INSERT INTO data_policy_rules(policy_id,version,resource,action,allow) VALUES($1,1,'employee-member','read',$2)").bind(policy).bind(allow).execute(&mut *tx).await?;
-    sqlx::query("UPDATE data_policies SET published_version=1 WHERE id=$1")
-        .bind(policy)
-        .execute(&mut *tx)
-        .await?;
-    sqlx::query("INSERT INTO position_data_policies(position_id,policy_id,organization_id) VALUES($1,$2,$3)").bind(position).bind(policy).bind(org).execute(&mut *tx).await?;
-    tx.commit().await?;
-    Ok((role, policy))
-}
-
-#[path = "phase11_tests.rs"]
-mod phase11;
 
 #[path = "phase12_tests.rs"]
 mod phase12;

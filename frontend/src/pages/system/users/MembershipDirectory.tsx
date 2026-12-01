@@ -1,6 +1,6 @@
 import * as React from "react"
 import { useQueries, useQuery, useQueryClient } from "@tanstack/react-query"
-import { Database, Eye, Loader2, Pencil, Plus, RefreshCw, Search, Shield, Trash2, UserCheck, UserX } from "lucide-react"
+import { Eye, Loader2, Pencil, Plus, RefreshCw, Search, Shield, Trash2, UserCheck, UserX } from "lucide-react"
 import { membershipsApi } from "@/api/memberships"
 import type { MembershipMemberType, MembershipRecord, MembershipStatus } from "@/api/memberships"
 import type { OrgNode, TenantRecord } from "@/api/types"
@@ -23,13 +23,13 @@ import { EmptyState, ErrorState, TableSkeleton } from "@/components/states"
 import { MembershipActionDialog, type MembershipAction } from "./MembershipActionDialog"
 import { currentEmployeeMutationBlockedReason, membershipWriteBlockedReason } from "./membership-model"
 
-export function MembershipDirectory({ memberType, onManageEmployee }: { memberType: MembershipMemberType; onManageEmployee: (member: MembershipRecord, action: "relations" | "customizations", organizations: PickerNode[]) => void }) {
+export function MembershipDirectory({ memberType, onManageEmployee, onManageResponsibility }: { memberType: MembershipMemberType; onManageEmployee: (member: MembershipRecord, action: "relations", organizations: PickerNode[]) => void; onManageResponsibility?: (member: MembershipRecord) => void }) {
   const queryClient = useQueryClient()
   const namespace = useAuthStore(state => state.contextKey)
   const relationScope = useAuthStore(state => JSON.stringify([state.sessionId, state.contextKey, state.contextEpoch]))
   const currentMembershipId = useAuthStore(state => state.identity?.membershipId)
   const permissions = usePermissionsQuery()
-  const canCustomize = permissions.isSuccess && permissions.data.permissions.includes("system:member-customization:read")
+  const canManageResponsibility = memberType === "CUSTOMER" && !!onManageResponsibility && permissions.isSuccess && permissions.data.permissions.includes("system:customer:write")
   const [page, setPage] = React.useState(1)
   const [size, setSize] = React.useState(10)
   const [orgFilter, setOrgFilter] = React.useState<string | null>(null)
@@ -120,7 +120,7 @@ export function MembershipDirectory({ memberType, onManageEmployee }: { memberTy
             <TableCell className="pr-4"><div className="flex flex-wrap justify-end gap-1">
               <Button variant="ghost" size="sm" onClick={() => setDetail(member)}><Eye className="size-3.5" />资料</Button>
               {member.memberType === "EMPLOYEE" && member.status === "ENABLED" && relationMode && canReadRelations && <Button variant="ghost" size="sm" onClick={() => onManageEmployee(member, "relations", organizations)} title="员工关联"><Pencil className="size-3.5" />关系</Button>}
-              {member.memberType === "EMPLOYEE" && member.status === "ENABLED" && canCustomize && <Button variant="ghost" size="sm" onClick={() => onManageEmployee(member, "customizations", organizations)} title="个人收缩 / 有效权限"><Database className="size-3.5" />权限</Button>}
+              {member.memberType === "CUSTOMER" && member.status === "ENABLED" && canManageResponsibility && <Button variant="ghost" size="sm" onClick={() => onManageResponsibility!(member)} title="维护当前负责员工"><Shield className="size-3.5" />负责人</Button>}
               {canWriteMembers && <Button variant="ghost" size="sm" disabled={!!stateGate} title={stateGate ?? undefined} onClick={() => openStatus(member)}>{member.status === "ENABLED" ? <UserX className="size-3.5" /> : <UserCheck className="size-3.5" />}{member.status === "ENABLED" ? "停用" : "启用"}</Button>}
               {canWriteMembers && <Button variant="ghost" size="sm" className="text-destructive hover:text-destructive" disabled={!!deleteGate} title={deleteGate ?? undefined} onClick={() => setAction({ kind: "delete", source: member })}><Trash2 className="size-3.5" />删除</Button>}
             </div></TableCell>

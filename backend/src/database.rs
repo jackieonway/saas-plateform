@@ -1,9 +1,10 @@
 //! Single fresh-installation baseline. Historical databases are not adopted.
 use anyhow::{Context, Result};
-use sqlx::migrate::Migrator;
+use sqlx::migrate::{Migration, MigrationType, Migrator};
 use sqlx::postgres::PgConnectOptions;
 use sqlx::{Connection, Error, PgConnection, PgPool};
 use std::str::FromStr;
+use std::{borrow::Cow, sync::LazyLock};
 pub mod bootstrap;
 mod imported;
 pub mod interface_catalog;
@@ -15,7 +16,21 @@ pub use imported::{ImportedDatabase, ImportedDatabaseError};
 pub use migrate_only::{
     ensure_server_initialization_mode, run_migration_command, MigrationCommandError,
 };
-static MIGRATIONS: Migrator = sqlx::migrate!("./migrations");
+// The canonical fresh-install contract is a single 0001. Historical working
+// files in migrations/ are deliberately not discovered or executed.
+#[doc(hidden)]
+pub static MIGRATIONS: LazyLock<Migrator> = LazyLock::new(|| Migrator {
+    migrations: Cow::Owned(vec![Migration::new(
+        1,
+        Cow::Borrowed("init"),
+        MigrationType::Simple,
+        Cow::Borrowed(include_str!("../migrations/0001_init.sql")),
+        false,
+    )]),
+    ignore_missing: false,
+    locking: true,
+    no_tx: false,
+});
 
 /// Apply the fresh baseline or verify an unchanged current installation.
 /// SQLx checks history and checksum; closing the detached connection releases
@@ -79,6 +94,42 @@ fn quote_identifier(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // The caller supplies an empty task-owned database and removes it afterwards.
+    #[tokio::test]
+    #[ignore = "requires an empty task-owned PostgreSQL database"]
+    async fn fresh_baseline_runs_once_and_detects_checksum_changes() -> anyhow::Result<()> {
+        let url = std::env::var("SAAS_FRESH_BASELINE_TEST_DATABASE_URL")?;
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(2)
+            .connect(&url)
+            .await?;
+        let name: String = sqlx::query_scalar("SELECT current_database()")
+            .fetch_one(&pool)
+            .await?;
+        anyhow::ensure!(
+            name.starts_with("saas_baseline_check_"),
+            "task-owned test database required"
+        );
+        let occupied: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='public' AND c.relkind IN ('r','p','v','m','S'))").fetch_one(&pool).await?;
+        anyhow::ensure!(!occupied, "empty test database required");
+        run_migrations(&pool).await?;
+        run_migrations(&pool).await?;
+        let history: (i64, i64) =
+            sqlx::query_as("SELECT count(*), min(version) FROM _sqlx_migrations WHERE success")
+                .fetch_one(&pool)
+                .await?;
+        assert_eq!(history, (1, 1));
+        let installed: bool = sqlx::query_scalar("SELECT to_regclass('public.api_operations') IS NOT NULL AND to_regclass('public.application_permissions') IS NOT NULL AND EXISTS (SELECT FROM information_schema.columns WHERE table_schema='public' AND table_name='api_operations' AND column_name='remarks')").fetch_one(&pool).await?;
+        assert!(installed);
+        sqlx::query("UPDATE _sqlx_migrations SET checksum = decode('00','hex') WHERE version=1")
+            .execute(&pool)
+            .await?;
+        assert!(run_migrations(&pool).await.is_err());
+        pool.close().await;
+        Ok(())
+    }
+
     #[test]
     fn quotes_database_identifier() {
         assert_eq!(quote_identifier("a\"b"), "\"a\"\"b\"");
@@ -90,6 +141,9 @@ mod tests {
         assert_eq!(initial.version, 1);
         assert!(initial.sql.contains("CREATE TABLE public.bff_sessions"));
         assert!(initial.sql.contains("CREATE FUNCTION public.is_uuid_v7"));
+        assert!(initial
+            .sql
+            .contains("CREATE TABLE public.customer_member_responsibilities"));
         assert!(!initial.sql.contains("INSERT INTO public.oauth_clients"));
         assert!(!initial
             .sql

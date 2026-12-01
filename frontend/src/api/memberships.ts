@@ -1,6 +1,6 @@
 import { api, ApiError } from "@/lib/api"
 import {
-  canonicalCreateMembershipBody, canonicalIdentityTransitionBody,
+  canonicalIdentityTransitionBody,
   canonicalMembershipDeleteBody, canonicalMembershipStatusBody,
   membershipId, parseMembershipCapabilities, parseMembershipDeleteResult,
   parseMembershipPage, parseMembershipRecord, parseMembershipTransitionResult,
@@ -165,19 +165,6 @@ export const membershipsApi = {
     return readResponse(
       onResponse => api.get<unknown>(`/api/memberships/${expected}`, { signal, onResponse }),
       raw => expectId(parseMembershipRecord(raw), expected),
-    )
-  },
-
-  create(body: CreateMembershipBody, signal?: AbortSignal): Promise<MembershipRecord> {
-    const request = canonicalCreateMembershipBody(body)
-    return readResponse(
-      onResponse => api.post<unknown>("/api/memberships", request, { signal, onResponse }),
-      raw => {
-        const result = parseMembershipRecord(raw)
-        if (result.userId !== request.userId || result.organizationId !== request.organizationId
-          || result.memberType !== request.memberType) throw new Error("Unexpected membership target")
-        return result
-      },
     )
   },
 

@@ -616,7 +616,7 @@ export default function OrganizationsPage() {
                     <EmptyState
                       className="py-10"
                       title="暂无部门"
-                      description="为该组织创建部门,用于用户归属与数据权限"
+                      description="为该组织创建部门,用于用户归属"
                     />
                   ) : (
                     <TreeEditor

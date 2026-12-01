@@ -472,7 +472,7 @@ pub(super) async fn list(
     let (page, size, offset) = paging(params);
     let keyword = params.get("keyword").map(String::as_str).unwrap_or("");
     let (mut tx, member_filter, read_proof) =
-        access::member_read(state, actor, crate::data_policies::query_catalog::LIST).await?;
+        access::member_read(state, actor, "read", Some(&member_types)).await?;
     let predicate = format!(
         "({member_filter}) AND ($1::uuid IS NULL OR m.organization_id=$1) \
          AND ($2::uuid IS NULL OR m.user_id=$2) \
@@ -506,7 +506,7 @@ pub(super) async fn list(
     .bind(&member_types).bind(status.map(MembershipStatus::as_str))
     .bind(tenant_id).bind(keyword).fetch_one(&mut *tx).await?;
     tx.commit().await?;
-    read_proof.revalidate_native(state).await?;
+    crate::permission_evaluation::revalidate(state, &read_proof).await?;
     Ok(page_json(
         rows.iter().map(|row| json!(row)).collect(),
         total,
@@ -522,8 +522,8 @@ pub(super) async fn detail(
 ) -> Result<Value, AppError> {
     authorize(state, actor, false).await?;
     let scope = state.scoped_org_ids(actor).await?;
-    let (mut tx, member_filter, read_proof) =
-        access::member_read(state, actor, crate::data_policies::query_catalog::DETAIL).await?;
+    let (mut tx, member_filter, read_proof, available_types) =
+        access::member_detail_read(state, actor).await?;
     // 在解析对象时直接收缩，避免先读出越界成员再检查。
     let row: Membership = sqlx::query_as(&format!(
         "SELECT {COLUMNS} FROM memberships m JOIN organizations o ON o.id=m.organization_id \
@@ -536,7 +536,10 @@ pub(super) async fn detail(
     .await?
     .ok_or_else(|| AppError::not_found("成员身份不存在"))?;
     tx.commit().await?;
-    read_proof.revalidate_native(state).await?;
+    if !available_types.contains(&row.member_type.as_str()) {
+        return Err(AppError::Unavailable);
+    }
+    crate::permission_evaluation::revalidate(state, &read_proof).await?;
     Ok(json!(row))
 }
 

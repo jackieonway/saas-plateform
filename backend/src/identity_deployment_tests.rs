@@ -139,7 +139,7 @@ impl Database {
             deployment,
             options,
         };
-        if let Err(error) = sqlx::migrate!("./migrations").run(&db.pool).await {
+        if let Err(error) = crate::database::MIGRATIONS.run(&db.pool).await {
             let _ = db.finish(Ok(())).await;
             return Err(error.into());
         }
@@ -324,7 +324,7 @@ async fn phase02_auth_model_constraints_and_runtime_boundary() -> Result<()> {
         let history_before: i64 = sqlx::query_scalar("SELECT count(*) FROM _sqlx_migrations")
             .fetch_one(&db.pool)
             .await?;
-        sqlx::migrate!("./migrations").run(&db.pool).await?;
+        crate::database::MIGRATIONS.run(&db.pool).await?;
         let checksum_after: Vec<u8> =
             sqlx::query_scalar("SELECT checksum FROM _sqlx_migrations WHERE version=1")
                 .fetch_one(&db.pool)

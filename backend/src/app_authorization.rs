@@ -9,9 +9,8 @@ use crate::authorization;
 use crate::error::AppError;
 use crate::extractors::bearer_token;
 use crate::public_contract::{
-    AppAuthorizationContext, ContextContractVersion, MicroApplication, MicroDataGrant,
-    MicroDataScope, MicroMenuItem, MicroOrganization, MicroRole, MicroTenant, MicroUser,
-    OptionalNullable,
+    AppAuthorizationContext, ContextContractVersion, MicroApplication,
+    MicroMenuItem, MicroOrganization, MicroRole, MicroTenant, MicroUser, OptionalNullable,
 };
 use crate::state::AppState;
 use crate::util::{hash, jwt};
@@ -65,15 +64,7 @@ async fn read(
     if binding.member_type != "EMPLOYEE" {
         return Err(AppError::forbidden("当前应用授权入口仅允许员工身份"));
     }
-    let capabilities =
-        serde_json::to_value(&state.config.data_grant_policy).map_err(|_| AppError::Unavailable)?;
-    let data = store::load(
-        &state.pool,
-        &binding,
-        &state.config.application_environment,
-        &capabilities,
-    )
-    .await?;
+    let data = store::load(state, &binding, &state.config.application_environment).await?;
     let version = revision(&data, &binding)?;
     let context = render(binding.clone(), data)?;
     Ok(Snapshot {
@@ -197,44 +188,19 @@ pub(crate) async fn revalidate_context(
 
 fn render(binding: app_token::AppTokenInfo, data: store::ContextRows) -> Result<Value, AppError> {
     if binding.member_type != "EMPLOYEE" {
-        return Err(AppError::forbidden("客户身份不能消费员工角色和数据授权"));
+        return Err(AppError::forbidden("客户身份不能消费员工角色授权"));
     }
     let store::ContextRows {
         business_expires_at,
         identity,
         menu_rows,
         roles,
-        grants,
         subtree,
         can_manage_platform,
         runtime,
         permissions,
         authorization_version,
     } = data;
-    let data_grants: Vec<MicroDataGrant> = grants
-        .into_iter()
-        .map(|(resource, action, scope)| {
-            let org_ids: Vec<Uuid> = match scope.as_str() {
-                "ORG" => vec![binding.organization_id],
-                "ORG_SUBTREE" => subtree.clone(),
-                _ => return Err(anyhow::anyhow!("PUBLIC_CONTRACT_INVALID")),
-            };
-            let scope = match scope.as_str() {
-                "ORG" => MicroDataScope::Org,
-                "ORG_SUBTREE" => MicroDataScope::OrgSubtree,
-                _ => return Err(anyhow::anyhow!("PUBLIC_CONTRACT_INVALID")),
-            };
-            Ok(MicroDataGrant {
-                resource,
-                action,
-                scope,
-                subject_user_id: binding.user_id.to_string(),
-                tenant_id: binding.tenant_id.to_string(),
-                organization_ids: org_ids.into_iter().map(|id| id.to_string()).collect(),
-            })
-        })
-        .collect::<Result<_, anyhow::Error>>()?;
-
     // 哈希输入使用平铺、按 id 排序的菜单，避免树节点构建顺序影响版本。
     let mut version_menus = menu_rows.clone();
     version_menus.sort_by_key(|menu| menu["id"].as_str().unwrap_or_default().to_owned());
@@ -245,7 +211,7 @@ fn render(binding: app_token::AppTokenInfo, data: store::ContextRows) -> Result<
         "identityVersion":binding.identity_version.to_string(), "accountVersion":binding.account_version.to_string(),
         "identity": identity, "roles": roles, "permissions": permissions,
         "authorizationVersion": authorization_version,
-        "menus": version_menus, "dataGrants": data_grants,
+        "menus": version_menus,
         "organizationScopeIds": if can_manage_platform { None } else { Some(&subtree) },
     });
     let version = hash::sha256_hex(&version_input.to_string());
@@ -303,7 +269,6 @@ fn render(binding: app_token::AppTokenInfo, data: store::ContextRows) -> Result<
             })
             .collect(),
         permissions,
-        data_grants,
         organization_scope_ids: if can_manage_platform {
             OptionalNullable::Null
         } else {
@@ -333,24 +298,10 @@ pub(crate) async fn local_resource_context(
     binding: app_token::AppTokenInfo,
     platform_session: bool,
 ) -> Result<RequestContext, AppError> {
-    let capabilities =
-        serde_json::to_value(&state.config.data_grant_policy).map_err(|_| AppError::Unavailable)?;
     let data = if platform_session {
-        store::load(
-            &state.pool,
-            &binding,
-            &state.config.application_environment,
-            &capabilities,
-        )
-        .await?
+        store::load(state, &binding, &state.config.application_environment).await?
     } else {
-        store::load_resource(
-            &state.pool,
-            &binding,
-            &state.config.application_environment,
-            &capabilities,
-        )
-        .await?
+        store::load_resource(state, &binding, &state.config.application_environment).await?
     };
     let revision = revision(&data, &binding)?;
     let context = render(binding.clone(), data)?;
@@ -364,65 +315,6 @@ pub(crate) async fn local_resource_context(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[tokio::test]
-    #[ignore = "requires owned phase03 PostgreSQL cluster"]
-    async fn phase09_resource_adapter_projects_canonical_sources_and_capabilities(
-    ) -> anyhow::Result<()> {
-        use crate::membership_relation_management::tests as owned;
-        use anyhow::ensure;
-        let db = owned::Database::create().await?;
-        let result = async {
-            let f = owned::fixture(&db.pool).await?;
-            let app: Uuid = sqlx::query_scalar("SELECT id FROM applications WHERE code='system'").fetch_one(&db.pool).await?;
-            owned::native_source(&db.pool, f.members[0], app, json!({"anyOf":[{"allOf":[{"type":"ORGANIZATION_RELATION","relation":"CURRENT_ORG_SUBTREE"}]}]})).await?;
-            // Reuse the isolated directory as a fixed external consumer, with
-            // no legacy grant or fabricated platform session.
-            sqlx::query("UPDATE applications SET code='phase09-external',entry_url='https://example.invalid/app' WHERE id=$1").bind(app).execute(&db.pool).await?;
-            sqlx::query("UPDATE menus SET permission='employee-member:read' WHERE application_id=$1 AND permission='system:user'").bind(app).execute(&db.pool).await?;
-            let permission = Uuid::now_v7();
-            sqlx::query("INSERT INTO application_permissions(id,application_id,code,kind) VALUES($1,$2,'employee-member:read','OPERATION')").bind(permission).bind(app).execute(&db.pool).await?;
-            let mut config = (*f.state.config).clone();
-            config.data_grant_policy = crate::data_grants::policy::Policy::from_json(&json!({"applications":[{"applicationId":app,"capabilities":[{"resource":"employee-member","action":"read","scopes":["ORG","ORG_SUBTREE"]}]}],"managementScopes":[]}).to_string())?;
-            let mut state = f.state.clone();
-            state.config = std::sync::Arc::new(config.clone());
-            let (identity, account):(i64,i64)=sqlx::query_as("SELECT m.identity_version,u.session_version FROM memberships m JOIN users u ON u.id=m.user_id WHERE m.id=$1").bind(f.members[0]).fetch_one(&db.pool).await?;
-            let binding = app_token::AppTokenInfo {
-                user_id:f.users[0],client_id:"owned-resource-client".into(),tenant_id:f.tenant,organization_id:f.org,
-                application_id:app,audience:"phase09-external".into(),jti:Uuid::now_v7(),scope:"employee-member:read".into(),
-                expires_at:Utc::now()+chrono::Duration::minutes(5),session_id:Uuid::now_v7(),membership_id:f.members[0],
-                member_type:"EMPLOYEE".into(),identity_version:identity,account_version:account,
-            };
-            let first = local_resource_context(&state,binding.clone(),false).await?;
-            let next = local_resource_context(&state,binding.clone(),false).await?;
-            ensure!(first.revision == next.revision, "subject revisions must be stable between statements");
-            let grants = first.context["dataGrants"].as_array().unwrap();
-            ensure!(grants.len()==1 && grants[0]["scope"]=="ORG_SUBTREE");
-            ensure!(grants[0]["organizationIds"].as_array().unwrap().len()==2);
-            ensure!(first.context["permissions"]==json!(["employee-member:read"]));
-            // Capability shrink invalidates a previously published subtree.
-            config.data_grant_policy = crate::data_grants::policy::Policy::from_json(&json!({"applications":[{"applicationId":app,"capabilities":[{"resource":"employee-member","action":"read","scopes":["ORG"]}]}],"managementScopes":[]}).to_string())?;
-            state.config=std::sync::Arc::new(config);
-            ensure!(matches!(local_resource_context(&state,binding.clone(),false).await,Err(AppError::Unavailable)));
-            state.config=f.state.config.clone();
-            let mut wrong=binding.clone();wrong.account_version+=1;
-            ensure!(local_resource_context(&state,wrong,false).await.is_err());
-            let mut expired=binding.clone();expired.expires_at=Utc::now()-chrono::Duration::seconds(1);
-            ensure!(local_resource_context(&state,expired,false).await.is_err());
-            // Restore capabilities and prove a canonical exclusion removes
-            // both function and grant without consulting legacy roles.
-            let mut config=(*f.state.config).clone();
-            config.data_grant_policy=crate::data_grants::policy::Policy::from_json(&json!({"applications":[{"applicationId":app,"capabilities":[{"resource":"employee-member","action":"read","scopes":["ORG_SUBTREE"]}]}],"managementScopes":[]}).to_string())?;
-            state.config=std::sync::Arc::new(config);
-            sqlx::query("INSERT INTO membership_customizations(membership_id,organization_id) VALUES($1,$2)").bind(f.members[0]).bind(f.org).execute(&db.pool).await?;
-            sqlx::query("INSERT INTO membership_function_exclusions(membership_id,application_id,permission_id) VALUES($1,$2,$3)").bind(f.members[0]).bind(app).bind(permission).execute(&db.pool).await?;
-            let excluded=local_resource_context(&state,binding,false).await?;
-            ensure!(excluded.context["permissions"]==json!([]) && excluded.context["dataGrants"]==json!([]));
-            ensure!(excluded.revision!=first.revision);
-            Ok(())
-        }.await;
-        db.finish(result).await
-    }
 
     fn fixture() -> (app_token::AppTokenInfo, store::ContextRows) {
         let organization = crate::util::uuid7::new_uuid();
@@ -456,7 +348,6 @@ mod tests {
             ),
             menu_rows: Vec::new(),
             roles: Vec::new(),
-            grants: vec![("store".into(), "read".into(), "ORG".into())],
             subtree: vec![organization],
             can_manage_platform: false,
             runtime: (
@@ -487,7 +378,6 @@ mod tests {
         assert_ne!(original["contextVersion"], changed["contextVersion"]);
         assert!(changed.get("authorizationVersion").is_none());
         assert_eq!(changed["permissions"], json!(["store:read"]));
-        assert_eq!(changed["dataGrants"][0]["scope"], "ORG");
     }
 
     #[test]
@@ -507,8 +397,6 @@ mod tests {
     #[test]
     fn unsupported_projection_and_customer_never_enter_employee_context() {
         let (binding, mut rows) = fixture();
-        rows.grants[0].2 = "TENANT".into();
-        assert!(render(binding, rows).is_err());
         let (mut binding, rows) = fixture();
         binding.member_type = "CUSTOMER".into();
         assert!(render(binding, rows).is_err());

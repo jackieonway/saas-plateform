@@ -1,6 +1,6 @@
 use crate::{
-    artifact_distribution, client_ip, config, database, observability, region_seed,
-    release_archive_maintenance, routes, seed, static_files,
+    client_ip, config, database, observability, region_seed, release_archive_maintenance, routes,
+    seed, static_files,
 };
 
 use std::net::SocketAddr;
@@ -131,14 +131,13 @@ pub(crate) async fn run() -> anyhow::Result<()> {
         })?;
     }
 
-    let state = AppState::try_new(pool, config.clone())?;
+    let mut state = AppState::try_new(pool, config.clone())?;
     database::interface_catalog::synchronize_native(&state.pool)
         .await
         .map_err(|error| {
             tracing::error!(error = %error, "Interface catalog synchronization failed");
             anyhow::anyhow!("INTERFACE_CATALOG_SYNCHRONIZATION_FAILED")
         })?;
-    artifact_distribution::start(state.clone());
 
     let mut app = axum::Router::new()
         .merge(routes::api_router_for_deployment(

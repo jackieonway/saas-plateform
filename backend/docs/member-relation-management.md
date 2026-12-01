@@ -6,7 +6,7 @@
 
 只在任务自有 PostgreSQL 17+ 空库执行当前 `0001_init.sql`，不重写既有 SQLx checksum。
 
-`MEMBERSHIP_RELATIONS_ENABLED` 默认 `false`；仅当 `MEMBERSHIP_LIFECYCLE_ENABLED=true` 时允许显式开启。开关控制管理入口；在线授权读取统一使用成员关系与发布策略，未配置来源不授予业务数据。旧账号级角色关联、账号批量员工关联和直接成员数据授权入口已删除路由（不受管理开关影响），改用公共策略、岗位和个人收缩。测试使用现有 SSO 员工会话 fixture，不增加产品登录方式。
+`MEMBERSHIP_RELATIONS_ENABLED` 默认 `false`；仅当 `MEMBERSHIP_LIFECYCLE_ENABLED=true` 时允许显式开启。开关控制管理入口；在线授权读取统一使用成员关系与角色功能。旧账号级角色关联、账号批量员工关联和直接成员数据授权入口已删除路由（不受管理开关影响）。测试使用现有 SSO 员工会话 fixture，不增加产品登录方式。
 
 新初始化、种子和显式菜单同步登记 `system:position:assign`。只向平台根内置超管补齐，普通角色与子组织须经过既有委派配置。
 
@@ -86,4 +86,4 @@ cargo test --locked --bin saas-platform-backend membership_relation_management::
 cargo test --locked --bin saas-platform-backend config::tests::member_relation_candidate_is_isolated
 ```
 
-每项数据库测试创建独立命名新库，结束时删除。验证结束后核查残余库，停止并删除本次集群、日志及专用构建缓存，保留正式报告。页面、策略、个人收缩及权威读取均已接入；新库受限runtime验证和正式发布边界见[安装指南](fresh-installation.md)。
+每项数据库测试创建独立命名新库，结束时删除。验证结束后核查残余库，停止并删除本次集群、日志及专用构建缓存，保留正式报告。页面及权威读取均已接入；新库受限runtime验证和正式发布边界见[安装指南](fresh-installation.md)。

@@ -41,7 +41,7 @@ function retryableContextFailure(error: unknown): boolean {
 
 function contextAuthorizationKey(context: AppAuthorizationContext, token: string, tokenExpiresAt: string): string | null {
   const knownContext = new Set(["contractVersion", "contextVersion", "expiresAt", "appCode", "application",
-    "user", "tenant", "organization", "organizationScopeIds", "roles", "permissions", "dataGrants", "menus"])
+    "user", "tenant", "organization", "organizationScopeIds", "roles", "permissions", "menus"])
   const knownApplication = new Set(["id", "name", "runtimeMode", "entryType", "entryUrl", "deploymentVersion", "entryVersionId"])
   if (!context.application || Object.keys(context).some(key => !knownContext.has(key)) ||
       Object.keys(context.application).some(key => !knownApplication.has(key))) return null
@@ -50,7 +50,7 @@ function contextAuthorizationKey(context: AppAuthorizationContext, token: string
     deploymentVersion: context.application.deploymentVersion, entryVersionId: context.application.entryVersionId,
     user: context.user, tenant: context.tenant, organization: context.organization,
     organizationScopeIds: context.organizationScopeIds, roles: context.roles, permissions: context.permissions,
-    dataGrants: context.dataGrants, menus: context.menus })
+    menus: context.menus })
   return key === null ? null : JSON.stringify([key, context.application.id, context.application.runtimeMode,
     context.application.entryType, context.application.entryUrl])
 }
@@ -495,7 +495,7 @@ export function microPropsSignature(props: MicroProps): string {
   return JSON.stringify([props.sdkVersion, props.contractVersion, props.contextVersion, props.contextEpoch,
     props.expiresAt, props.tokenExpiresAt, props.token, props.appCode, props.user,
     props.deploymentVersion, props.entryVersionId,
-    props.tenant, props.organization, props.organizationScopeIds, props.roles, props.permissions, props.dataGrants,
+    props.tenant, props.organization, props.organizationScopeIds, props.roles, props.permissions,
     props.menus, props.routePath, props.theme])
 }
 

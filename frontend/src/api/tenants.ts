@@ -18,7 +18,7 @@ export const tenantsApi = {
     api.put(`/api/tenants/${id}/authorizations`, body),
 }
 
-export function paramsToString(params: Record<string, string | number | undefined | null>): string {
+function paramsToString(params: Record<string, string | number | undefined | null>): string {
   const entries = Object.entries(params).filter(
     ([, v]) => v !== undefined && v !== null && v !== "" && v !== "ALL"
   )

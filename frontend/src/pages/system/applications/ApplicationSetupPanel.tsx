@@ -9,7 +9,7 @@ import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "
 import { ErrorState } from "@/components/states"
 import { cn } from "@/lib/utils"
 import type { ApplicationRecord } from "@/api/types"
-import { ApplicationReleasesPanel } from "./ApplicationReleasesPanel"
+import { ApplicationEntryPanel } from "./ApplicationEntryPanel"
 import { applicationSetupChecks, isQiankunApp, type ApplicationSetupStep } from "./application-setup-policy"
 
 type Props = {
@@ -88,8 +88,8 @@ export function ApplicationSetupPanel({ application, step, onStepChange, onClose
             </div>
             <div className="flex justify-end"><Button disabled={busy} onClick={() => go("release")}>{entryReady ? "查看应用入口" : "继续配置入口"}<ArrowRight className="size-4" /></Button></div>
           </div>}
-          {step === "release" && (statusQuery.isError ? <ErrorState message={statusQuery.error.message} onRetry={() => statusQuery.refetch()} /> : !environment ? <div role="status" className="flex items-center gap-2 py-10 text-sm text-muted-foreground"><Loader2 className="size-4 animate-spin" />正在读取应用配置…</div> : <ApplicationReleasesPanel application={application} open onOpenChange={() => {}} embedded environment={environment}
-            onBusyChange={setReleaseBusy} onDeploymentChanged={refresh} onContinue={() => go("overview")} />)}
+          {step === "release" && (statusQuery.isError ? <ErrorState message={statusQuery.error.message} onRetry={() => statusQuery.refetch()} /> : !environment ? <div role="status" className="flex items-center gap-2 py-10 text-sm text-muted-foreground"><Loader2 className="size-4 animate-spin" />正在读取应用配置…</div> : <ApplicationEntryPanel application={application} environment={environment}
+            onBusyChange={setReleaseBusy} onChanged={refresh} onContinue={() => go("overview")} />)}
 
         </div>
         <div className="flex shrink-0 items-center justify-between gap-3 border-t bg-muted/10 px-5 py-3">

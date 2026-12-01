@@ -86,7 +86,7 @@ impl Database {
         if !matches!(
             tokio::time::timeout(
                 Duration::from_secs(30),
-                sqlx::migrate!("./migrations").run(&database.pool),
+                crate::database::MIGRATIONS.run(&database.pool),
             )
             .await,
             Ok(Ok(()))
@@ -298,7 +298,6 @@ async fn department_organization_choices() -> Result<()> {
             ("APPLICATION_ENVIRONMENT".into(), "development".into()),
             ("DATABASE_URL".into(), "postgres://unused/department-organization-test".into()),
             ("JWT_SECRET".into(), SECRET.into()),
-            ("DATA_GRANT_POLICY".into(), json!({"applications":[{"applicationId":app_id,"capabilities":[{"resource":"records","action":"read","scopes":["SELF","ORG","ORG_SUBTREE","TENANT"]}]}],"managementScopes":[]}).to_string()),
         ]))?;
         let state = crate::sso_test_fixture::state(pool.clone(), Arc::new(config));
         let app = routes::api_router().with_state(state.clone());

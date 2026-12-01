@@ -265,12 +265,12 @@ function ApplicationAccessSetupContent({ application, environment, canConfigureA
         <div className="grid gap-2 text-xs text-muted-foreground sm:grid-cols-3"><span>租户授权：{status.access!.tenantAuthorized ? "已配置" : "待配置"}</span><span>组织授权：{status.access!.organizationAuthorized ? "已配置" : "待配置"}</span><span>角色入口：{status.access!.roleAuthorized ? "已配置" : "待配置"}</span></div>
         {!status.applicationEnabled && <p className="text-xs text-muted-foreground">应用当前已停用，需要先启用应用。</p>}
         {!qiankunReady && <p className="text-xs text-muted-foreground">此应用需重新配置 qiankun 入口，当前无法运行。</p>}
-        {qiankunReady && !status.releaseValidated && <p className="text-xs text-muted-foreground">当前环境尚无可用入口，请保存直接地址或发布版本。</p>}
+        {qiankunReady && !status.releaseValidated && <p className="text-xs text-muted-foreground">当前环境尚无可用入口，请保存直接地址。</p>}
         {qiankunReady && status.releaseValidated && !entryReady && <p className="text-xs text-muted-foreground">入口检查尚未完成，请返回应用入口步骤核对。</p>}
         {status.entryMenuCount === 0 && <p className="text-xs text-muted-foreground">还需要配置可执行的页面入口菜单。</p>}
         <p className="text-xs text-muted-foreground">该组织中拥有此角色的有效成员：{status.access!.assignedUserCount} 人。{status.access!.assignedUserCount === 0 && <Link className="text-primary hover:underline" to={`/system/roles?tenantId=${encodeURIComponent(tenantId)}&organizationId=${encodeURIComponent(organizationId)}`}>前往角色管理分配成员</Link>}</p>
       </section>}
-      <details className="rounded-lg border px-4 py-3"><summary className="cursor-pointer text-sm font-medium">应用还需要调用业务 API？</summary><p className="mt-3 text-xs leading-relaxed text-muted-foreground">业务服务还需完成机密客户端绑定、API 地址和资源动作的数据授权。这里保存的菜单权限不代表已取得业务数据权限，请按业务接入文档继续配置。</p></details>
+      <details className="rounded-lg border px-4 py-3"><summary className="cursor-pointer text-sm font-medium">应用还需要调用业务 API？</summary><p className="mt-3 text-xs leading-relaxed text-muted-foreground">业务服务还需完成机密客户端绑定、API 地址和资源动作的授权。这里保存的菜单权限不代表已取得业务资源权限，请按业务接入文档继续配置。</p></details>
     </div>
   )
 }

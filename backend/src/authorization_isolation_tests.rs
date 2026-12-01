@@ -220,7 +220,7 @@ impl Database {
         if !matches!(
             tokio::time::timeout(
                 Duration::from_secs(30),
-                sqlx::migrate!("./migrations").run(&database.pool),
+                crate::database::MIGRATIONS.run(&database.pool),
             )
             .await,
             Ok(Ok(()))
@@ -485,9 +485,6 @@ async fn authorization_isolation_respects_selected_tenant_and_revocation() -> Re
         let context = call(&app, app_token, Method::GET, "/api/apps/system/context", None, StatusCode::OK).await?;
         ensure!(context["permissions"] == json!(["system:organization", "system:role"]),
             "global administrator app context exceeded two-level menu grants");
-        sqlx::query("INSERT INTO membership_data_grants(membership_id,application_id,resource_code,action_code,scope_type,id) \
-                     SELECT id,$3,'notification','publish','SELF' ,$4 FROM memberships WHERE user_id=$1 AND organization_id=$2")
-            .bind(admin).bind(org).bind(app_id).bind(crate::util::uuid7::new_uuid()).execute(pool).await?;
         let publish = json!({"idempotencyKey":"isolation-ungranted-publish","target":{"kind":"USER","userId":admin,"organizationId":org},
             "type":"INFO","title":"Isolation publication","content":"","link":""});
         call(&app, app_token, Method::POST, "/api/apps/system/notifications", Some(publish.clone()), StatusCode::FORBIDDEN).await?;
@@ -599,9 +596,6 @@ async fn authorization_isolation_platform_root_and_child_require_direct_org_gran
             for menu in menus.values() {
                 grant_menu(pool, tenant, org, *menu).await?;
             }
-            sqlx::query("INSERT INTO membership_data_grants(membership_id,application_id,resource_code,action_code,scope_type,id) \
-                         SELECT id,$3,'notification','publish','SELF' ,$4 FROM memberships WHERE user_id=$1 AND organization_id=$2")
-                .bind(admin).bind(org).bind(application).bind(crate::util::uuid7::new_uuid()).execute(pool).await?;
         }
         let config = Config::from_values(&HashMap::from([
             ("APPLICATION_ENVIRONMENT".into(), "development".into()),

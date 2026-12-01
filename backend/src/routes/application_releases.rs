@@ -146,19 +146,14 @@ async fn remove(
     let before = release_audit_snapshot(&mut tx, app, id).await?;
     let referenced: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM application_deployments WHERE application_id=$1 \
-           AND (active_release_id=$2 OR previous_release_id=$2)) \
-         OR EXISTS(SELECT 1 FROM managed_deployment_bindings WHERE release_id=$2) \
-         OR EXISTS(SELECT 1 FROM managed_deployment_jobs WHERE release_id=$2) \
-         OR EXISTS(SELECT 1 FROM zip_distribution_jobs WHERE release_id=$2)",
+           AND (active_release_id=$2 OR previous_release_id=$2))",
     )
     .bind(app)
     .bind(id)
     .fetch_one(&mut *tx)
     .await?;
     if referenced {
-        return Err(AppError::conflict(
-            "该版本正在使用、用于回滚或已关联交付任务，不能删除",
-        ));
+        return Err(AppError::conflict("该版本正在使用或用于回滚，不能删除"));
     }
     let pending: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM application_release_operations WHERE application_id=$1)",
@@ -454,10 +449,6 @@ async fn upload_inner(
         .as_str()
         .and_then(|value| value.parse_uuid7().ok())
         .ok_or_else(|| AppError::conflict("版本已登记，但无法读取其 ID"))?;
-    let registered = release(&state, app, id).await?;
-    if crate::artifact_distribution::defer_upload_probe(&state, &registered).await? {
-        return Ok(Json(json!(registered)));
-    }
     let checked = check_and_save(&state, &user, &headers, app, id).await?;
     Ok(Json(json!(checked)))
 }
@@ -547,20 +538,6 @@ async fn register_definition(
     }
     // Cleanup fences new references until the remote engine operation finishes.
     // The application lock serializes this check with cleanup submission.
-    let canonical_entry = crate::managed_deployments::canonical_entry(&entry);
-    let managed_root = crate::managed_deployments::version_resource_root(&canonical_entry)
-        .unwrap_or(canonical_entry);
-    let managed_state: Option<String> = sqlx::query_scalar(
-        "SELECT state FROM managed_image_artifacts WHERE public_url=$1 FOR SHARE",
-    )
-    .bind(managed_root)
-    .fetch_optional(&mut *tx)
-    .await?;
-    if managed_state.as_deref() == Some("CLEANING") {
-        return Err(AppError::conflict(
-            "该版本资源正在清理，不能创建或采用发布引用",
-        ));
-    }
     if artifact.is_none() && sqlx::query_scalar::<_, bool>(
         "SELECT EXISTS(SELECT 1 FROM application_release_artifacts WHERE application_id=$1 AND version=$2)"
     ).bind(app).bind(&version).fetch_one(&mut *tx).await? {
@@ -737,7 +714,6 @@ async fn check_and_save(
             "历史 iframe/ESM 版本只读存档，不能预检、激活或回滚；请重新发布 qiankun HTML 入口",
         ));
     }
-    crate::artifact_distribution::verify_nodes(state, &row).await?;
     let result = if verify_release_artifact(state, &row).await? {
         releases::preflight(&state.config, &row).await
     } else {
@@ -940,8 +916,6 @@ async fn activate_inner(
     }
     let mut tx = state.pool.begin().await?;
     lock_application(&mut tx, app, &row.entry_type, &checked.runtime_mode).await?;
-    crate::managed_deployments::require_ready(&state, &mut tx, &checked).await?;
-    crate::artifact_distribution::require_ready(&state, &mut tx, &checked).await?;
     require_passed(&mut tx, app, &row.environment, id).await?;
     let before: Option<DeploymentRow> = sqlx::query_as(&format!(
         "{DEPLOYMENT_SELECT} WHERE d.application_id=$1 AND d.environment=$2",
@@ -1035,8 +1009,6 @@ async fn rollback_inner(
     }
     let mut tx = state.pool.begin().await?;
     lock_application(&mut tx, app, &checked.entry_type, &checked.runtime_mode).await?;
-    crate::managed_deployments::require_ready(&state, &mut tx, &checked).await?;
-    crate::artifact_distribution::require_ready(&state, &mut tx, &checked).await?;
     let current = current_deployment(&mut tx, app, &environment).await?;
     if current.active_release_id != active || current.previous_release_id != Some(previous) {
         return Err(AppError::conflict("部署在预检期间发生变化，请重新请求回滚"));

@@ -6,12 +6,13 @@ use uuid::Uuid;
 
 use crate::{authorization, error::AppError, extractors::CurrentUser, identity_policy::MemberType};
 
-/// 原生成员读取共用权威求值与只读快照；SQL 别名固定为 m / o。
-/// 调用方还须叠加原有管理 scope、请求筛选及目标成员类型。
+/// 原生成员读取共用功能权限求值与只读快照；SQL 别名固定为 m / o。
+/// 此处只保留“同租户 + 当前组织子树 + 成员类型功能权限”。
 pub(crate) async fn member_read<'a>(
     state: &'a crate::state::AppState,
     actor: &CurrentUser,
     action: &str,
+    member_types: Option<&[&str]>,
 ) -> Result<
     (
         Transaction<'a, Postgres>,
@@ -24,9 +25,66 @@ pub(crate) async fn member_read<'a>(
     sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
         .execute(&mut *tx)
         .await?;
-    let (predicate, proof) =
-        crate::permission_evaluation::native_filter_in_tx(&mut tx, actor, "m", "o", action).await?;
+    let proof = crate::permission_evaluation::load_system_in_tx(&mut tx, actor).await?;
+    let employee = member_types.is_none_or(|types| types.contains(&"EMPLOYEE"));
+    let customer = member_types.is_none_or(|types| types.contains(&"CUSTOMER"));
+    let predicate =
+        crate::permission_evaluation::member_visibility_sql(&proof, "m", "o", employee, customer)?;
+    let _ = action;
     Ok((tx, predicate, proof))
+}
+
+/// 详情 URL 同时承载员工和客户，按实际具备功能的业务变体分别求值。
+pub(crate) async fn member_detail_read<'a>(
+    state: &'a crate::state::AppState,
+    actor: &CurrentUser,
+) -> Result<
+    (
+        Transaction<'a, Postgres>,
+        String,
+        crate::permission_evaluation::Evaluation,
+        Vec<&'static str>,
+    ),
+    AppError,
+> {
+    let mut tx = state.pool.begin().await?;
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        .execute(&mut *tx)
+        .await?;
+    let proof = crate::permission_evaluation::load_system_in_tx(&mut tx, actor).await?;
+    let mut available = Vec::new();
+    if proof.function("system:user") {
+        available.push("EMPLOYEE");
+    }
+    if proof.function("system:customer") {
+        available.push("CUSTOMER");
+    }
+    let predicate = crate::permission_evaluation::member_visibility_sql(
+        &proof,
+        "m",
+        "o",
+        available.contains(&"EMPLOYEE"),
+        available.contains(&"CUSTOMER"),
+    )?;
+    Ok((tx, predicate, proof, available))
+}
+
+pub(crate) async fn organization_tree_read<'a>(
+    state: &'a crate::state::AppState,
+    actor: &CurrentUser,
+) -> Result<
+    (
+        Transaction<'a, Postgres>,
+        crate::permission_evaluation::Evaluation,
+    ),
+    AppError,
+> {
+    let mut tx = state.pool.begin().await?;
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        .execute(&mut *tx)
+        .await?;
+    let proof = crate::permission_evaluation::load_system_in_tx(&mut tx, actor).await?;
+    Ok((tx, proof))
 }
 
 pub(crate) const ROLE_ASSIGN: &str = "system:role:assign";

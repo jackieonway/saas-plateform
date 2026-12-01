@@ -36,7 +36,8 @@ async fn has_partition_perm(
 
 /// GET /api/search?q=<关键词>&limit=<每类上限 1..10, 默认 5> — 全局实体搜索 (命令面板)
 /// 四个分区按权限分级: users 需 system:user / tenants 需 system:tenant /
-/// organizations 需 system:organization / roles 需 system:role; 无权限分区返回空数组
+/// organizations 需 system:organization / roles 需 system:role; 无权限分区返回空数组。
+/// organizations 是管理导航分区，按管理组织边界过滤。
 async fn search(
     State(state): State<AppState>,
     user: CurrentUser,
@@ -70,28 +71,38 @@ async fn search(
 
     // users: username/real_name ILIKE, organizationName 取第一个 membership 的组织名
     let mut users: Vec<Value> = Vec::new();
+    let mut user_read_proof = None;
     if has_partition_perm(&state, &user, "system:user").await? {
-        let rows: Vec<(Uuid, String, String, Option<String>, String)> = sqlx::query_as(
-            "SELECT u.id, u.username, COALESCE(u.real_name,'') AS real_name, \
-             (SELECT o.name FROM memberships m JOIN organizations o ON o.id = m.organization_id \
-              WHERE m.user_id = u.id AND ($3::uuid IS NULL OR o.tenant_id = $3) \
-              AND ($4::uuid[] IS NULL OR o.id = ANY($4)) \
-              ORDER BY m.created_at, m.id LIMIT 1) AS organization_name, \
-             u.status \
-             FROM users u \
-             WHERE (u.username ILIKE '%' || $1 || '%' ESCAPE '\\' OR u.real_name ILIKE '%' || $1 || '%' ESCAPE '\\') \
-             AND ($3::uuid IS NULL OR u.id IN (SELECT m.user_id FROM memberships m \
-                  JOIN organizations o ON o.id = m.organization_id WHERE o.tenant_id = $3)) \
-             AND ($4::uuid[] IS NULL OR EXISTS (SELECT 1 FROM memberships m \
-                  WHERE m.user_id = u.id AND m.organization_id = ANY($4))) \
-             ORDER BY u.created_at, u.id LIMIT $2",
+        // 搜索是员工读取的固定分区，必须使用与员工列表一致的岗位范围；
+        // 名称和组织标签也只能来自同一个允许的员工成员，不能借用其他身份的组织。
+        let (mut tx, predicate, proof) = crate::membership_lifecycle::access::member_read(
+            &state,
+            &user,
+            "read",
+            Some(&["EMPLOYEE"]),
         )
-        .bind(&q)
-        .bind(limit)
-        .bind(scope)
-        .bind(&org_scope)
-        .fetch_all(&state.pool)
         .await?;
+        let query = format!(
+            "SELECT u.id, u.username, COALESCE(u.real_name,'') AS real_name, \
+             (SELECT o.name FROM memberships m JOIN organizations o ON o.id=m.organization_id \
+              WHERE m.user_id=u.id AND m.member_type='EMPLOYEE' AND ({predicate}) \
+              AND ($3::uuid IS NULL OR o.tenant_id=$3) AND ($4::uuid[] IS NULL OR o.id=ANY($4)) \
+              ORDER BY m.created_at,m.id LIMIT 1) AS organization_name, u.status \
+             FROM users u WHERE (u.username ILIKE '%' || $1 || '%' ESCAPE '\\' OR u.real_name ILIKE '%' || $1 || '%' ESCAPE '\\') \
+             AND EXISTS (SELECT 1 FROM memberships m JOIN organizations o ON o.id=m.organization_id \
+               WHERE m.user_id=u.id AND m.member_type='EMPLOYEE' AND ({predicate}) \
+               AND ($3::uuid IS NULL OR o.tenant_id=$3) AND ($4::uuid[] IS NULL OR o.id=ANY($4))) \
+             ORDER BY u.created_at,u.id LIMIT $2"
+        );
+        let rows: Vec<(Uuid, String, String, Option<String>, String)> = sqlx::query_as(&query)
+            .bind(&q)
+            .bind(limit)
+            .bind(scope)
+            .bind(&org_scope)
+            .fetch_all(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        user_read_proof = Some(proof);
         users = rows
             .into_iter()
             .map(|(id, username, real_name, organization_name, status)| {
@@ -183,6 +194,9 @@ async fn search(
             .collect();
     }
 
+    if let Some(proof) = user_read_proof {
+        crate::permission_evaluation::revalidate(&state, &proof).await?;
+    }
     Ok(Json(json!({
         "users": users,
         "tenants": tenants,

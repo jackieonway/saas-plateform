@@ -8,6 +8,7 @@ use axum::{Json, Router};
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use serde_json::{json, Value};
+use sqlx::Row;
 use uuid::Uuid;
 
 use crate::error::AppError;
@@ -66,6 +67,14 @@ struct OrgRow {
     address: String,
     longitude: Option<f64>,
     latitude: Option<f64>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct TreeQuery {
+    tenant_id: String,
+    #[serde(default)]
+    purpose: Option<String>,
 }
 
 const ORG_SELECT: &str = "SELECT o.id, o.tenant_id, o.parent_id, o.name, COALESCE(o.code,'') AS code, o.organization_type, o.contact_name, o.contact_phone, o.contact_email, \
@@ -316,8 +325,13 @@ fn map_root_unique_violation(e: sqlx::Error) -> AppError {
 async fn tree_handler(
     State(state): State<AppState>,
     user: CurrentUser,
-    Query(params): Query<HashMap<String, String>>,
+    Query(query): Query<TreeQuery>,
 ) -> Result<Json<Value>, AppError> {
+    match query.purpose.as_deref() {
+        None | Some("management") => {}
+        Some("business") => {}
+        _ => return Err(AppError::bad_request("不支持的组织树用途")),
+    }
     let permissions = state.context_permissions(&user).await?;
     let can_manage = permissions.contains("system:organization");
     if ![
@@ -336,34 +350,90 @@ async fn tree_handler(
     {
         return Err(AppError::forbidden("当前用户没有组织目录访问权限"));
     }
-    let tenant_id: Uuid = match params.get("tenantId") {
-        Some(value) => value
-            .parse_uuid7()
-            .map_err(|_| AppError::bad_request("tenantId 格式错误"))?,
-        None if state.is_platform_context(&user).await? => {
-            return Err(AppError::bad_request("缺少 tenantId 参数"))
-        }
-        None => user.tenant_id,
-    };
+    let tenant_id: Uuid = query
+        .tenant_id
+        .parse_uuid7()
+        .map_err(|_| AppError::bad_request("tenantId 格式错误"))?;
     state.ensure_tenant_scope(&user, tenant_id, "租户").await?;
+    let business = query.purpose.as_deref() == Some("business");
+    if business && !can_manage {
+        return Err(AppError::forbidden("业务组织树需要组织查询功能权限"));
+    }
+    if business && tenant_id != user.tenant_id {
+        return Err(AppError::forbidden("业务组织树必须使用当前身份所属租户"));
+    }
     let scope = state.scoped_org_ids(&user).await?;
-    let rows: Vec<OrgRow> = sqlx::query_as(&format!(
-        "{ORG_SELECT} FROM organizations o WHERE o.tenant_id = $1 \
-         AND ($2::uuid[] IS NULL OR o.id = ANY($2)) ORDER BY o.sort_order, o.created_at"
-    ))
-    .bind(tenant_id)
-    .bind(scope.as_deref())
-    .fetch_all(&state.pool)
-    .await?;
+    let (data_filter, business_flags, business_proof) = if business {
+        let (mut tx, filter) =
+            crate::membership_lifecycle::access::organization_tree_read(&state, &user).await?;
+        let sql = crate::permission_evaluation::organization_scope_sql(&filter, "o")?;
+        let rows = sqlx::query(&format!(
+            "SELECT o.id, o.tenant_id, o.parent_id, o.name, COALESCE(o.code,'') AS code, o.organization_type, \
+             o.contact_name, o.contact_phone, o.contact_email, o.sort_order, COALESCE(o.description,'') AS description, \
+             o.status, o.expires_at, o.province, o.city, o.district, o.township, o.village, o.address, \
+             o.longitude, o.latitude, o.selectable, o.structural_only \
+             FROM ({sql}) o ORDER BY o.sort_order, o.created_at"
+        ))
+        .fetch_all(&mut *tx)
+        .await?;
+        let (mut org_rows, mut flags): (Vec<OrgRow>, Vec<(bool, bool)>) = (Vec::new(), Vec::new());
+        for row in rows {
+            org_rows.push(OrgRow {
+                id: row.try_get("id")?,
+                tenant_id: row.try_get("tenant_id")?,
+                parent_id: row.try_get("parent_id")?,
+                name: row.try_get("name")?,
+                code: row.try_get("code")?,
+                organization_type: row.try_get("organization_type")?,
+                contact_name: row.try_get("contact_name")?,
+                contact_phone: row.try_get("contact_phone")?,
+                contact_email: row.try_get("contact_email")?,
+                sort_order: row.try_get("sort_order")?,
+                description: row.try_get("description")?,
+                status: row.try_get("status")?,
+                expires_at: row.try_get("expires_at")?,
+                province: row.try_get("province")?,
+                city: row.try_get("city")?,
+                district: row.try_get("district")?,
+                township: row.try_get("township")?,
+                village: row.try_get("village")?,
+                address: row.try_get("address")?,
+                longitude: row.try_get("longitude")?,
+                latitude: row.try_get("latitude")?,
+            });
+            flags.push((row.try_get("selectable")?, row.try_get("structural_only")?));
+        }
+        tx.commit().await?;
+        (org_rows, flags, Some(filter))
+    } else {
+        let rows: Vec<OrgRow> = sqlx::query_as(&format!(
+            "{ORG_SELECT} FROM organizations o WHERE o.tenant_id = $1 \
+             AND ($2::uuid[] IS NULL OR o.id = ANY($2)) ORDER BY o.sort_order, o.created_at"
+        ))
+        .bind(tenant_id)
+        .bind(scope.as_deref())
+        .fetch_all(&state.pool)
+        .await?;
+        (rows, Vec::new(), None)
+    };
 
     // userCount is the number of associated accounts, matching tenant/monitor
     // totals. Employee/customer rows count as separate member relations only
     // in memberCount audit fields, never as two people or employee eligibility.
-    let org_ids: Vec<Uuid> = rows.iter().map(|r| r.id).collect();
-    let effective = effective_organization_fields(&state.pool, &org_ids).await?;
+    let org_ids: Vec<Uuid> = data_filter.iter().map(|r| r.id).collect();
+    let effective_ids = if business {
+        org_ids
+            .iter()
+            .zip(&business_flags)
+            .filter_map(|(id, (selectable, _))| selectable.then_some(*id))
+            .collect::<Vec<_>>()
+    } else {
+        org_ids.clone()
+    };
+    let effective = effective_organization_fields(&state.pool, &effective_ids).await?;
     let mut dept_counts: HashMap<Uuid, i64> = HashMap::new();
     let mut member_counts: HashMap<Uuid, i64> = HashMap::new();
-    if can_manage && !org_ids.is_empty() {
+    if can_manage && !business && !org_ids.is_empty() {
         let dept_rows: Vec<(Uuid, i64)> =
             sqlx::query_as("SELECT organization_id, COUNT(*) FROM departments WHERE organization_id = ANY($1) GROUP BY organization_id")
                 .bind(&org_ids)
@@ -378,30 +448,47 @@ async fn tree_handler(
         member_counts = member_rows.into_iter().collect();
     }
 
-    let items: Vec<Value> = rows
+    let items: Vec<Value> = data_filter
         .iter()
-        .map(|r| {
-            let mut v = if can_manage { org_json(r) } else {
+        .enumerate()
+        .map(|(index, r)| {
+            let (selectable, structural) = business_flags.get(index).copied().unwrap_or((false, true));
+            let mut v = if business && structural {
+                // 结构节点仅用于连接可选节点，不暴露联系方式、业务资料或统计。
+                json!({"id":r.id,"tenantId":r.tenant_id,"parentId":r.parent_id,"name":r.name})
+            } else if can_manage { org_json(r) } else {
                 json!({"id":r.id,"tenantId":r.tenant_id,"parentId":r.parent_id,"isRoot":r.parent_id.is_none(),
                     "name":r.name,"code":r.code,"organizationType":r.organization_type,
                     "status":r.status,"expiresAt":r.expires_at})
             };
-            append_effective_fields(&mut v, effective.get(&r.id));
+            if !business || !structural { append_effective_fields(&mut v, effective.get(&r.id)); }
+            if business {
+                v["selectable"] = json!(selectable);
+                v["structuralOnly"] = json!(structural);
+            }
             if scope.is_some() && r.id == user.org_id {
                 v["parentId"] = Value::Null;
+                if business {
+                    // 当前组织之外的上级不属于业务目录，也不暴露其类型。
+                    if let Some(object) = v.as_object_mut() { object.remove("parentOrganizationType"); }
+                }
             }
-            if can_manage {
+            if can_manage && (!business || !structural) {
                 v["departmentCount"] = json!(dept_counts.get(&r.id).copied().unwrap_or(0));
                 v["userCount"] = json!(member_counts.get(&r.id).copied().unwrap_or(0));
             }
             v
         })
         .collect();
+    // 附加字段及树形组装完成后再复核，不能在权限变化后返回旧范围。
+    if let Some(proof) = business_proof {
+        crate::permission_evaluation::revalidate(&state, &proof).await?;
+    }
     Ok(Json(Value::Array(tree::build_tree(items))))
 }
 
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct OrgBody {
     #[serde(flatten)]
     contact: Contact,

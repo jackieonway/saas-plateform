@@ -302,9 +302,6 @@ pub async fn initialize(pool: &PgPool, config: &crate::config::Config) -> anyhow
             grant_tenant_menu(&mut tx, tenant, button).await?;
             grant_org_menu(&mut tx, root, button).await?;
         }
-        if permission == "system:authorization" {
-            initialize_data_grant_permissions(&mut tx, system, menu, tenant, root, role).await?;
-        }
     }
     saas_platform_backend::database::permissions::initialize_in_tx(&mut tx).await?;
     tx.commit().await?;
@@ -809,7 +806,6 @@ pub async fn run(pool: &PgPool) -> anyhow::Result<()> {
         false,
     )
     .await?;
-    initialize_data_grant_permissions(&mut tx, sys, authz_mgmt, tenant, root, super_role).await?;
     initialize_auth_management_permissions(
         &mut tx,
         sys,
@@ -1085,63 +1081,6 @@ async fn initialize_auth_management_permissions(
         grant_tenant_menu(tx, tenant, button).await?;
         grant_org_menu(tx, organization, button).await?;
     }
-    Ok(())
-}
-
-async fn initialize_data_grant_permissions(
-    tx: &mut Transaction<'_, Postgres>,
-    system: Uuid,
-    parent: Uuid,
-    tenant: Uuid,
-    root: Uuid,
-    administrator_role: Uuid,
-) -> anyhow::Result<()> {
-    for (sort, (title, permission)) in [
-        ("维护公共策略", "system:data-policy:write"),
-        ("发布公共策略", "system:data-policy:publish"),
-        ("关联岗位策略", "system:position:data-policy"),
-        ("读取个人收缩", "system:member-customization:read"),
-        ("维护个人收缩", "system:member-customization:write"),
-        ("读取有效授权", "system:effective-authorization:read"),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let button = insert_menu(
-            tx,
-            system,
-            Some(parent),
-            "BUTTON",
-            title,
-            "",
-            "",
-            "",
-            permission,
-            sort as i32 + 1,
-            false,
-        )
-        .await?;
-        grant_role_menu(tx, administrator_role, button).await?;
-        grant_tenant_menu(tx, tenant, button).await?;
-        grant_org_menu(tx, root, button).await?;
-    }
-    let policy_page = insert_menu(
-        tx,
-        system,
-        None,
-        "MENU",
-        "数据权限",
-        "/system/data-policies",
-        "ShieldCheck",
-        "",
-        "system:data-policy:read",
-        19,
-        true,
-    )
-    .await?;
-    grant_role_menu(tx, administrator_role, policy_page).await?;
-    grant_tenant_menu(tx, tenant, policy_page).await?;
-    grant_org_menu(tx, root, policy_page).await?;
     Ok(())
 }
 

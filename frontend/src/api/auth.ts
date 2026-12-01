@@ -1,21 +1,14 @@
-import { api, logoutPlatformSession, qs, switchPlatformContext } from "@/lib/api"
+import { api, qs } from "@/lib/api"
 import { capturePlatformSessionFence } from "@/stores/auth"
 import type { SessionFence } from "@/stores/auth"
 import type {
   LoginHistoryPage,
-  MenuNode,
   MySessionsResp,
   PermissionsResp,
   ProfileResp,
 } from "./types"
 
 export const authApi = {
-  /** 已登录会话中切换组织 */
-  switchContext: (organizationId: string, membershipId: string, token: string) => {
-    const sessionFence = capturePlatformSessionFence(token)
-    return switchPlatformContext(organizationId, membershipId, sessionFence)
-  },
-
   profile: (bearer?: string, signal?: AbortSignal) => api.get<ProfileResp>("/api/auth/profile", {
     bearer, signal, sessionFence: bearer === undefined ? undefined : capturePlatformSessionFence(bearer),
   }),
@@ -28,8 +21,6 @@ export const authApi = {
   permissions: (bearer?: string, signal?: AbortSignal) => api.get<PermissionsResp>("/api/auth/permissions", {
     bearer, signal, sessionFence: bearer === undefined ? undefined : capturePlatformSessionFence(bearer),
   }),
-
-  logout: async () => ({ ok: await logoutPlatformSession() }),
 
   changePassword: (oldPassword: string, newPassword: string, sessionFence?: SessionFence) =>
     api.put<{ ok: boolean }>("/api/auth/password", { oldPassword, newPassword }, { sessionFence }),

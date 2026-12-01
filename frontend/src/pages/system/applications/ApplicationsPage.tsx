@@ -205,7 +205,7 @@ export default function ApplicationsPage() {
               {isMicroApp(a) && (
                 <Button variant="ghost" size="sm" className="w-full text-muted-foreground" onClick={() => openSetup(a, "release")}>
                   <Rocket className="size-3.5" />
-                  配置入口 / 发布版本
+                  配置应用入口
                 </Button>
               )}
 
@@ -228,7 +228,7 @@ export default function ApplicationsPage() {
                     {isMicroApp(a) && (
                       <DropdownMenuItem onClick={() => openSetup(a, "release")}>
                         <Rocket className="size-4" />
-                        配置入口 / 发布版本
+                        配置应用入口
                       </DropdownMenuItem>
                     )}
                     <DropdownMenuSeparator />
@@ -283,7 +283,7 @@ function OnboardingGuide({ onCreate }: { onCreate: () => void }) {
       <div>
         <p className="flex items-center gap-2 text-sm font-semibold"><CheckCircle2 className="size-4 text-primary" />从一个首页开始接入</p>
         <p className="mt-2 text-sm leading-relaxed text-muted-foreground">名称与编码 → 配置应用入口 → 检查接入结果</p>
-        <p className="mt-1 text-xs leading-relaxed text-muted-foreground">新建应用默认仅允许员工。创建后可在「身份准入」中独立设置员工与客户集合，再配置入口与发布版本。</p>
+        <p className="mt-1 text-xs leading-relaxed text-muted-foreground">新建应用默认仅允许员工。创建后可在「身份准入」中独立设置员工与客户集合，再配置应用入口。</p>
       </div>
       <Button variant="outline" className="shrink-0" onClick={onCreate}>开始接入<ArrowRight className="size-4" /></Button>
     </div>

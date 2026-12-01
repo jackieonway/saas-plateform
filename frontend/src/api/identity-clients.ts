@@ -13,7 +13,7 @@ import type {
 
 // The browser owns the operation before dispatch, so losing the entire HTTP
 // response cannot lose the only handle for querying an already committed write.
-export async function identityMutation<T>(action: IdentityOperationAction, label: string, run: (operationId: string) => Promise<T>): Promise<T> {
+async function identityMutation<T>(action: IdentityOperationAction, label: string, run: (operationId: string) => Promise<T>): Promise<T> {
   const pending = beginIdentityOperation(action, label)
   const { operationId } = pending
   try {
@@ -54,9 +54,4 @@ export const identityClientsApi = {
     api.get<UnifiedClientOperation>(`/api/identity/client-operations/${encodeURIComponent(id)}`),
   applicationProjection: (id: string) =>
     api.get<ApplicationAuthProjection>(`/api/identity/applications/${encodeURIComponent(id)}/projection`),
-  projectApplication: (id: string, expectedProjectionVersion: number | null, approvedScopes: string[]) =>
-    identityMutation("update", id, operationId => api.put<ApplicationAuthProjection>(`/api/identity/applications/${encodeURIComponent(id)}/projection`, {
-      expectedProjectionVersion,
-      approvedScopes,
-    }, { operationId })),
 }

@@ -21,8 +21,6 @@ pub mod monitor;
 pub mod notifications;
 mod onboarding;
 pub mod organizations;
-#[cfg(test)]
-mod permission_source_tests;
 mod platform_settings;
 pub mod positions;
 pub mod regions;
@@ -71,13 +69,10 @@ pub fn api_router_for_deployment(identity_remote: bool) -> Router<AppState> {
         .merge(crate::micro_proxy::routes())
         .merge(application_releases::routes())
         .merge(application_setup::routes())
-        .merge(crate::managed_deployments::routes())
-        .merge(crate::artifact_distribution::routes())
         .merge(retention::routes())
         .merge(app_context::routes())
         .merge(app_members::routes())
         .merge(app_organizations::routes())
-        .merge(crate::data_policies::routes())
         .merge(crate::interface_catalog::routes())
         .merge(menus::routes())
         .merge(maps::routes())
@@ -87,6 +82,7 @@ pub fn api_router_for_deployment(identity_remote: bool) -> Router<AppState> {
         .merge(users::routes())
         .merge(crate::membership_lifecycle::routes())
         .merge(crate::membership_relation_management::routes())
+        .merge(crate::customer_responsibility::routes())
         .merge(roles::routes())
         .merge(regions::routes())
         .merge(search::routes())
@@ -100,7 +96,7 @@ pub fn api_router_for_deployment(identity_remote: bool) -> Router<AppState> {
 
 #[cfg(test)]
 #[tokio::test]
-async fn retired_relationship_and_data_grant_routes_are_absent() {
+async fn retired_relationship_and_data_permission_routes_are_absent() {
     use axum::{body::Body, http::Request};
     use tower::ServiceExt;
     let pool = sqlx::postgres::PgPoolOptions::new()
@@ -111,8 +107,8 @@ async fn retired_relationship_and_data_grant_routes_are_absent() {
     for (method, path) in [
         ("GET", "/api/data-grants"),
         ("PATCH", "/api/data-grants"),
-        ("GET", "/api/data-grants/options"),
-        ("POST", "/api/data-grants/preview"),
+        ("GET", "/api/data-policies"),
+        ("GET", "/api/data-policies/catalog"),
         (
             "GET",
             "/api/roles/019a0000-0000-7000-8000-000000000001/users",

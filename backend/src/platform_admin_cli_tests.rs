@@ -297,31 +297,6 @@ async fn user(
     Ok((id, membership))
 }
 
-async fn role(pool: &PgPool, tenant: Uuid, org: Uuid, user: Uuid, menus: &[Uuid]) -> Result<Uuid> {
-    let role = sqlx::query_scalar(
-        "INSERT INTO roles(tenant_id,organization_id,name,code,id) VALUES($1,$2,$3,$3,$4) RETURNING id",
-    )
-    .bind(tenant)
-    .bind(org)
-    .bind(format!("phase25-role-{}", crate::util::uuid7::new_uuid().simple()))
-    .bind(crate::util::uuid7::new_uuid()).fetch_one(pool)
-    .await?;
-    sqlx::query("INSERT INTO user_roles(user_id,role_id,organization_id) VALUES($1,$2,$3)")
-        .bind(user)
-        .bind(role)
-        .bind(org)
-        .execute(pool)
-        .await?;
-    for menu in menus {
-        sqlx::query("INSERT INTO role_menus(role_id,menu_id) VALUES($1,$2)")
-            .bind(role)
-            .bind(menu)
-            .execute(pool)
-            .await?;
-    }
-    Ok(role)
-}
-
 async fn session(pool: &PgPool, user: Uuid, tenant: Uuid, org: Uuid) -> Result<String> {
     crate::sso_test_fixture::token(pool, user, tenant, org, SECRET).await
 }
@@ -387,7 +362,7 @@ fn uuid(value: &Value, field: &str) -> Result<Uuid> {
         .ok_or_else(|| anyhow!("CLI output omitted valid {field}"))
 }
 
-fn config(artifact_origin: &str, policy: &Value) -> Result<Config> {
+fn config(artifact_origin: &str) -> Result<Config> {
     Config::from_values(&HashMap::from([
         ("APPLICATION_ENVIRONMENT".into(), "development".into()),
         (
@@ -397,18 +372,11 @@ fn config(artifact_origin: &str, policy: &Value) -> Result<Config> {
         ("JWT_SECRET".into(), SECRET.into()),
         ("MICRO_GATEWAY_ORIGIN".into(), artifact_origin.into()),
         ("MICRO_ALLOWED_ORIGINS".into(), artifact_origin.into()),
-        ("DATA_GRANT_POLICY".into(), policy.to_string()),
     ]))
 }
 
-async fn platform(
-    pool: &PgPool,
-    artifact_origin: &str,
-    policy: &Value,
-    log: &Requests,
-) -> Result<Server> {
-    let state =
-        crate::sso_test_fixture::state(pool.clone(), Arc::new(config(artifact_origin, policy)?));
+async fn platform(pool: &PgPool, artifact_origin: &str, log: &Requests) -> Result<Server> {
+    let state = crate::sso_test_fixture::state(pool.clone(), Arc::new(config(artifact_origin)?));
     let router = crate::routes::api_router()
         .layer(middleware::from_fn_with_state(
             state.clone(),
@@ -439,65 +407,6 @@ async fn artifact(uri: Uri) -> Response {
     }
 }
 
-struct Reply {
-    status: StatusCode,
-    body: Value,
-    request_id: Uuid,
-}
-
-#[derive(sqlx::FromRow)]
-struct GrantAudit {
-    user_id: Uuid,
-    tenant_id: Option<Uuid>,
-    organization_id: Option<Uuid>,
-    application_id: Option<Uuid>,
-    detail: String,
-}
-
-async fn http(origin: &str, token: &str, method: Method, path: &str, body: Value) -> Result<Reply> {
-    let request_id = crate::util::uuid7::new_uuid();
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(30))
-        .build()?;
-    let mut request = client
-        .request(method, format!("{origin}{path}"))
-        .bearer_auth(token)
-        .header("x-request-id", request_id.to_string());
-    if !body.is_null() {
-        request = request
-            .header(header::CONTENT_TYPE, "application/json")
-            .body(serde_json::to_vec(&body)?);
-    }
-    let response = request
-        .send()
-        .await
-        .map_err(|_| anyhow!("owned Phase25 HTTP request failed"))?;
-    ensure!(
-        response
-            .headers()
-            .get("x-request-id")
-            .and_then(|v| v.to_str().ok())
-            == Some(request_id.to_string().as_str()),
-        "real platform lost request ID"
-    );
-    let status = response.status();
-    let bytes = response
-        .bytes()
-        .await
-        .map_err(|_| anyhow!("owned Phase25 HTTP response incomplete"))?;
-    ensure!(
-        bytes.len() <= 2 * 1024 * 1024,
-        "owned HTTP response exceeded budget"
-    );
-    Ok(Reply {
-        status,
-        body: serde_json::from_slice(&bytes).unwrap_or(Value::Null),
-        request_id,
-    })
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires explicit owned TEST_DATABASE_URL and prebuilt absolute PHASE25_CLI_BIN"]
 async fn real_cli_platform_round_trip() -> Result<()> {
@@ -521,13 +430,7 @@ async fn run_live(pool: &PgPool, binary: &Path) -> Result<()> {
     let files = Files::create()?;
     let log = Requests::default();
     let artifacts = Server::start(Router::new().route("/{*path}", get(artifact))).await?;
-    let server = platform(
-        pool,
-        &artifacts.origin,
-        &json!({"applications":[],"managementScopes":[]}),
-        &log,
-    )
-    .await?;
+    let server = platform(pool, &artifacts.origin, &log).await?;
     let result = bootstrap_and_releases(
         pool,
         binary,
@@ -592,8 +495,6 @@ async fn bootstrap_and_releases(
         "system:user",
         "system:role",
         "system:authorization",
-        "system:data-grant:read",
-        "system:data-grant:write",
     ] {
         // Business bootstrap needs application/menu administration only.
         let (kind, path, visible) = ("BUTTON", "", false);
@@ -671,8 +572,6 @@ async fn bootstrap_and_releases(
     );
     // Identity client ownership is administered by the canonical identity registry;
     // business bootstrap never claims or mutates a client registration.
-    let other: Uuid = sqlx::query_scalar("INSERT INTO applications(name,code,id) VALUES('Other owned app','phase25-other',$1) RETURNING id")
-        .bind(crate::util::uuid7::new_uuid()).fetch_one(pool).await?;
     let read = uuid(&first["menuIds"], "ticket:read")?;
     sqlx::query("UPDATE menus SET path='/phase25-conflicting-menu' WHERE id=$1")
         .bind(read)
@@ -775,347 +674,14 @@ async fn bootstrap_and_releases(
         release_state == (2, 0, 0),
         "URL workflow installed ZIP artifacts or did not preflight both versions"
     );
-    grant_round_trip(
-        pool,
-        &cli,
-        GrantSetup {
-            app,
-            menus: &first["menuIds"],
-            other,
-            platform_tenant,
-            root,
-            child,
-            actor,
-            management: &management,
-        },
-        artifact_origin,
-        log,
-    )
-    .await?;
-    let counts: (i64, i64, i64, i64) = sqlx::query_as("SELECT (SELECT count(*) FROM applications WHERE code='work-orders'),(SELECT count(*) FROM menus WHERE application_id=$1),(SELECT count(*) FROM application_releases WHERE application_id=$1),(SELECT count(*) FROM audit_logs WHERE action='DATA_GRANT_CHANGE')").bind(app).fetch_one(pool).await?;
+    let counts: (i64, i64, i64) = sqlx::query_as("SELECT (SELECT count(*) FROM applications WHERE code='work-orders'),(SELECT count(*) FROM menus WHERE application_id=$1),(SELECT count(*) FROM application_releases WHERE application_id=$1)").bind(app).fetch_one(pool).await?;
     eprintln!(
         "PHASE25_LIVE_DATABASE {}",
-        json!({"bootstrapApplications":counts.0,"bootstrapMenus":counts.1,"urlReleases":counts.2,"zipArtifacts":0,"grantAudits":counts.3,"actualClientIdAssociated":true,"grantWritesOnlyViaHttp":true})
+        json!({"bootstrapApplications":counts.0,"bootstrapMenus":counts.1,"urlReleases":counts.2,"zipArtifacts":0,"actualClientIdAssociated":true})
     );
     eprintln!(
         "PHASE25_LIVE_RESULT {}",
         json!({"schemaVersion":1,"passed":CHECKS.len(),"failed":0,"skipped":0,"checks":CHECKS.map(|id|json!({"id":id,"status":"PASS"}))})
-    );
-    Ok(())
-}
-
-struct GrantSetup<'a> {
-    app: Uuid,
-    menus: &'a Value,
-    other: Uuid,
-    platform_tenant: Uuid,
-    root: Uuid,
-    child: Uuid,
-    actor: Uuid,
-    management: &'a [Uuid],
-}
-
-fn grant_path(target: &Value) -> Result<String> {
-    Ok(format!(
-        "/api/data-grants?tenantId={}&organizationId={}&userId={}&membershipId={}&applicationId={}",
-        uuid(target, "tenantId")?,
-        uuid(target, "organizationId")?,
-        uuid(target, "userId")?,
-        uuid(target, "membershipId")?,
-        uuid(target, "applicationId")?
-    ))
-}
-
-async fn grant_round_trip(
-    pool: &PgPool,
-    cli: &Cli<'_>,
-    setup: GrantSetup<'_>,
-    artifact_origin: &str,
-    log: &Requests,
-) -> Result<()> {
-    let GrantSetup {
-        app,
-        menus,
-        other,
-        platform_tenant,
-        root,
-        child,
-        actor,
-        management,
-    } = setup;
-    let business = tenant(pool, "phase25-business", false).await?;
-    let business_root = org(pool, business, None, "Phase25 business root").await?;
-    let branch = org(
-        pool,
-        business,
-        Some(business_root),
-        "Phase25 business branch",
-    )
-    .await?;
-    let descendant = org(pool, business, Some(branch), "Phase25 business descendant").await?;
-    let sibling = org(
-        pool,
-        business,
-        Some(business_root),
-        "Phase25 business sibling",
-    )
-    .await?;
-    let (business_user, membership) = user(pool, "phase25-business-user", false, branch).await?;
-    user(pool, "phase25-assignee", false, branch).await?;
-    let (descendant_user, _) = user(pool, "phase25-descendant-assignee", false, descendant).await?;
-    user(pool, "phase25-sibling-assignee", false, sibling).await?;
-    let all_menus: Vec<Uuid> = menus
-        .as_object()
-        .ok_or_else(|| anyhow!("bootstrap menu IDs absent"))?
-        .values()
-        .map(|value| {
-            value
-                .as_str()
-                .and_then(|id| id.parse().ok())
-                .ok_or_else(|| anyhow!("invalid bootstrap menu ID"))
-        })
-        .collect::<Result<_>>()?;
-    authorize(
-        pool,
-        business,
-        &[business_root, branch, descendant, sibling],
-        app,
-        &all_menus,
-    )
-    .await?;
-    let business_role = role(
-        pool,
-        business,
-        branch,
-        business_user,
-        &[
-            uuid(menus, "root")?,
-            uuid(menus, "ticket:create")?,
-            uuid(menus, "ticket:update")?,
-        ],
-    )
-    .await?;
-    let mut identities = Vec::new();
-    let mut identity_users = Vec::new();
-    ensure!(
-        management.len() >= 2,
-        "data-grant fixture management permissions missing"
-    );
-    let (common_permissions, grant_permissions) = management.split_at(management.len() - 2);
-    for (name, selected) in [
-        ("reader", vec![grant_permissions[0]]),
-        ("writer", vec![grant_permissions[1]]),
-        ("plain", vec![]),
-    ] {
-        let (id, _) = user(pool, &format!("phase25-{name}"), false, root).await?;
-        let mut allowed = common_permissions.to_vec();
-        allowed.extend(selected);
-        role(pool, platform_tenant, root, id, &allowed).await?;
-        identity_users.push(id);
-        identities.push(session(pool, id, platform_tenant, root).await?);
-    }
-    sqlx::query("INSERT INTO memberships(user_id,organization_id,id) VALUES($1,$2,$3)")
-        .bind(actor)
-        .bind(child)
-        .bind(crate::util::uuid7::new_uuid())
-        .execute(pool)
-        .await?;
-    let child_admin = session(pool, actor, platform_tenant, child).await?;
-    let policy = json!({"applications":[{"applicationId":app,"capabilities":[
-        {"resource":"ticket","action":"create","scopes":["SELF","ORG","ORG_SUBTREE"]},
-        {"resource":"ticket","action":"update","scopes":["ORG"]}],
-        "memberLookups":[{"resource":"ticket","action":"create"},{"resource":"ticket","action":"update"}]}],
-        "managementScopes":[{"tenantId":business,"organizationId":branch,"includeDescendants":true,"read":true,"write":true}]});
-    let server = platform(pool, artifact_origin, &policy, log).await?;
-    let live_cli = Cli {
-        origin: &server.origin,
-        ..*cli
-    };
-    let target = json!({"tenantId":business,"organizationId":branch,"userId":business_user,"membershipId":membership,"applicationId":app});
-    let path = grant_path(&target)?;
-    let manifest = json!({"schemaVersion":"1.0","applicationCode":"work-orders","applicationId":app,"menuIds":menus,
-        "targets":[{"tenantId":business,"organizationId":branch,"roleId":business_role,"userId":business_user,"membershipId":membership,
-            "permissions":["ticket:create","ticket:update"],"dataGrants":[{"resource":"ticket","action":"create","scope":"ORG_SUBTREE"}]}]});
-    let manifest_file = cli.files.json("grants", &manifest)?;
-    let result = async {
-        let before = snapshot(pool).await?;
-        let requests = log.lock().expect("owned recorder").len();
-        for command in ["grants-plan", "grants-apply"] {
-            let planned = live_cli.call(&[command, "--manifest", &manifest_file], None).await?;
-            ensure!(planned["writes"] == false && planned["offline"] == true, "grant plan omitted explicit offline/no-write result");
-        }
-        ensure!(snapshot(pool).await? == before && log.lock().expect("owned recorder").len() == requests, "grant plan/no-apply made HTTP calls or changed state");
-        let initial = http(&server.origin, cli.bearer, Method::GET, &path, Value::Null).await?;
-        ensure!(initial.status == StatusCode::OK && initial.body["grants"] == json!([]), "fixture data grants were not initially empty");
-        let edit = |version: &Value, action: &str, scope: &str| json!({"target":target,"expectedVersion":version,
-            "upsert":[{"resource":"ticket","action":action,"scope":scope}],"remove":[]});
-        // Exercise the actual API's distinct permissions before involving CLI preconditions.
-        let read = http(&server.origin, &identities[0], Method::GET, &path, Value::Null).await?;
-        ensure!(read.status == StatusCode::OK, "independent read permission could not read real target");
-        for token in [&identities[0], &identities[2], &child_admin] {
-            for (method, endpoint) in [(Method::POST, "/api/data-grants/preview"), (Method::PATCH, "/api/data-grants")] {
-                let denied = http(&server.origin, token, method, endpoint, edit(&initial.body["version"], "create", "ORG_SUBTREE")).await?;
-                ensure!(denied.status == StatusCode::FORBIDDEN, "reader/unprivileged/child administrator bypassed real grant API");
-            }
-        }
-        ensure!(http(&server.origin, &identities[1], Method::GET, &path, Value::Null).await?.status == StatusCode::FORBIDDEN, "write permission implied read");
-        ensure!(http(&server.origin, &identities[1], Method::POST, "/api/data-grants/preview", edit(&initial.body["version"], "create", "ORG_SUBTREE")).await?.status == StatusCode::FORBIDDEN, "write-only permission bypassed preview's independent read requirement");
-        for token in [&identities[0], &identities[1], &identities[2], &child_admin] {
-            let denied_cli = Cli { bearer: token, ..live_cli };
-            let denied = denied_cli.call(&["grants-apply", "--manifest", &manifest_file, "--apply"], Some("HTTP_ERROR")).await?;
-            ensure!(denied["status"] == 403, "denied grant CLI did not retain the actual platform 403");
-        }
-        ensure!(sqlx::query_scalar::<_, i64>("SELECT count(*) FROM membership_data_grants").fetch_one(pool).await? == 0, "denied CLI granted data scope");
-        let foreign_menu: Uuid = sqlx::query_scalar("INSERT INTO menus(application_id,title,type,permission,id) VALUES($1,'Foreign ticket read','BUTTON','ticket:read',$2) RETURNING id").bind(other).bind(crate::util::uuid7::new_uuid()).fetch_one(pool).await?;
-        let mut bad = manifest.clone();
-        bad["menuIds"]["ticket:read"] = json!(foreign_menu);
-        let cross_app = cli.files.json("grants-cross-app", &bad)?;
-        live_cli.call(&["grants-apply", "--manifest", &cross_app, "--apply"], Some("GRANT_PRECONDITION_FAILED")).await?;
-        let mut wrong_member = manifest.clone();
-        wrong_member["targets"][0]["userId"] = json!(descendant_user);
-        let wrong_member = cli.files.json("grants-wrong-membership", &wrong_member)?;
-        live_cli.call(&["grants-apply", "--manifest", &wrong_member, "--apply"], Some("GRANT_PRECONDITION_FAILED")).await?;
-        let business_session = session(pool, business_user, business, branch).await?;
-        let issued = http(&server.origin, &business_session, Method::POST, "/api/apps/session-token", json!({"appCode":"work-orders"})).await?;
-        ensure!(issued.status == StatusCode::CREATED, "could not issue real non-super application token");
-        let token = issued.body["accessToken"].as_str().ok_or_else(|| anyhow!("real app token missing"))?;
-        let context_path = "/api/apps/work-orders/context";
-        let member_path = |organization: Uuid| format!("/api/apps/work-orders/members?resource=ticket&action=create&organizationId={organization}");
-        let before_context = http(&server.origin, token, Method::GET, context_path, Value::Null).await?;
-        ensure!(before_context.status == StatusCode::OK && before_context.body["dataGrants"] == json!([]), "business app had an implicit grant");
-        ensure!(http(&server.origin, token, Method::GET, &member_path(branch), Value::Null).await?.status == StatusCode::FORBIDDEN, "business member API accepted absent data grant");
-        let applied = live_cli.call(&["grants-apply", "--manifest", &manifest_file, "--apply"], None).await?;
-        ensure!(applied["mode"] == "APPLIED", "grant apply was not explicit");
-        functional_authorization_round_trip(pool, &live_cli, app, menus, log).await?;
-        let granted = http(&server.origin, cli.bearer, Method::GET, &path, Value::Null).await?;
-        ensure!(granted.status == StatusCode::OK && granted.body["target"] == target && granted.body["grants"].as_array().is_some_and(|v| v.len() == 1 && v[0]["scope"] == "ORG_SUBTREE"), "CLI did not apply exact direct-membership scope");
-        let grant_id = granted.body["grants"][0]["id"].clone();
-        let identity: (Uuid, Uuid, Uuid, Uuid, String) = sqlx::query_as("SELECT g.membership_id,m.user_id,m.organization_id,g.application_id,g.scope_type FROM membership_data_grants g JOIN memberships m ON m.id=g.membership_id WHERE g.membership_id=$1")
-            .bind(membership).fetch_one(pool).await?;
-        ensure!(identity == (membership, business_user, branch, app, "ORG_SUBTREE".into()), "actual SQL grant identity diverged from exact target");
-        let same = live_cli.call(&["grants-apply", "--manifest", &manifest_file, "--apply"], None).await?;
-        ensure!(same["mode"] == "APPLIED" && sqlx::query_scalar::<_, i64>("SELECT count(*) FROM audit_logs WHERE action='DATA_GRANT_CHANGE'").fetch_one(pool).await? == 1, "same grant apply rewrote data grants or audit");
-        let mut conflicting_scope = manifest.clone();
-        conflicting_scope["targets"][0]["dataGrants"][0]["scope"] = json!("SELF");
-        let scope_file = cli.files.json("grants-scope-conflict", &conflicting_scope)?;
-        live_cli.call(&["grants-apply", "--manifest", &scope_file, "--apply"], Some("GRANT_SCOPE_CONFLICT")).await?;
-        let unchanged = http(&server.origin, cli.bearer, Method::GET, &path, Value::Null).await?;
-        ensure!(unchanged.body["version"] == granted.body["version"] && unchanged.body["grants"][0]["id"] == grant_id, "add-only grant scope conflict changed state");
-        let context = http(&server.origin, token, Method::GET, context_path, Value::Null).await?;
-        ensure!(context.status == StatusCode::OK && context.body["contextVersion"] != before_context.body["contextVersion"]
-            && context.body["dataGrants"].as_array().is_some_and(|v| v.iter().any(|g| g["scope"] == "ORG_SUBTREE" && g["subjectUserId"] == business_user.to_string() && g["tenantId"] == business.to_string())), "same app token retained stale or wrong-subject context");
-        ensure!(http(&server.origin, token, Method::GET, &member_path(branch), Value::Null).await?.status == StatusCode::OK
-            && http(&server.origin, token, Method::GET, &member_path(descendant), Value::Null).await?.status == StatusCode::OK
-            && http(&server.origin, token, Method::GET, &member_path(sibling), Value::Null).await?.status == StatusCode::NOT_FOUND, "actual business member requests escaped or lost organization subtree scope");
-        ensure!(http(&server.origin, &business_session, Method::GET, &path, Value::Null).await?.status == StatusCode::FORBIDDEN, "business grant implied management permission");
-        let writer = http(&server.origin, &identities[1], Method::PATCH, "/api/data-grants", edit(&granted.body["version"], "update", "ORG")).await?;
-        ensure!(writer.status == StatusCode::OK && writer.body["grants"].as_array().is_some_and(|v| v.len() == 2), "independent write-only permission failed formal PATCH or replaced omitted action");
-        let deleted = http(&server.origin, cli.bearer, Method::PATCH, "/api/data-grants",
-            json!({"target":target,"expectedVersion":writer.body["version"],"upsert":[],"remove":[{"resource":"ticket","action":"create"}]})).await?;
-        ensure!(deleted.status == StatusCode::OK, "formal grant removal failed");
-        let revoked = http(&server.origin, token, Method::GET, context_path, Value::Null).await?;
-        ensure!(revoked.body["contextVersion"] != context.body["contextVersion"]
-            && http(&server.origin, token, Method::GET, &member_path(branch), Value::Null).await?.status == StatusCode::FORBIDDEN, "next business request retained revoked grant");
-        let records = log.lock().expect("owned recorder").clone();
-        let writes: Vec<_> = records.iter().filter(|r| r.method == Method::PATCH && r.path == "/api/data-grants" && r.status == StatusCode::OK).collect();
-        ensure!(writes.len() == 3 && records.iter().any(|r| r.method == Method::POST && r.path == "/api/data-grants/preview" && r.status == StatusCode::OK), "CLI grant flow omitted formal preview/PATCH or rewrote no-op");
-        for request in writes {
-            let request_id = request.request_id.ok_or_else(|| anyhow!("grant HTTP mutation lost request ID"))?;
-            let rows: Vec<GrantAudit> = sqlx::query_as("SELECT user_id,tenant_id,organization_id,application_id,detail FROM audit_logs WHERE action='DATA_GRANT_CHANGE' AND request_id=$1")
-                .bind(request_id).fetch_all(pool).await?;
-            let expected_actor = if request_id == writer.request_id { identity_users[1] } else { actor };
-            ensure!(rows.len() == 1 && rows[0].user_id == expected_actor && rows[0].tenant_id == Some(business) && rows[0].organization_id == Some(branch) && rows[0].application_id == Some(app), "real grant audit missing exact actor/target/request binding");
-            let detail: Value = serde_json::from_str(&rows[0].detail)?;
-            ensure!(detail["before"]["target"] == target && detail["after"]["target"] == target, "grant audit lost direct membership snapshot");
-            for secret in [SECRET, CLIENT_SECRET, cli.bearer, &business_session, token] {
-                ensure!(!rows[0].detail.contains(secret), "grant audit exposed fixture secret");
-            }
-        }
-        let writer_audit: i64 = sqlx::query_scalar("SELECT count(*) FROM audit_logs WHERE action='DATA_GRANT_CHANGE' AND request_id=$1").bind(writer.request_id).fetch_one(pool).await?;
-        let removal_audit: i64 = sqlx::query_scalar("SELECT count(*) FROM audit_logs WHERE action='DATA_GRANT_CHANGE' AND request_id=$1 AND user_id=$2").bind(deleted.request_id).bind(actor).fetch_one(pool).await?;
-        ensure!(writer_audit == 1 && removal_audit == 1, "read/write-specific HTTP audit did not persist");
-        let membership_after: Uuid = sqlx::query_scalar("SELECT id FROM memberships WHERE user_id=$1 AND organization_id=$2").bind(business_user).bind(branch).fetch_one(pool).await?;
-        ensure!(membership_after == membership, "grant apply replaced actual direct membership UUID");
-        Ok(())
-    }.await;
-    let shutdown = server.close().await;
-    result?;
-    shutdown
-}
-
-async fn functional_authorization_round_trip(
-    pool: &PgPool,
-    cli: &Cli<'_>,
-    app: Uuid,
-    menus: &Value,
-    log: &Requests,
-) -> Result<()> {
-    // A separate unprovisioned target exercises all four functional PUT paths.
-    // Main negative grant fixtures stay fully provisioned so rejected calls cannot
-    // be mistaken for data-grant writes after unrelated partial provisioning.
-    let tenant = tenant(pool, "phase25-new-customer", false).await?;
-    let organization = org(pool, tenant, None, "Phase25 new customer root").await?;
-    let (user, membership) = user(pool, "phase25-new-customer-user", false, organization).await?;
-    let role: Uuid = sqlx::query_scalar("INSERT INTO roles(tenant_id,organization_id,name,code,id) VALUES($1,$2,'Phase25 unprovisioned role','phase25-unprovisioned',$3) RETURNING id")
-        .bind(tenant).bind(organization).bind(crate::util::uuid7::new_uuid()).fetch_one(pool).await?;
-    let manifest = json!({"schemaVersion":"1.0","applicationCode":"work-orders","applicationId":app,"menuIds":menus,
-        "targets":[{"tenantId":tenant,"organizationId":organization,"roleId":role,"userId":user,"membershipId":membership,
-            "permissions":["ticket:create"],"dataGrants":[]}]});
-    let path = cli.files.json("functional-grants", &manifest)?;
-    let applied = cli
-        .call(&["grants-apply", "--manifest", &path, "--apply"], None)
-        .await?;
-    let completed = applied["completed"]
-        .as_array()
-        .ok_or_else(|| anyhow!("functional grant completed operations absent"))?;
-    for kind in [
-        "TENANT_AUTHORIZATION",
-        "ORGANIZATION_AUTHORIZATION",
-        "ROLE_MENUS",
-        "ROLE_USERS",
-    ] {
-        ensure!(
-            completed.iter().filter(|op| op["kind"] == kind).count() == 1,
-            "functional grant did not execute {kind} exactly once"
-        );
-    }
-    ensure!(
-        completed.len() == 4,
-        "functional-only provisioning executed an unexpected operation"
-    );
-    let expected_paths = [
-        format!("/api/tenants/{tenant}/authorizations"),
-        format!("/api/organizations/{organization}/authorizations"),
-        format!("/api/roles/{role}/menus"),
-        format!("/api/roles/{role}/users"),
-    ];
-    for path in expected_paths {
-        ensure!(
-            log.lock()
-                .expect("owned recorder")
-                .iter()
-                .filter(|request| request.method == Method::PUT
-                    && request.path == path
-                    && request.status == StatusCode::OK)
-                .count()
-                == 1,
-            "functional grant did not use the actual successful management PUT"
-        );
-    }
-    let state: (i64, i64, i64, i64, i64, Uuid) = sqlx::query_as("SELECT (SELECT count(*) FROM tenant_applications WHERE tenant_id=$1 AND application_id=$2),(SELECT count(*) FROM organization_applications WHERE organization_id=$3 AND application_id=$2),(SELECT count(*) FROM tenant_menus WHERE tenant_id=$1),(SELECT count(*) FROM organization_menus WHERE organization_id=$3),(SELECT count(*) FROM role_menus WHERE role_id=$4),(SELECT id FROM memberships WHERE user_id=$5 AND organization_id=$3)")
-        .bind(tenant).bind(app).bind(organization).bind(role).bind(user).fetch_one(pool).await?;
-    ensure!(
-        state == (1, 1, 2, 2, 2, membership),
-        "functional management API SQL results or direct membership diverged"
-    );
-    ensure!(sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM user_roles WHERE user_id=$1 AND role_id=$2 AND organization_id=$3)").bind(user).bind(role).bind(organization).fetch_one(pool).await?, "functional grant did not assign the actual role user");
-    let before = snapshot(pool).await?;
-    let again = cli
-        .call(&["grants-apply", "--manifest", &path, "--apply"], None)
-        .await?;
-    ensure!(
-        again["completedCount"] == 0 && snapshot(pool).await? == before,
-        "repeated functional grant rewrote current authorization sets"
     );
     Ok(())
 }

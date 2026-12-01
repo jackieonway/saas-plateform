@@ -1,5 +1,5 @@
 use crate::error::AppError;
-use crate::extractors::{bearer_token, ApiJson, CurrentUser, RequirePermission};
+use crate::extractors::{bearer_token, ApiJson, CurrentUser};
 use crate::notification_context::NotificationContext;
 use crate::notifications::{self, valid_type, PublishBody, Publisher, Target};
 use crate::routes::{page_json, paging};
@@ -29,7 +29,6 @@ pub fn routes() -> Router<AppState> {
             "/api/notifications",
             get(list).post(send).delete(batch_remove),
         )
-        .route("/api/notifications/legacy", get(legacy))
         .route("/api/notifications/socket-context", get(socket_context))
         .route(
             "/api/internal/notifications/context-proof",
@@ -259,32 +258,6 @@ async fn detail(
     user.revalidate(&state.pool).await?;
     Ok(Json(json!(
         row.ok_or_else(|| AppError::not_found("通知不存在"))?
-    )))
-}
-
-async fn legacy(
-    State(state): State<AppState>,
-    user: CurrentUser,
-    Query(params): Query<HashMap<String, String>>,
-) -> Result<Json<Value>, AppError> {
-    state.require_platform(&user).await?;
-    RequirePermission("system:audit")
-        .check(&state, &user)
-        .await?;
-    let (page, size, offset) = paging(&params);
-    let total: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM notifications WHERE source_kind='LEGACY' OR recipient_membership_id IS NULL")
-            .fetch_one(&state.pool)
-            .await?;
-    let records: Vec<NotificationRow> = sqlx::query_as(&format!(
-        "SELECT {COLUMNS} FROM notifications n LEFT JOIN notification_publications p ON p.id=n.publication_id \
-         WHERE n.source_kind='LEGACY' OR n.recipient_membership_id IS NULL ORDER BY n.created_at DESC,n.id LIMIT $1 OFFSET $2"))
-        .bind(size).bind(offset).fetch_all(&state.pool).await?;
-    Ok(Json(page_json(
-        records.into_iter().map(|r| json!(r)).collect(),
-        total,
-        page,
-        size,
     )))
 }
 

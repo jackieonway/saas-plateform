@@ -263,15 +263,8 @@ async fn publisher_access(
                 "无当前应用 notification:publish 操作权限",
             ));
         }
-        let scope = context["dataGrants"]
-            .as_array()
-            .and_then(|grants| {
-                grants.iter().find(|grant| {
-                    grant["resource"] == "notification" && grant["action"] == "publish"
-                })
-            })
-            .and_then(|grant| grant["scope"].as_str())
-            .ok_or_else(|| AppError::forbidden("缺少 notification/publish 独立数据授权"))?;
+        // 私有资源发布按当前组织子树计算发布范围。
+        let scope = "ORG_SUBTREE";
         let username = context["user"]["username"]
             .as_str()
             .ok_or(AppError::Unavailable)?;
@@ -337,8 +330,6 @@ async fn publisher_access(
         tx,
         crate::permission_evaluation::Principal::Employee(binding),
         actor.application_id,
-        &serde_json::to_value(&state.config.data_grant_policy)
-            .map_err(|_| AppError::Unavailable)?,
     )
     .await?;
     let (organizations, tenant_broadcast) = evaluation.notification_organizations(Utc::now())?;
@@ -370,7 +361,7 @@ async fn target_scope(
         return if allowed {
             Ok(())
         } else {
-            Err(AppError::forbidden("通知目标不在当前岗位数据权限内"))
+            Err(AppError::forbidden("通知目标不在当前发布范围内"))
         };
     }
     let PublicationScope::Resource(scope) = scope else {
@@ -378,7 +369,7 @@ async fn target_scope(
     };
     let org_id = match target {
         Target::Tenant {} if scope == "TENANT" => return Ok(()),
-        Target::Tenant {} => return Err(AppError::forbidden("数据授权不允许租户广播")),
+        Target::Tenant {} => return Err(AppError::forbidden("当前发布范围不允许租户广播")),
         Target::Organization { .. } if scope == "SELF" => {
             return Err(AppError::forbidden("SELF 不允许组织广播"))
         }

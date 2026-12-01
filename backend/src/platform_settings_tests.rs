@@ -88,7 +88,7 @@ impl Database {
             }
         };
         let database = Self { pool, admin, name };
-        let migrator = sqlx::migrate!("./migrations");
+        let migrator = &*crate::database::MIGRATIONS;
         if migrator.run(&database.pool).await.is_err() {
             let _ = database
                 .finish(Err(anyhow!("isolated test migrations failed")))
@@ -725,7 +725,7 @@ async fn initial_schema_creates_generic_branding_and_preserves_settings_on_resta
         let baseline_checksum: Vec<u8> = sqlx::query_scalar(
             "SELECT checksum FROM _sqlx_migrations WHERE version=1",
         ).fetch_one(&database.pool).await?;
-        let migrator = sqlx::migrate!("./migrations");
+        let migrator = &*crate::database::MIGRATIONS;
         migrator.run(&database.pool).await?;
         // Exercise the startup menu repair with an actual SQL NULL parent, while
         // skipping the unrelated full catalog COPY in this restart regression.

@@ -1,11 +1,9 @@
-//! Authoritative platform authorization evaluation. No cache fallback or legacy grant source.
+//! Authoritative platform functional-permission evaluation.
+//! 本模块只计算
+//! 角色→菜单/按钮/操作的功能权限与组织上限，不再产生任何数据行级过滤。
 mod runtime;
 mod store;
-use crate::{
-    data_policies::model::{self, Allow, Condition, DepartmentRelation, OrganizationRelation},
-    error::AppError,
-    util::hash,
-};
+use crate::{error::AppError, util::hash};
 use chrono::{DateTime, Utc};
 pub(crate) use runtime::*;
 use serde::{Deserialize, Serialize};
@@ -29,91 +27,13 @@ pub(crate) enum Principal {
     Customer,
     Machine,
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum MemberKind {
-    Employee,
-    Customer,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum QueryPerspective {
-    Origin,
-    CurrentAssignment,
-    Union,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum QueryPerspectiveBinding<'a> {
-    Origin(&'a Predicate),
-    CurrentAssignment(&'a Predicate),
-    Union(&'a Predicate, &'a Predicate),
-}
-
-/// Produced by a trusted row adapter, with effective direct departments as of the read.
-pub(crate) struct MemberRow {
-    pub member: Uuid,
-    pub tenant: Uuid,
-    pub organization: Uuid,
-    pub kind: MemberKind,
-    pub departments: BTreeSet<Uuid>,
-}
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-pub(crate) enum Atom {
-    Organizations(BTreeSet<Uuid>),
-    Departments(BTreeSet<Uuid>),
-    SelfMember(Uuid),
-}
-/// Disjunction of conjunctions. An empty expression matches nothing.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-pub(crate) struct Predicate(Vec<Vec<Atom>>);
-impl Predicate {
-    fn organizations(&self) -> BTreeSet<Uuid> {
-        self.0
-            .iter()
-            .filter(|group| {
-                group
-                    .iter()
-                    .all(|atom| matches!(atom, Atom::Organizations(_)))
-            })
-            .flat_map(|group| group.iter())
-            .filter_map(|atom| match atom {
-                Atom::Organizations(ids) => Some(ids),
-                _ => None,
-            })
-            .flat_map(|ids| ids.iter().copied())
-            .collect()
-    }
-    /// 双轨查询选择器：同一策略谓词必须按视角绑定到指定归属字段，
-    /// 不能由调用方在报表/导出路径自由替换或扩大范围。
-    pub(crate) fn bind_query_perspective(
-        &self,
-        perspective: QueryPerspective,
-    ) -> QueryPerspectiveBinding<'_> {
-        match perspective {
-            QueryPerspective::Origin => QueryPerspectiveBinding::Origin(self),
-            QueryPerspective::CurrentAssignment => QueryPerspectiveBinding::CurrentAssignment(self),
-            QueryPerspective::Union => QueryPerspectiveBinding::Union(self, self),
-        }
-    }
-    fn matches(&self, row: &MemberRow) -> bool {
-        self.0.iter().any(|group| {
-            !group.is_empty()
-                && group.iter().all(|atom| match atom {
-                    Atom::Organizations(ids) => ids.contains(&row.organization),
-                    Atom::Departments(ids) => {
-                        row.kind == MemberKind::Employee && !row.departments.is_disjoint(ids)
-                    }
-                    Atom::SelfMember(id) => row.kind == MemberKind::Employee && row.member == *id,
-                })
-        })
-    }
-}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct TreeNode {
     id: Uuid,
     parent: Option<Uuid>,
 }
+
 fn expand(tree: &[TreeNode], roots: &BTreeSet<Uuid>, children: bool) -> BTreeSet<Uuid> {
     let mut adjacency = BTreeMap::<Uuid, Vec<Uuid>>::new();
     let mut result = BTreeSet::new();
@@ -146,26 +66,9 @@ struct Function {
     label: Option<String>,
     roles: BTreeSet<Uuid>,
     within_ceiling: bool,
-    excluded: bool,
     requires: BTreeSet<Uuid>,
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
-struct Source {
-    assignment: Uuid,
-    position: Uuid,
-    department: Option<Uuid>,
-    policy: Uuid,
-    revision: i64,
-    rule: model::Rule,
-}
-#[derive(Clone, Debug, Serialize, Deserialize)]
-struct Restriction {
-    resource: String,
-    action: String,
-    disabled: bool,
-    retain: Option<Allow>,
-    exclude: Option<Allow>,
-}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct Snapshot {
     deadline: DateTime<Utc>,
@@ -175,11 +78,7 @@ struct Snapshot {
     application_available: bool,
     native: bool,
     organizations: Vec<TreeNode>,
-    departments: Vec<TreeNode>,
-    member_departments: BTreeSet<Uuid>,
     functions: Vec<Function>,
-    sources: Vec<Source>,
-    restrictions: Vec<Restriction>,
     #[serde(default)]
     dependency_revision: serde_json::Value,
 }
@@ -191,26 +90,8 @@ struct FunctionDecision {
     label: Option<String>,
     roles: BTreeSet<Uuid>,
     within_ceiling: bool,
-    excluded: bool,
     requires: BTreeSet<Uuid>,
     allowed: bool,
-}
-#[derive(Clone, Debug, Serialize)]
-struct BoundSource {
-    assignment: Uuid,
-    position: Uuid,
-    department: Option<Uuid>,
-    policy: Uuid,
-    revision: i64,
-    predicate: Predicate,
-    rule: model::Rule,
-}
-#[derive(Clone, Debug, Default, Serialize)]
-struct DataDecision {
-    sources: Vec<BoundSource>,
-    disabled: bool,
-    retain: Option<Predicate>,
-    exclude: Option<Predicate>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -223,8 +104,6 @@ pub(crate) struct Evaluation {
     tenant_root: bool,
     ceiling: BTreeSet<Uuid>,
     functions: BTreeMap<Uuid, FunctionDecision>,
-    data: BTreeMap<String, BTreeMap<String, DataDecision>>,
-    native: bool,
 }
 
 /// The evaluator receives server-registered operations, never a client's domain declaration.
@@ -256,72 +135,14 @@ impl Evaluation {
     pub(crate) fn permitted_organizations(&self) -> BTreeSet<Uuid> {
         self.ceiling.clone()
     }
-
-    pub(crate) fn notification_organizations(
-        &self,
-        now: DateTime<Utc>,
-    ) -> Result<(BTreeSet<Uuid>, bool), AppError> {
-        if !self.fresh(now) {
-            return Err(AppError::Unavailable);
-        }
-        if !self.function("notification:publish") {
-            return Err(AppError::forbidden("无 notification:publish 操作权限"));
-        }
-        let decision = self.data.get("notification").and_then(|a| a.get("publish"));
-        let organizations = self
-            .ceiling
-            .iter()
-            .copied()
-            .filter(|org| {
-                let row = MemberRow {
-                    member: self.binding.member,
-                    tenant: self.binding.tenant,
-                    organization: *org,
-                    kind: MemberKind::Employee,
-                    departments: BTreeSet::new(),
-                };
-                decision.is_some_and(|d| {
-                    !d.disabled
-                        && d.sources.iter().any(|s| s.predicate.matches(&row))
-                        && d.retain.as_ref().is_none_or(|p| p.matches(&row))
-                        && !d.exclude.as_ref().is_some_and(|p| p.matches(&row))
-                })
-            })
-            .collect::<BTreeSet<_>>();
-        let tenant_broadcast = self.platform_root
-            && self.tenant_root
-            && !organizations.is_empty()
-            && organizations == self.ceiling;
-        Ok((organizations, tenant_broadcast))
-    }
     pub(crate) fn expires_at(&self) -> DateTime<Utc> {
         self.expires_at
     }
-    fn fresh(&self, now: DateTime<Utc>) -> bool {
+    pub(crate) fn fresh(&self, now: DateTime<Utc>) -> bool {
         now < self.expires_at
     }
-    fn function(&self, code: &str) -> bool {
+    pub(crate) fn function(&self, code: &str) -> bool {
         self.functions.values().any(|f| f.code == code && f.allowed)
-    }
-    pub(crate) fn permits_member_read(&self, row: &MemberRow, now: DateTime<Utc>) -> bool {
-        let (resource, function) = match row.kind {
-            MemberKind::Employee => ("employee-member", "system:user"),
-            MemberKind::Customer => ("customer-member", "system:customer"),
-        };
-        self.fresh(now)
-            && self.function(function)
-            && row.tenant == self.binding.tenant
-            && self.ceiling.contains(&row.organization)
-            && self
-                .data
-                .get(resource)
-                .and_then(|actions| actions.get("read"))
-                .is_some_and(|d| {
-                    !d.disabled
-                        && d.sources.iter().any(|s| s.predicate.matches(row))
-                        && d.retain.as_ref().is_none_or(|r| r.matches(row))
-                        && !d.exclude.as_ref().is_some_and(|e| e.matches(row))
-                })
     }
     pub(crate) fn permits_platform_operation(
         &self,
@@ -355,82 +176,30 @@ impl Evaluation {
             .map(|f| f.code.clone())
             .collect()
     }
-}
-
-fn bind(
-    allow: &Allow,
-    s: &Snapshot,
-    b: EmployeeBinding,
-    department: Option<Uuid>,
-    personal: bool,
-) -> Result<Predicate, AppError> {
-    let own = BTreeSet::from([b.organization]);
-    let mut groups = Vec::new();
-    for group in &allow.any_of {
-        let mut atoms = Vec::new();
-        for condition in &group.all_of {
-            atoms.push(match condition {
-                Condition::OrganizationRelation { relation } => Atom::Organizations(expand(
-                    &s.organizations,
-                    &own,
-                    !matches!(relation, OrganizationRelation::Current),
-                )),
-                Condition::OrganizationSet { items } => Atom::Organizations(
-                    items
-                        .iter()
-                        .flat_map(|item| {
-                            expand(
-                                &s.organizations,
-                                &BTreeSet::from([item.id]),
-                                item.include_descendants,
-                            )
-                        })
-                        .collect(),
-                ),
-                Condition::DepartmentRelation { relation, .. } => {
-                    let bound = BTreeSet::from_iter(department);
-                    let roots = match relation {
-                        DepartmentRelation::Member | DepartmentRelation::MemberSubtrees => {
-                            &s.member_departments
-                        }
-                        _ if personal => return Err(AppError::Unavailable),
-                        _ => &bound,
-                    };
-                    Atom::Departments(expand(
-                        &s.departments,
-                        roots,
-                        matches!(
-                            relation,
-                            DepartmentRelation::MemberSubtrees
-                                | DepartmentRelation::AssignmentSubtree
-                        ),
-                    ))
-                }
-                Condition::DepartmentSet { items, .. } => Atom::Departments(
-                    items
-                        .iter()
-                        .flat_map(|item| {
-                            expand(
-                                &s.departments,
-                                &BTreeSet::from([item.id]),
-                                item.include_descendants,
-                            )
-                        })
-                        .collect(),
-                ),
-                Condition::SubjectRelation { .. } => Atom::SelfMember(b.member),
-            });
+    /// 通知发布范围不再经过数据策略：具有发布功能且在组织上限内的组织均可发布。
+    pub(crate) fn notification_organizations(
+        &self,
+        now: DateTime<Utc>,
+    ) -> Result<(BTreeSet<Uuid>, bool), AppError> {
+        if !self.fresh(now) {
+            return Err(AppError::Unavailable);
         }
-        groups.push(atoms);
+        if !self.function("notification:publish") {
+            return Err(AppError::forbidden("无 notification:publish 操作权限"));
+        }
+        let organizations = self.ceiling.clone();
+        let tenant_broadcast = self.platform_root
+            && self.tenant_root
+            && !organizations.is_empty()
+            && organizations == self.ceiling;
+        Ok((organizations, tenant_broadcast))
     }
-    Ok(Predicate(groups))
 }
 
 fn evaluate(
     s: Snapshot,
     b: EmployeeBinding,
     app: Uuid,
-    capabilities: &serde_json::Value,
     now: DateTime<Utc>,
 ) -> Result<Evaluation, AppError> {
     let deadline = s.deadline.min(b.credential_expires);
@@ -439,18 +208,13 @@ fn evaluate(
     }
     let version = hash::sha256_hex(
         &serde_json::to_string(&(
-            "phase08-v1",
+            "phase08-v2",
             b,
             app,
-            capabilities,
             &s.dependency_revision,
             &s.functions,
-            &s.sources,
-            &s.restrictions,
             (
                 &s.organizations,
-                &s.departments,
-                &s.member_departments,
                 s.application_available,
                 s.platform_root,
                 s.tenant_root,
@@ -474,7 +238,6 @@ fn evaluate(
                     )
                     && f.within_ceiling
                     && !f.roles.is_empty()
-                    && !f.excluded
                     && !effective.contains(&f.id)
                     && f.requires.is_subset(&effective)
             })
@@ -502,59 +265,12 @@ fn evaluate(
                             &f.code,
                         )
                         && f.within_ceiling,
-                    excluded: f.excluded,
                     requires: f.requires.clone(),
                     allowed: effective.contains(&f.id),
                 },
             )
         })
         .collect();
-    let mut data = BTreeMap::<String, BTreeMap<String, DataDecision>>::new();
-
-    for source in &s.sources {
-        model::validate(&[source.rule.clone()], s.native).map_err(|_| AppError::Unavailable)?;
-        if !s.native {
-            let scope = resource_rule_scope(&source.rule)?;
-            let registered: crate::data_grants::policy::Policy =
-                serde_json::from_value(capabilities.clone()).map_err(|_| AppError::Unavailable)?;
-            let capability = registered
-                .operation(app, &source.rule.resource, &source.rule.action)
-                .ok_or(AppError::Unavailable)?;
-            if scope != "DENY" && !capability.scopes.iter().any(|s| s.as_str() == scope) {
-                return Err(AppError::Unavailable);
-            }
-        }
-        let predicate = bind(&source.rule.allow, &s, b, source.department, false)?;
-        let decision = data
-            .entry(source.rule.resource.clone())
-            .or_default()
-            .entry(source.rule.action.clone())
-            .or_default();
-        decision.sources.push(BoundSource {
-            assignment: source.assignment,
-            position: source.position,
-            department: source.department,
-            policy: source.policy,
-            revision: source.revision,
-            predicate,
-            rule: source.rule.clone(),
-        });
-    }
-    for r in &s.restrictions {
-        let compile = |allow: &Allow| {
-            validate_allow(&r.resource, &r.action, allow)?;
-            bind(allow, &s, b, None, true)
-        };
-        validate_allow(&r.resource, &r.action, &Allow { any_of: vec![] })?;
-        let decision = data
-            .entry(r.resource.clone())
-            .or_default()
-            .entry(r.action.clone())
-            .or_default();
-        decision.disabled = r.disabled;
-        decision.retain = r.retain.as_ref().map(compile).transpose()?;
-        decision.exclude = r.exclude.as_ref().map(compile).transpose()?;
-    }
     let ceiling = expand(&s.organizations, &BTreeSet::from([b.organization]), true);
     Ok(Evaluation {
         version,
@@ -565,20 +281,7 @@ fn evaluate(
         tenant_root: s.tenant_root,
         ceiling,
         functions,
-        data,
-        native: s.native,
     })
-}
-fn validate_allow(resource: &str, action: &str, allow: &Allow) -> Result<(), AppError> {
-    model::validate(
-        &[model::Rule {
-            resource: resource.into(),
-            action: action.into(),
-            allow: allow.clone(),
-        }],
-        true,
-    )
-    .map_err(|_| AppError::Unavailable)
 }
 
 /// Bind the one employee context selected by the current platform session.
@@ -622,9 +325,5 @@ pub(crate) async fn load(
         return Err(AppError::forbidden("主体使用独立授权合同"));
     };
     let s = store::load(&state.pool, binding, app).await?;
-    let capabilities =
-        serde_json::to_value(&state.config.data_grant_policy).map_err(|_| AppError::Unavailable)?;
-    evaluate(s, binding, app, &capabilities, Utc::now())
+    evaluate(s, binding, app, Utc::now())
 }
-#[cfg(test)]
-mod tests;

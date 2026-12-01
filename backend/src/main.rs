@@ -3,7 +3,6 @@ mod app_capabilities;
 mod app_organizations;
 mod app_token;
 mod application_entries;
-mod artifact_distribution;
 mod auth_review;
 mod authentication;
 mod authorization;
@@ -15,8 +14,7 @@ mod config;
 mod context_selection_http;
 mod credential_binding;
 mod customer_portal;
-mod data_grants;
-mod data_policies;
+mod customer_responsibility;
 mod directory_authorization;
 use saas_platform_backend::database;
 mod error;
@@ -25,7 +23,6 @@ mod grant_policy;
 mod identity_policy;
 mod interface_catalog;
 mod login_limits;
-mod managed_deployments;
 mod membership_lifecycle;
 mod membership_relation_management;
 mod micro_proxy;
@@ -127,9 +124,6 @@ mod organization_subtree_reporting_tests;
 
 #[cfg(test)]
 mod public_contract_tests;
-
-#[cfg(test)]
-mod app_organizations_tests;
 
 #[cfg(test)]
 use bootstrap::normalize_client_ip;

@@ -21,9 +21,21 @@ pub(super) async fn check(
     target: &store::Member,
     kind: Kind,
     writing: bool,
+    visibility: store::TargetVisibility<'_>,
 ) -> Result<(FreshEmployee, Value), AppError> {
     gate(state)?;
-    let fresh_target = store::locate(tx, target.target.membership_id).await?;
+    // 这里只判断“目标是否仍是同一个成员”用于并发冲突检测，不决定可见性；
+    // 可见性谓词与管理范围已在调用方内嵌进首查，故不重复叠加谓词，
+    // 也不会把结果返回给用户。
+    let fresh_target = store::locate(
+        tx,
+        target.target.membership_id,
+        store::TargetVisibility {
+            filter: "true",
+            scope: None,
+        },
+    )
+    .await?;
     if fresh_target.target != target.target || fresh_target.identity != target.identity {
         return Err(AppError::conflict("目标成员身份已变化"));
     }
@@ -42,14 +54,15 @@ pub(super) async fn check(
     if required.iter().any(|p| !permissions.contains(*p)) {
         return Err(AppError::forbidden("缺少当前成员关联操作权限"));
     }
-    let scope = state.scoped_org_ids(actor).await?;
-    crate::routes::require_scope_unchanged_in_tx(tx, actor, scope.as_deref()).await?;
-    if scope.as_ref().is_some_and(|ids| {
-        actor.tenant_id != target.target.tenant_id || !ids.contains(&target.target.organization_id)
-    }) {
-        return Err(AppError::not_found("员工成员不在当前管理范围内"));
-    }
-    let fingerprint = json!({"proof":proof,"targetIdentity":target.identity,"actorUserId":actor.user_id,"sessionId":actor.session_id,"tenantId":actor.tenant_id,"organizationId":actor.org_id,"scope":scope,"menus":rows});
+    // 目标组织是否落在管理范围内由首查的 `$2` 参数判定（越界即 404）；
+    // 这里只确认操作者自身的范围在事务内没有被改动，防止“读后扩权”。
+    crate::routes::require_scope_unchanged_in_tx(
+        tx,
+        actor,
+        visibility.scope.map(|ids| ids.as_slice()),
+    )
+    .await?;
+    let fingerprint = json!({"proof":proof,"targetIdentity":target.identity,"actorUserId":actor.user_id,"sessionId":actor.session_id,"tenantId":actor.tenant_id,"organizationId":actor.org_id,"scope":visibility.scope,"menus":rows});
     Ok((proof, fingerprint))
 }
 

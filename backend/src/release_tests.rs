@@ -27,7 +27,6 @@ use crate::routes;
 use crate::state::AppState;
 
 mod database_upgrade;
-mod managed_gate;
 mod node_fixture;
 mod phase31;
 mod qiankun_only;
@@ -116,7 +115,7 @@ impl TestDatabase {
         let database = Self { pool, admin, name };
         let migrations = sqlx::migrate::Migrator {
             migrations: std::borrow::Cow::Owned(
-                sqlx::migrate!("./migrations")
+                crate::database::MIGRATIONS
                     .iter()
                     .filter(|m| m.version <= version)
                     .cloned()
@@ -418,18 +417,6 @@ impl Harness {
             grant_application(pool, tenant, org, main_app).await?;
             grant_menu(pool, tenant, org, Some(role), management_menu).await?;
             grant_menu(pool, tenant, org, Some(role), main_menu).await?;
-            sqlx::query(
-                "INSERT INTO membership_data_grants \
-                 (membership_id, application_id, resource_code, action_code, scope_type,id) \
-                 SELECT id, $3, 'release', 'read', 'ORG' ,$4 FROM memberships \
-                 WHERE user_id = $1 AND organization_id = $2",
-            )
-            .bind(user)
-            .bind(org)
-            .bind(main_app)
-            .bind(crate::util::uuid7::new_uuid())
-            .execute(pool)
-            .await?;
         }
         grant_application(pool, tenant_b, org_b, other_app).await?;
         grant_application(pool, tenant_a, org_a, no_role_app).await?;
@@ -1114,7 +1101,6 @@ async fn authorization_snapshot(pool: &PgPool) -> Result<BTreeMap<&'static str, 
         "organization_menus",
         "role_menus",
         "user_roles",
-        "membership_data_grants",
         "applications",
         "menus",
         "roles",
@@ -1241,9 +1227,7 @@ fn check_context_authorization(before: &Value, after: &Value) -> Result<()> {
         "tenant",
         "organization",
         "roles",
-        "permissions",
-        "dataGrants",
-        "menus",
+        "permissions",        "menus",
     ] {
         ensure!(
             before[field] == after[field],
@@ -1893,7 +1877,7 @@ async fn release_activation_and_rollback_preserve_identity_and_authorization() -
             && successful_call(&h.app, Method::GET, "/api/auth/permissions", &h.b, None).await? == initial_permissions_b,
             "release switch or rollback changed roles or permissions");
         ensure!(snapshot == authorization_snapshot(&database.pool).await?,
-            "release operations changed existing tenant, organization, role, data grant or application rows");
+            "release operations changed existing tenant, organization, role or application rows");
         Ok(())
     }.await;
     database.finish(result).await

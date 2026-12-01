@@ -305,7 +305,7 @@ async fn list(
     };
 
     let (mut tx, member_filter, read_proof) =
-        access::member_read(&state, &user, crate::data_policies::query_catalog::LIST).await?;
+        access::member_read(&state, &user, "read", Some(&readable_types)).await?;
     let where_clause = format!("NOT EXISTS(SELECT 1 FROM identity_account_tombstones tomb WHERE tomb.user_id=u.id) AND ($1 = '' OR u.username ILIKE '%' || $1 || '%' OR u.real_name ILIKE '%' || $1 || '%' \
      OR u.email ILIKE '%' || $1 || '%' OR u.phone ILIKE '%' || $1 || '%') \
      AND EXISTS(SELECT 1 FROM memberships m JOIN organizations o ON o.id=m.organization_id \
@@ -390,7 +390,7 @@ async fn list(
         }
     }
     tx.commit().await?;
-    read_proof.revalidate_native(&state).await?;
+    crate::permission_evaluation::revalidate(&state, &read_proof).await?;
     let records: Vec<Value> = rows
         .iter()
         .map(|r| {

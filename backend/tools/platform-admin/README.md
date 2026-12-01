@@ -27,7 +27,7 @@ cargo run --locked -- plan
 
 秘密不写命令行、业务清单或日志。默认环境为 `production`；隔离回环开发需要同时指定 `--environment development --allow-loopback-http`。`--app-code` 仅支持 `work-orders`、`stores`，默认工单；`--app-id` 及清单中的实体标识须为 UUID v7／RFC variant，旧 v4、nil 和错误 variant 在发出请求前拒绝。`--timeout-ms` 为整条命令共享的 10–35000 毫秒预算。
 
-CLI 不授予额外管理权限。平台实时检查身份、平台上下文、资源权限和 `DATA_GRANT_POLICY`，计划成功不代表可以执行写入。
+CLI 不授予额外管理权限。平台实时检查身份、平台上下文和资源权限，计划成功不代表可以执行写入。
 
 ## 命令清单
 
@@ -38,8 +38,6 @@ CLI 不授予额外管理权限。平台实时检查身份、平台上下文、�
 | `bootstrap` | 默认预览，`--apply` 才补齐应用和菜单缺项 |
 | `access-policy-read --policy-target application --policy-id UUID` | 读取具体应用的当前准入策略，禁止 `--apply` |
 | `access-policy-save --manifest FILE` | 默认离线预览；`--apply` 以清单旧版本保存策略 |
-| `grants-plan --manifest FILE` | 校验和预览数据授权清单 |
-| `grants-apply --manifest FILE` | `--apply` 才通过管理 API 执行 |
 | `artifact-bind`、`artifact-verify` | 离线核对 release/artifact/inventory 声明，bind 写入需 `--apply` |
 | `register`、`release-reconcile` | 登记固定 URL 版本，或对未知登记结果进行核对 |
 | `releases`、`deployments` | 查询版本和部署指针 |
@@ -63,22 +61,21 @@ CLI 不授予额外管理权限。平台实时检查身份、平台上下文、�
 
 `/micro/*` 是宿主导航，代理开启后的 HTML 与资源通过 `/micro-proxy/*` 提供；固定发布资源使用 `/sub-apps/<app>/versions/<version>/`。这些路径不能混用，见[环境 URL](../../docs/environment-url-entries.md)和[微应用接入](../../docs/micro-application-onboarding.md)。
 
-清单和 schema 随二进制编译，修改后重新构建。业务仓库副本及依赖摘要须与实际契约同步。内置 `grants` 为空，功能权限、菜单语义和数据授权单独审阅。
+清单和 schema 随二进制编译，修改后重新构建。业务仓库副本及依赖摘要须与实际契约同步。功能权限与菜单语义单独审阅。
 
-门店内置清单包含 7 项资源动作权限、9 个菜单条目：根菜单不声明权限，营业记录详情页复用 `store-daily-report:read`。`store:create` 用于为已存在的平台 `STORE` 组织完善营业资料；`store-staff:read` 读取平台门店成员。组织及成员关系由平台维护，清单不包含员工关联、解除关联权限。业务后端的受控组织和成员查询用途由平台策略单独配置，不扩展浏览器 SDK。CLI 会拒绝带 `store-staff:assign`、`store-staff:unassign` 的新授权清单；已有菜单和授权需管理员显式审阅，重复 `bootstrap` 仍只补缺项。
+门店内置清单包含 7 项资源动作权限、9 个菜单条目：根菜单不声明权限，营业记录详情页复用 `store-daily-report:read`。`store:create` 用于为已存在的平台 `STORE` 组织完善营业资料；`store-staff:read` 读取平台门店成员。组织及成员关系由平台维护，清单不包含员工关联、解除关联权限。业务后端的受控组织和成员查询由平台的功能权限与组织边界约束，不扩展浏览器 SDK。重复 `bootstrap` 只补缺项。
 
 ## 典型流程
 
 ```sh
 saas-platform-admin inspect --app-code work-orders
 saas-platform-admin bootstrap --app-code work-orders
-saas-platform-admin grants-plan --manifest /srv/saas/config/work-orders-grants.json
 saas-platform-admin releases --app-code work-orders
 saas-platform-admin deployments --app-code work-orders
 saas-platform-admin retention-preview --app-code work-orders --minimum-age-days 30 --keep-latest 5
 ```
 
-确认计划符合目标后，在原命令添加 `--apply` 执行支持写入的命令。授权清单取所属业务 `backend/manifests`，使用真实租户、组织、成员与应用 UUID。角色/用户集合类变更先读取完整现值，避免覆盖无关项，见[数据授权管理](../../docs/data-grant-management.md)。
+确认计划符合目标后，在原命令添加 `--apply` 执行支持写入的命令。角色/用户集合类变更先读取完整现值，避免覆盖无关项。
 
 ## 应用准入策略
 

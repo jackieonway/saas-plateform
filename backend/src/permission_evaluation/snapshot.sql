@@ -48,12 +48,6 @@ assignments AS (
  WHERE a.membership_id=$4 AND a.organization_id=$3 AND a.status='ENABLED'
  AND (a.department_id IS NULL OR a.department_id IN (SELECT id FROM active_depts))
 ),
-active_assignments AS (
- SELECT a.* FROM assignments a CROSS JOIN clock
- WHERE a.valid_from<=clock.at AND (a.valid_until IS NULL OR a.valid_until>clock.at)
- AND (a.department_id IS NULL OR EXISTS (SELECT 1 FROM member_depts d WHERE d.department_id=a.department_id
-    AND d.valid_from<=clock.at AND (d.valid_until IS NULL OR d.valid_until>clock.at)))
-),
 menus_for_app AS (
  SELECT m.id,m.permission,m.status,
    (EXISTS(SELECT 1 FROM tenant_menus tm WHERE tm.tenant_id=$2 AND tm.menu_id=m.id)
@@ -67,19 +61,8 @@ functions AS (
      JOIN menus_for_app m ON m.id=rm.menu_id CROSS JOIN clock WHERE m.permission=p.code AND m.status='ENABLED'
      AND m.granted AND r.valid_from<=clock.at AND (r.valid_until IS NULL OR r.valid_until>clock.at)), '[]') AS roles,
  (p.status='ENABLED' AND EXISTS(SELECT 1 FROM menus_for_app m WHERE m.permission=p.code AND m.status='ENABLED' AND m.granted)) AS within_ceiling,
- EXISTS(SELECT 1 FROM membership_function_exclusions f WHERE f.membership_id=$4 AND f.application_id=$8 AND f.permission_id=p.id) AS excluded,
  COALESCE((SELECT jsonb_agg(d.required_permission_id ORDER BY d.required_permission_id) FROM application_permission_dependencies d WHERE d.application_id=$8 AND d.permission_id=p.id),'[]') AS requires
  FROM application_permissions p WHERE p.application_id=$8 AND p.status='ENABLED'
-),
-sources AS (
- SELECT a.id AS assignment,a.position_id AS position,a.department_id AS department,p.id AS policy,p.published_version AS revision,
- jsonb_build_object('resource', r.resource, 'action',r.action,'allow',r.allow) AS rule
- FROM active_assignments a JOIN position_data_policies l ON l.position_id=a.position_id AND l.organization_id=$3
- JOIN data_policies p ON p.id=l.policy_id AND p.organization_id=$3 AND p.application_id=$8 AND p.status='ENABLED'
- JOIN data_policy_rules r ON r.policy_id=p.id AND r.version=p.published_version
-),
-restrictions AS (
- SELECT resource,action,disabled,retain,exclude FROM membership_data_restrictions WHERE membership_id=$4 AND application_id=$8
 ),
 transitions AS (
  SELECT valid_from AS point FROM role_links UNION SELECT valid_until FROM role_links
@@ -92,15 +75,9 @@ SELECT jsonb_build_object(
  'platform_root',i.platform_root,'tenant_root',i.tenant_root,'organization_kind',i.organization_type,
  'application_available',a.available,'native',a.code='system',
  'organizations',COALESCE((SELECT jsonb_agg(jsonb_build_object('id',id,'parent',parent_id) ORDER BY id) FROM orgs),'[]'),
- 'departments',COALESCE((SELECT jsonb_agg(jsonb_build_object('id',id,'parent',parent_id) ORDER BY id) FROM active_depts),'[]'),
- 'member_departments',COALESCE((SELECT jsonb_agg(DISTINCT department_id ORDER BY department_id) FROM member_depts CROSS JOIN clock WHERE valid_from<=clock.at AND (valid_until IS NULL OR valid_until>clock.at)),'[]'),
  'functions',COALESCE((SELECT jsonb_agg(to_jsonb(f) ORDER BY f.id) FROM functions f),'[]'),
- 'sources',COALESCE((SELECT jsonb_agg(to_jsonb(s) ORDER BY assignment,policy,rule->>'resource',rule->>'action') FROM sources s),'[]'),
- 'restrictions',COALESCE((SELECT jsonb_agg(to_jsonb(r) ORDER BY resource,action) FROM restrictions r),'[]'),
  'dependency_revision',jsonb_build_array(a.access_policy_version,
     (SELECT relationship_version FROM memberships WHERE id=$4),
-    (SELECT revision FROM membership_customizations WHERE membership_id=$4),
     (SELECT jsonb_agg(to_jsonb(r) ORDER BY id,valid_from) FROM role_links r),
-    (SELECT jsonb_agg(to_jsonb(r) ORDER BY id) FROM assignments r),
-    (SELECT jsonb_agg(to_jsonb(r) ORDER BY department_id,valid_from) FROM member_depts r)))
+    (SELECT jsonb_agg(to_jsonb(r) ORDER BY id) FROM assignments r)))
 FROM identity i CROSS JOIN app a

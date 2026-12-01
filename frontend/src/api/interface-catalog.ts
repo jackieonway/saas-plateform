@@ -9,17 +9,6 @@ export type InterfaceNode = {
   permission: string
   sortOrder: number
 }
-export type InterfaceCapability = {
-  resource: string
-  action: string
-  requestedConditions: unknown[]
-  verifiedConditions: unknown[]
-  binding: string | null
-  integrationStatus: "PENDING" | "READY" | "INVALID"
-  verifiedContractDigest: string | null
-  verificationEvidence: string
-  version: number
-}
 export type InterfaceEndpoint = {
   id: string
   method: "GET" | "POST" | "PUT" | "PATCH" | "DELETE"
@@ -38,18 +27,21 @@ export type InterfaceOperation = {
   id: string
   applicationId: string
   name: string
+  remarks: string
   operationCode: string
   variantKey: string
   functionRequirement: string
   status: "ENABLED" | "DISABLED"
-  supportsDataPermission: boolean
   endpoint: InterfaceEndpoint
-  capability: InterfaceCapability | null
   menuReferences: InterfaceReference[]
 }
 export type InterfaceCatalogResponse = { applicationId: string; operations: InterfaceOperation[] }
 export type InterfaceTreeResponse = { applicationId: string; nodes: InterfaceNode[] }
 
+export type InterfaceRegistration = {
+  applicationId: string; menuId: string; name: string; remarks?: string; method: string; routeTemplate: string;
+  operationCode: string; variantKey: string; functionRequirement?: string
+}
 export const interfaceCatalogApi = {
   catalog: (applicationId: string, signal?: AbortSignal) =>
     api.get<InterfaceCatalogResponse>(`/api/interface-catalog${qs({ applicationId })}`, { signal }),
@@ -59,26 +51,14 @@ export const interfaceCatalogApi = {
     applicationId: string
     menuId: string
     name: string
+    remarks?: string
     method: string
     routeTemplate: string
     operationCode: string
     variantKey: string
     functionRequirement?: string
-    supportsDataPermission: boolean
-    resource?: string
-    action?: string
   }) => api.post<{ operationId: string }>("/api/interface-catalog/registrations", body),
-  settings: (id: string, body: {
-    name: string
-    functionRequirement: string
-    status: "ENABLED" | "DISABLED"
-    supportsDataPermission: boolean
-  }) => api.put(`/api/interface-catalog/operations/${id}/settings`, body),
-  references: (id: string, body: { references: Array<{ menuId: string; primary: boolean; sortOrder: number }> }) =>
-    api.put(`/api/interface-catalog/operations/${id}/menu-references`, body),
-  integration: (id: string, signal?: AbortSignal) =>
-    api.get<{ operationId: string; supportsDataPermission: boolean; capability: InterfaceCapability | null }>(
-      `/api/interface-catalog/operations/${id}/integration`,
-      { signal },
-    ),
+  update: (id: string, body: { registration: InterfaceRegistration; status: "ENABLED" | "DISABLED"; references: Array<{menuId: string; primary: boolean; sortOrder: number}> }) =>
+    api.put(`/api/interface-catalog/operations/${id}`, body),
+  remove: (id: string) => api.del(`/api/interface-catalog/operations/${id}`),
 }

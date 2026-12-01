@@ -372,7 +372,7 @@ pub(crate) async fn machine_delegation(
         .fetch_all(&state.pool).await.map_err(|_|AppError::Unavailable)?;
     if values.len() != 1 {
         return Err(AppError::forbidden(
-            "机器客户端必须登记唯一独立业务数据授权",
+            "机器客户端必须登记唯一独立业务资源授权",
         ));
     }
     let value = values.into_iter().next().ok_or(AppError::Unavailable)?;

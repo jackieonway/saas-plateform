@@ -28,7 +28,7 @@ async fn current_baseline_reexecution_preserves_rows_and_rejects_checksum_drift(
     let result = async {
         let _h = Harness::create(&database.pool, "http://127.0.0.1:7777").await?;
         let before = snapshot(&database.pool).await?;
-        sqlx::migrate!("./migrations").run(&database.pool).await?;
+        crate::database::MIGRATIONS.run(&database.pool).await?;
         ensure!(
             before == snapshot(&database.pool).await?,
             "same baseline changed current rows"
@@ -45,7 +45,7 @@ async fn current_baseline_reexecution_preserves_rows_and_rejects_checksum_drift(
             .execute(&database.pool)
             .await?;
         let corrupt = snapshot(&database.pool).await?;
-        ensure!(sqlx::migrate!("./migrations")
+        ensure!(crate::database::MIGRATIONS
             .run(&database.pool)
             .await
             .is_err());

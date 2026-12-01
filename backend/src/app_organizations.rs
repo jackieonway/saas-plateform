@@ -11,9 +11,6 @@ use std::collections::BTreeSet;
 use uuid::Uuid;
 
 use crate::{directory_authorization::Access, error::AppError, state::AppState, util::hash};
-use saas_platform_backend::authorization_policy::{
-    member_organization_allowed, MemberScope, OrganizationCeiling,
-};
 
 const WINDOW_SECONDS: i64 = 3;
 
@@ -72,76 +69,19 @@ fn ids(value: &Value) -> Result<Vec<Uuid>, AppError> {
     Ok(result)
 }
 
-/// Discovery uses the member-directory target rule. Known-row metadata may
-/// resolve SELF's grant/ceiling intersection, but never proves business ownership.
-fn allowed_ids(
-    context: &Value,
-    grant: &Value,
-    current: Uuid,
-    known_metadata: bool,
-) -> Result<Option<Vec<Uuid>>, AppError> {
-    let ceiling_ids = match context.get("organizationScopeIds") {
-        Some(value) if !value.is_null() => Some(ids(value)?),
-        _ => None,
-    };
-    let ceiling = match (context.get("organizationScopeIds"), ceiling_ids.as_deref()) {
-        (None, _) => OrganizationCeiling::Current,
-        (Some(Value::Null), _) => OrganizationCeiling::Tenant,
-        (_, Some(values)) if values.contains(&current) => OrganizationCeiling::Finite(values),
-        _ => return Err(AppError::unauthorized("应用组织范围无效")),
-    };
-    let granted = ids(&grant["organizationIds"])?;
-    let scope = match grant["scope"].as_str() {
-        Some("SELF") => MemberScope::SelfScope,
-        Some("ORG") => MemberScope::Org,
-        Some("ORG_SUBTREE") => MemberScope::OrgSubtree,
-        Some("TENANT") => MemberScope::Tenant,
-        _ => return Err(AppError::forbidden("组织用途数据授权无效")),
-    };
-    if known_metadata && matches!(scope, MemberScope::SelfScope) {
-        let hard = match &ceiling {
-            OrganizationCeiling::Current => Some(vec![current]),
-            OrganizationCeiling::Tenant => None,
-            OrganizationCeiling::Finite(values) => Some(values.to_vec()),
-        };
-        return Ok(match hard {
-            Some(values) => Some(
-                values
-                    .into_iter()
-                    .filter(|id| granted.is_empty() || granted.contains(id))
-                    .collect(),
-            ),
-            None if granted.is_empty() => None,
-            None => Some(granted),
-        });
+/// 组织目录只受应用令牌携带的组织上限约束。
+fn allowed_organizations(context: &Value, current: Uuid) -> Result<Option<Vec<Uuid>>, AppError> {
+    match context.get("organizationScopeIds") {
+        Some(Value::Null) => Ok(None),
+        Some(value) => {
+            let values = ids(value)?;
+            if !values.contains(&current) {
+                return Err(AppError::unauthorized("应用组织范围无效"));
+            }
+            Ok(Some(values))
+        }
+        None => Ok(Some(vec![current])),
     }
-    let permits = |target| {
-        member_organization_allowed(
-            scope,
-            &granted,
-            match &ceiling {
-                OrganizationCeiling::Current => OrganizationCeiling::Current,
-                OrganizationCeiling::Tenant => OrganizationCeiling::Tenant,
-                OrganizationCeiling::Finite(values) => OrganizationCeiling::Finite(values),
-            },
-            current,
-            target,
-        )
-    };
-    if !permits(current) {
-        return Err(AppError::forbidden("组织用途数据授权无效"));
-    }
-    if matches!(scope, MemberScope::Tenant) && matches!(ceiling, OrganizationCeiling::Tenant) {
-        return Ok(None);
-    }
-    let candidates = match scope {
-        MemberScope::SelfScope | MemberScope::Org => vec![current],
-        MemberScope::OrgSubtree => granted.clone(),
-        MemberScope::Tenant => ceiling_ids.clone().unwrap_or_else(|| vec![current]),
-    };
-    Ok(Some(
-        candidates.into_iter().filter(|id| permits(*id)).collect(),
-    ))
 }
 
 pub(crate) async fn lookup(
@@ -188,14 +128,6 @@ async fn lookup_inner(
     let user = uuid(&context["user"]["id"])?;
     let tenant = uuid(&context["tenant"]["id"])?;
     let current = uuid(&context["organization"]["id"])?;
-    if state
-        .config
-        .data_grant_policy
-        .organization_lookup(app, &query.resource, &query.action)
-        .is_none()
-    {
-        return Err(AppError::bad_request("组织目录用途未登记"));
-    }
     let permission = format!("{}:{}", query.resource, query.action);
     if !context["permissions"]
         .as_array()
@@ -203,22 +135,7 @@ async fn lookup_inner(
     {
         return Err(AppError::forbidden("缺少组织用途操作权限"));
     }
-    let grants = context["dataGrants"]
-        .as_array()
-        .ok_or_else(|| AppError::forbidden("缺少组织用途数据授权"))?;
-    let matching = grants
-        .iter()
-        .filter(|grant| {
-            grant["resource"] == query.resource
-                && grant["action"] == query.action
-                && grant["subjectUserId"].as_str() == Some(user.to_string().as_str())
-                && grant["tenantId"].as_str() == Some(tenant.to_string().as_str())
-        })
-        .collect::<Vec<_>>();
-    if matching.len() != 1 {
-        return Err(AppError::forbidden("缺少组织用途数据授权"));
-    }
-    let allowed = allowed_ids(context, matching[0], current, target.is_some())?;
+    let allowed = allowed_organizations(context, current)?;
     let first = store::load(
         &state.pool,
         tenant,
@@ -304,59 +221,23 @@ async fn lookup_inner(
 mod tests {
     use super::*;
     #[test]
-    fn self_never_widens_to_descendants_and_missing_ceiling_is_current_only() {
+    fn organization_ceiling_never_escapes_the_application_scope() {
         let current = crate::util::uuid7::new_uuid();
         let child = crate::util::uuid7::new_uuid();
-        let context = json!({"organizationScopeIds":[current,child]});
-        let grant = json!({"scope":"SELF","organizationIds":[current,child]});
-        assert_eq!(
-            allowed_ids(&context, &grant, current, false).unwrap(),
-            Some(vec![current])
-        );
-        let grant = json!({"scope":"ORG_SUBTREE","organizationIds":[current,child]});
-        assert_eq!(
-            allowed_ids(&json!({}), &grant, current, false).unwrap(),
-            Some(vec![current])
-        );
-        assert_eq!(
-            allowed_ids(&context, &grant, current, false).unwrap(),
-            Some(vec![current, child])
-        );
-    }
-    #[test]
-    fn invalid_directory_boundaries_fail_closed() {
-        let current = crate::util::uuid7::new_uuid();
         let other = crate::util::uuid7::new_uuid();
-        assert!(allowed_ids(
-            &json!({"organizationScopeIds":[other]}),
-            &json!({"scope":"TENANT","organizationIds":[]}),
-            current,
-            false
-        )
-        .is_err());
-        assert!(allowed_ids(
-            &json!({"organizationScopeIds":null}),
-            &json!({"scope":"TENANT","organizationIds":[current]}),
-            current,
-            false
-        )
-        .is_err());
-    }
-
-    #[test]
-    fn self_known_metadata_stays_in_the_grant_and_hard_ceiling_without_owner_claims() {
-        let current = crate::util::uuid7::new_uuid();
-        let child = crate::util::uuid7::new_uuid();
-        let sibling = crate::util::uuid7::new_uuid();
         let context = json!({"organizationScopeIds":[current,child]});
-        let grant = json!({"scope":"SELF","organizationIds":[current,child,sibling]});
         assert_eq!(
-            allowed_ids(&context, &grant, current, true).unwrap(),
+            allowed_organizations(&context, current).unwrap(),
             Some(vec![current, child])
         );
         assert_eq!(
-            allowed_ids(&json!({}), &grant, current, true).unwrap(),
+            allowed_organizations(&json!({"organizationScopeIds":Value::Null}), current).unwrap(),
+            None
+        );
+        assert_eq!(
+            allowed_organizations(&json!({}), current).unwrap(),
             Some(vec![current])
         );
+        assert!(allowed_organizations(&json!({"organizationScopeIds":[other]}), current).is_err());
     }
 }

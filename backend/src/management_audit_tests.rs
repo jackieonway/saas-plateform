@@ -177,8 +177,6 @@ impl Harness {
         }
         sqlx::query("INSERT INTO tenant_menus(tenant_id,menu_id) SELECT $1,id FROM menus WHERE application_id=$2")
             .bind(tenant).bind(application).execute(pool).await?;
-        sqlx::query("INSERT INTO membership_data_grants(membership_id,application_id,resource_code,action_code,scope_type,id) SELECT id,$2,'notification','publish','TENANT' ,$4 FROM memberships WHERE user_id=$1 AND organization_id=$3")
-            .bind(actor).bind(application).bind(root).bind(crate::util::uuid7::new_uuid()).execute(pool).await?;
         sqlx::raw_sql(
             "CREATE TABLE phase13_audit_fault(action text PRIMARY KEY,mode text NOT NULL,after_first boolean NOT NULL DEFAULT false); \
              CREATE FUNCTION phase13_reject_audit() RETURNS trigger LANGUAGE plpgsql AS $$ \

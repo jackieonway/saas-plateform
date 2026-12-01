@@ -2,7 +2,6 @@
 
 员工管理提供多部门、多任职及成员角色配置；成员能力中的 `employeeRelations.enabled`、读取权限及 GET 返回的 `canManage` 分别控制入口、可读和可写。平台运行授权已接入成员关系与个人收缩的权威求值；管理开关默认关闭，显式开启还须启用成员生命周期，不自动切换已有预览环境。专项检查为 `npm run test:employee-relations`，相关回归为 `npm run test:management-boundaries`；合同见[成员关联管理 API](../backend/docs/member-relation-management.md)。
 
-“个人收缩 / 有效权限”按具体租户、组织和成员打开唯一编辑器；数据权限菜单的成员查询复用该编辑器。功能勾选表示排除，个人数据仅支持 disabled、retain、exclude，不增加公共来源。三个 n/8 独立展示；有效结果解释包含角色、任职部门路径、发布策略版本和硬边界。固定消费者不支持的数据条件不开放编辑。
 
 编辑前完整读取所有应用，预览和 PUT 使用同一完整目标集合；空数组清空、遗漏旧项恢复继承，恢复可能扩权并由服务端复核委派。换应用清理未保存草稿，身份代际变更隔离旧响应。结果未知保留原 operationId 并冻结写入，404 不等于未执行。专项：`npm run test:member-customizations`；Windows Chrome 浏览器流程：先 `npm run build`，再 `npm run test:member-customizations:browser`。浏览器使用真实页面、构建 CSS 和隔离 HTTP 夹具，只证明界面及请求行为；服务端边界由独立真实数据库测试验证。
 
@@ -30,7 +29,7 @@ SDK 3.0.0、MicroProps 2.0、上下文 1.0 与通知 1.0 保持现行协议；`p
 
 OAuth 客户端页使用身份服务的统一注册簿，按应用、环境、运行方式、人员/机器及账号/业务上下文筛选，并配置资源范围与凭据。创建和轮换结果只在当前操作中显示；提交结果未知时查询原 operation，避免重复创建或再次轮换。平台仅管理统一注册簿，不提供 OAuth 签发、设备授权或旧客户端管理页面。公开协议示例使用[独立 OIDC RP 与机器 CLI](../../saas-examples/oidc-rp/README.md)。
 
-员工和客户页面默认按具体成员关系展示姓名、账号、电话和组织，启停与删除只作用于该成员关系。员工部门岗位、角色与数据授权各有独立入口；客户页面不提供员工维护。具有相应独立权限的平台根管理员可进入“账号安全管理”标签维护全局资料、状态、退役和密码，页面明确这些操作影响全部身份。新建及账号变更遇到未知结果时保留原操作并阻止重复提交，按原编号恢复；密码只保存在本次页面内存。当前成员及操作恢复回归入口为 `npm run test:management-boundaries`。
+员工和客户页面默认按具体成员关系展示姓名、账号、电话和组织，启停与删除只作用于该成员关系。员工部门岗位与角色各有独立入口；客户页面不提供员工维护。具有相应独立权限的平台根管理员可进入“账号安全管理”标签维护全局资料、状态、退役和密码，页面明确这些操作影响全部身份。新建及账号变更遇到未知结果时保留原操作并阻止重复提交，按原编号恢复；密码只保存在本次页面内存。当前成员及操作恢复回归入口为 `npm run test:management-boundaries`。
 
 员工与客户入口分别使用 `system:user`、`system:customer`，维护动作另需 `system:user:write`、`system:customer:write`；角色分配、全局账号维护和重置密码分别使用独立权限。平台根管理员获得对应账号能力后，成员页会展示“管理账号安全”快捷入口。若已有当前基线数据库尚未登记这些权限，按[后端菜单同步命令](../backend/README.md)更新内置目录与平台超管授权，再刷新页面；普通组织和角色仍需按授权范围显式配置。
 
@@ -96,9 +95,9 @@ npm run dev
 4. `qiankun.ts` 使用 `loadMicroApp` 和标准生命周期。子应用从 qiankun props 的 `platform` 获取严格的 MicroProps DTO，从 `services` 获取宿主能力，从 `container` 获取本次挂载节点。
 5. 授权变化走子应用可选 `update`；没有 `update` 时串行卸载并重新挂载。切换组织、离开页面、授权失效和到期会撤销旧 signal，迟到结果不能进入新上下文。
 
-MicroProps 使用活动 SDK `3.0.0`、契约 `2.0`，包括应用令牌、用户、租户、组织、组织范围、角色、权限、数据授权、菜单、上下文版本/序号、到期时间、路由、主题及通知/导航回调。`routePath` 完整保留 React Router 的 pathname、search、hash；只变化 query 或 hash 也会更新子应用。菜单授权仍单独按 pathname 归一化判断，query/hash 内容不能授予其他路径访问权。
+MicroProps 使用活动 SDK `3.0.0`、契约 `2.0`，包括应用令牌、用户、租户、组织、组织范围、角色、权限、菜单、上下文版本/序号、到期时间、路由、主题及通知/导航回调。`routePath` 完整保留 React Router 的 pathname、search、hash；只变化 query 或 hash 也会更新子应用。菜单授权仍单独按 pathname 归一化判断，query/hash 内容不能授予其他路径访问权。
 
-新应用交付 HTML 与经典脚本/UMD，按平台接入合同导出 qiankun `bootstrap`、`mount`、`update`、`unmount` 四个生命周期；运行时仍为缺少 `update` 的既有应用保留上文所述重挂回退。`script[type=module]` 会被明确拒绝。资源加载禁用预取，剥离 Authorization/Cookie 并使用 `credentials: omit`；业务 API 必须通过应用令牌和 SDK 客户端访问。`services.downloadCsv` 另行检查有效上下文、导出权限、数据授权、文件名、大小和频率。
+新应用交付 HTML 与经典脚本/UMD，按平台接入合同导出 qiankun `bootstrap`、`mount`、`update`、`unmount` 四个生命周期；运行时仍为缺少 `update` 的既有应用保留上文所述重挂回退。`script[type=module]` 会被明确拒绝。资源加载禁用预取，剥离 Authorization/Cookie 并使用 `credentials: omit`；业务 API 必须通过应用令牌和 SDK 客户端访问。`services.downloadCsv` 另行检查有效上下文、导出权限、文件名、大小和频率。
 
 `runtime.ts` 对同页可信生命周期串行编排，单阶段默认期限 10 秒。生命周期超时或无法证明成功卸载时，页面运行域被锁定，必须刷新整个宿主页面恢复；取消信号和超时不能终止已经执行的 JavaScript。
 
@@ -138,7 +137,3 @@ npm run build
 | `deploy/` | 静态镜像、缓存策略和历史资源工具 |
 
 生产镜像使用本目录作为构建上下文，由非特权 Nginx 在 8080 提供宿主静态文件，健康路径为 `/healthz`。镜像构建、网关分工和旧 hash 资源保留见[静态交付](deploy/README.md)；CI 实际门禁见[持续集成说明](../.github/README.md)。
-
-## 数据权限候选管理
-
-「数据权限」维护公共策略草稿、发布、启停及历史引用；「岗位管理 → 数据权限」维护同组织岗位的策略关联。条件来自服务端资源目录，发布和关联都要先审阅预览。策略已接入平台权威求值，个人操作限制按服务端资源目录编辑；通知发布仅提供已登记的组织条件。新建组织条件默认包含下级，显式本级仍可用于收窄。参见[公共策略接口](../backend/docs/data-policy-management.md)，专项检查为 `npm run test:data-policies`。

@@ -282,8 +282,6 @@ TABLES['portal']['portal_sessions'] = _spec('id',
 PERMISSION_TABLES = (
     "membership_departments", "membership_position_assignments", "membership_roles",
     "positions", "application_permissions", "application_permission_dependencies",
-    "data_policies", "data_policy_revisions", "data_policy_rules", "position_data_policies",
-    "membership_customizations", "membership_function_exclusions", "membership_data_restrictions",
 )
 TABLES['platform']['membership_departments'] = _spec('id',
     'id:uuid:! membership_id:uuid:! organization_id:uuid:! department_id:uuid:! is_primary:bool:! status:text:! valid_from:timestamptz:! valid_until:timestamptz:? created_at:timestamptz:! updated_at:timestamptz:!')
@@ -297,20 +295,6 @@ TABLES['platform']['application_permissions'] = _spec('id',
     'id:uuid:! application_id:uuid:! code:varchar:! kind:text:! status:text:! created_at:timestamptz:!')
 TABLES['platform']['application_permission_dependencies'] = _spec('permission_id required_permission_id',
     'application_id:uuid:! permission_id:uuid:! required_permission_id:uuid:!')
-TABLES['platform']['data_policies'] = _spec('id',
-    'id:uuid:! organization_id:uuid:! application_id:uuid:! name:text:! code:text:! status:text:! draft_version:int8:! published_version:int8:? revision:int8:! draft:jsonb:!')
-TABLES['platform']['data_policy_revisions'] = _spec('policy_id version',
-    'policy_id:uuid:! version:int8:! name:text:! code:text:! created_at:timestamptz:!')
-TABLES['platform']['data_policy_rules'] = _spec('policy_id version resource action',
-    'policy_id:uuid:! version:int8:! resource:text:! action:text:! allow:jsonb:!')
-TABLES['platform']['position_data_policies'] = _spec('position_id policy_id',
-    'position_id:uuid:! policy_id:uuid:! organization_id:uuid:!')
-TABLES['platform']['membership_customizations'] = _spec('membership_id',
-    'membership_id:uuid:! organization_id:uuid:! revision:int8:!')
-TABLES['platform']['membership_function_exclusions'] = _spec('membership_id application_id permission_id',
-    'membership_id:uuid:! application_id:uuid:! permission_id:uuid:!')
-TABLES['platform']['membership_data_restrictions'] = _spec('membership_id application_id resource action',
-    'membership_id:uuid:! application_id:uuid:! resource:text:! action:text:! disabled:bool:! retain:jsonb:? exclude:jsonb:?')
 
 
 APPEND_ONLY = frozenset((

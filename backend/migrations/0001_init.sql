@@ -1201,60 +1201,6 @@ CREATE TABLE public.identity_service_clients (
     CONSTRAINT identity_service_clients_status_check CHECK ((status = ANY (ARRAY['ENABLED'::text, 'DISABLED'::text])))
 );
 
-CREATE TABLE public.managed_deployment_bindings (
-    release_id uuid NOT NULL,
-    artifact_id uuid NOT NULL,
-    CONSTRAINT uuid_v7_artifact_id CHECK (public.is_uuid_v7(artifact_id)),
-    CONSTRAINT uuid_v7_release_id CHECK (public.is_uuid_v7(release_id))
-);
-
-CREATE TABLE public.managed_deployment_jobs (
-    id uuid NOT NULL,
-    artifact_id uuid NOT NULL,
-    release_id uuid NOT NULL,
-    request_id uuid NOT NULL,
-    payload_sha256 text NOT NULL,
-    operation text NOT NULL,
-    state text DEFAULT 'QUEUED'::text NOT NULL,
-    attempt integer DEFAULT 0 NOT NULL,
-    nonce uuid,
-    lease_until timestamp with time zone,
-    receipt jsonb,
-    error_code text,
-    created_by uuid NOT NULL,
-    created_at timestamp with time zone DEFAULT now() NOT NULL,
-    updated_at timestamp with time zone DEFAULT now() NOT NULL,
-    CONSTRAINT managed_deployment_jobs_attempt_check CHECK ((attempt >= 0)),
-    CONSTRAINT managed_deployment_jobs_operation_check CHECK ((operation = ANY (ARRAY['DEPLOY'::text, 'CLEANUP'::text]))),
-    CONSTRAINT managed_deployment_jobs_state_check CHECK ((state = ANY (ARRAY['QUEUED'::text, 'RUNNING'::text, 'READY'::text, 'FAILED'::text, 'CLEANED'::text]))),
-    CONSTRAINT uuid_v7_artifact_id CHECK (public.is_uuid_v7(artifact_id)),
-    CONSTRAINT uuid_v7_created_by CHECK (public.is_uuid_v7(created_by)),
-    CONSTRAINT uuid_v7_id CHECK (public.is_uuid_v7(id)),
-    CONSTRAINT uuid_v7_nonce CHECK (public.is_uuid_v7(nonce)),
-    CONSTRAINT uuid_v7_release_id CHECK (public.is_uuid_v7(release_id)),
-    CONSTRAINT uuid_v7_request_id CHECK (public.is_uuid_v7(request_id))
-);
-
-CREATE TABLE public.managed_image_artifacts (
-    id uuid NOT NULL,
-    application_id uuid NOT NULL,
-    version text NOT NULL,
-    target_id text NOT NULL,
-    template_id text NOT NULL,
-    image_ref text NOT NULL,
-    policy_revision text NOT NULL,
-    public_url text NOT NULL,
-    state text DEFAULT 'PENDING'::text NOT NULL,
-    image_id text,
-    route_sha256 text,
-    container_name text,
-    ever_ready boolean DEFAULT false NOT NULL,
-    created_at timestamp with time zone DEFAULT now() NOT NULL,
-    CONSTRAINT managed_image_artifacts_state_check CHECK ((state = ANY (ARRAY['PENDING'::text, 'READY'::text, 'CLEANING'::text, 'REMOVED'::text]))),
-    CONSTRAINT uuid_v7_application_id CHECK (public.is_uuid_v7(application_id)),
-    CONSTRAINT uuid_v7_id CHECK (public.is_uuid_v7(id))
-);
-
 
 CREATE TABLE public.memberships (
     id uuid NOT NULL,
@@ -2305,53 +2251,6 @@ CREATE INDEX auth_security_notification_outbox_pending_idx
     ON public.auth_security_notification_outbox(available_at, created_at, id)
     WHERE delivered_at IS NULL;
 
-CREATE TABLE public.zip_distribution_jobs (
-    id uuid NOT NULL,
-    application_id uuid NOT NULL,
-    release_id uuid NOT NULL,
-    group_id text NOT NULL,
-    public_root text NOT NULL,
-    artifact_digest text NOT NULL,
-    manifest jsonb NOT NULL,
-    policy_revision text NOT NULL,
-    policy jsonb NOT NULL,
-    request_id uuid NOT NULL,
-    payload_sha256 text NOT NULL,
-    state text DEFAULT 'QUEUED'::text NOT NULL,
-    attempt integer DEFAULT 0 NOT NULL,
-    nonce uuid,
-    lease_until timestamp with time zone,
-    verification_nonce uuid,
-    verified_at timestamp with time zone,
-    ever_ready boolean DEFAULT false NOT NULL,
-    error_code text,
-    created_by uuid NOT NULL,
-    created_at timestamp with time zone DEFAULT now() NOT NULL,
-    updated_at timestamp with time zone DEFAULT now() NOT NULL,
-    CONSTRAINT uuid_v7_application_id CHECK (public.is_uuid_v7(application_id)),
-    CONSTRAINT uuid_v7_created_by CHECK (public.is_uuid_v7(created_by)),
-    CONSTRAINT uuid_v7_id CHECK (public.is_uuid_v7(id)),
-    CONSTRAINT uuid_v7_nonce CHECK (public.is_uuid_v7(nonce)),
-    CONSTRAINT uuid_v7_release_id CHECK (public.is_uuid_v7(release_id)),
-    CONSTRAINT uuid_v7_request_id CHECK (public.is_uuid_v7(request_id)),
-    CONSTRAINT uuid_v7_verification_nonce CHECK (public.is_uuid_v7(verification_nonce)),
-    CONSTRAINT zip_distribution_jobs_artifact_digest_check CHECK ((artifact_digest ~ '^[0-9a-f]{64}$'::text)),
-    CONSTRAINT zip_distribution_jobs_attempt_check CHECK ((attempt >= 0)),
-    CONSTRAINT zip_distribution_jobs_state_check CHECK ((state = ANY (ARRAY['QUEUED'::text, 'RUNNING'::text, 'READY'::text, 'FAILED'::text])))
-);
-
-CREATE TABLE public.zip_distribution_nodes (
-    job_id uuid NOT NULL,
-    node_id text NOT NULL,
-    state text DEFAULT 'PENDING'::text NOT NULL,
-    attempt integer DEFAULT 0 NOT NULL,
-    receipt jsonb,
-    error_code text,
-    verified_at timestamp with time zone,
-    CONSTRAINT uuid_v7_job_id CHECK (public.is_uuid_v7(job_id)),
-    CONSTRAINT zip_distribution_nodes_state_check CHECK ((state = ANY (ARRAY['PENDING'::text, 'READY'::text, 'FAILED'::text])))
-);
-
 ALTER TABLE ONLY public.audit_logs ALTER COLUMN id SET DEFAULT nextval('public.audit_logs_id_seq'::regclass);
 
 ALTER TABLE ONLY public.application_deployments
@@ -2443,24 +2342,6 @@ ALTER TABLE ONLY public.identity_service_clients
 
 ALTER TABLE ONLY public.identity_service_clients
     ADD CONSTRAINT identity_service_clients_secret_hash_key UNIQUE (secret_hash);
-
-ALTER TABLE ONLY public.managed_deployment_bindings
-    ADD CONSTRAINT managed_deployment_bindings_pkey PRIMARY KEY (release_id);
-
-ALTER TABLE ONLY public.managed_deployment_jobs
-    ADD CONSTRAINT managed_deployment_jobs_pkey PRIMARY KEY (id);
-
-ALTER TABLE ONLY public.managed_deployment_jobs
-    ADD CONSTRAINT managed_deployment_jobs_request_id_key UNIQUE (request_id);
-
-ALTER TABLE ONLY public.managed_image_artifacts
-    ADD CONSTRAINT managed_image_artifacts_application_id_version_target_id_key UNIQUE (application_id, version, target_id);
-
-ALTER TABLE ONLY public.managed_image_artifacts
-    ADD CONSTRAINT managed_image_artifacts_pkey PRIMARY KEY (id);
-
-ALTER TABLE ONLY public.managed_image_artifacts
-    ADD CONSTRAINT managed_image_artifacts_public_url_key UNIQUE (public_url);
 
 
 ALTER TABLE ONLY public.memberships
@@ -2573,18 +2454,6 @@ ALTER TABLE ONLY public.users
 ALTER TABLE ONLY public.users
     ADD CONSTRAINT users_username_key UNIQUE (username);
 
-ALTER TABLE ONLY public.zip_distribution_jobs
-    ADD CONSTRAINT zip_distribution_jobs_pkey PRIMARY KEY (id);
-
-ALTER TABLE ONLY public.zip_distribution_jobs
-    ADD CONSTRAINT zip_distribution_jobs_release_id_key UNIQUE (release_id);
-
-ALTER TABLE ONLY public.zip_distribution_jobs
-    ADD CONSTRAINT zip_distribution_jobs_request_id_key UNIQUE (request_id);
-
-ALTER TABLE ONLY public.zip_distribution_nodes
-    ADD CONSTRAINT zip_distribution_nodes_pkey PRIMARY KEY (job_id, node_id);
-
 CREATE INDEX application_release_operations_pending ON public.application_release_operations USING btree (application_id);
 
 CREATE INDEX idx_audit_action ON public.audit_logs USING btree (action);
@@ -2678,12 +2547,6 @@ CREATE UNIQUE INDEX idx_users_login_email ON public.users USING btree (lower(btr
 
 CREATE UNIQUE INDEX idx_users_login_phone ON public.users USING btree (NULLIF(regexp_replace((phone)::text, '[[:space:]()\-]'::text, ''::text, 'g'::text),''::text)) WHERE ((phone)::text <> ''::text);
 
-CREATE UNIQUE INDEX managed_deployment_one_worker ON public.managed_deployment_jobs USING btree (artifact_id) WHERE (state = ANY (ARRAY['QUEUED'::text, 'RUNNING'::text]));
-
-CREATE INDEX managed_deployment_queue ON public.managed_deployment_jobs USING btree (state, created_at);
-
-CREATE INDEX managed_deployment_releases ON public.managed_deployment_jobs USING btree (release_id);
-
 CREATE UNIQUE INDEX uniq_tenants_platform ON public.tenants USING btree (is_platform) WHERE is_platform;
 
 CREATE UNIQUE INDEX uq_departments_id_organization ON public.departments USING btree (id, organization_id);
@@ -2691,12 +2554,6 @@ CREATE UNIQUE INDEX uq_departments_id_organization ON public.departments USING b
 CREATE UNIQUE INDEX uq_org_root_per_tenant ON public.organizations USING btree (tenant_id) WHERE (parent_id IS NULL);
 
 CREATE UNIQUE INDEX uq_organizations_id_tenant ON public.organizations USING btree (id, tenant_id);
-
-CREATE INDEX zip_distribution_application ON public.zip_distribution_jobs USING btree (application_id, created_at);
-
-CREATE INDEX zip_distribution_public_root ON public.zip_distribution_jobs USING btree (public_root);
-
-CREATE INDEX zip_distribution_queue ON public.zip_distribution_jobs USING btree (state, created_at);
 
 CREATE TRIGGER application_release_artifact_immutable BEFORE UPDATE ON public.application_release_artifacts FOR EACH ROW EXECUTE FUNCTION public.protect_application_release_artifact();
 
@@ -2806,21 +2663,6 @@ ALTER TABLE ONLY public.identity_account_tombstones
 ALTER TABLE ONLY public.identity_auth_command_receipts
     ADD CONSTRAINT identity_auth_command_receipts_service_id_fkey FOREIGN KEY (service_id) REFERENCES public.identity_service_clients(id);
 
-ALTER TABLE ONLY public.managed_deployment_bindings
-    ADD CONSTRAINT managed_deployment_bindings_artifact_id_fkey FOREIGN KEY (artifact_id) REFERENCES public.managed_image_artifacts(id);
-
-ALTER TABLE ONLY public.managed_deployment_bindings
-    ADD CONSTRAINT managed_deployment_bindings_release_id_fkey FOREIGN KEY (release_id) REFERENCES public.application_releases(id);
-
-ALTER TABLE ONLY public.managed_deployment_jobs
-    ADD CONSTRAINT managed_deployment_jobs_artifact_id_fkey FOREIGN KEY (artifact_id) REFERENCES public.managed_image_artifacts(id);
-
-ALTER TABLE ONLY public.managed_deployment_jobs
-    ADD CONSTRAINT managed_deployment_jobs_release_id_fkey FOREIGN KEY (release_id) REFERENCES public.application_releases(id);
-
-ALTER TABLE ONLY public.managed_image_artifacts
-    ADD CONSTRAINT managed_image_artifacts_application_id_fkey FOREIGN KEY (application_id) REFERENCES public.applications(id);
-
 
 
 ALTER TABLE ONLY public.memberships
@@ -2920,16 +2762,6 @@ ALTER TABLE ONLY public.tenant_menus
     ADD CONSTRAINT tenant_menus_tenant_id_fkey FOREIGN KEY (tenant_id) REFERENCES public.tenants(id) ON DELETE CASCADE;
 
 
-
-
-ALTER TABLE ONLY public.zip_distribution_jobs
-    ADD CONSTRAINT zip_distribution_jobs_application_id_fkey FOREIGN KEY (application_id) REFERENCES public.applications(id);
-
-ALTER TABLE ONLY public.zip_distribution_jobs
-    ADD CONSTRAINT zip_distribution_jobs_release_id_fkey FOREIGN KEY (release_id) REFERENCES public.application_releases(id);
-
-ALTER TABLE ONLY public.zip_distribution_nodes
-    ADD CONSTRAINT zip_distribution_nodes_job_id_fkey FOREIGN KEY (job_id) REFERENCES public.zip_distribution_jobs(id);
 
 REVOKE ALL ON FUNCTION public.bff_auth_proof_active(subject_ref uuid, sid_ref uuid, grant_ref uuid, account_generation bigint, client_ref uuid, policy_generation bigint, expected_issuer text) FROM PUBLIC;
 REVOKE ALL ON FUNCTION public.auth_user_grant_source_active(subject_ref uuid, sid_ref uuid, grant_ref uuid, account_generation bigint, client_ref uuid, policy_generation bigint, expected_issuer text, expected_purpose text, expected_member_type text) FROM PUBLIC;
@@ -4414,7 +4246,7 @@ CREATE TABLE public.permission_change_previews (
     actor_identity_version bigint NOT NULL,
     actor_account_version bigint NOT NULL,
     target_membership_id uuid NOT NULL REFERENCES public.memberships(id) ON DELETE CASCADE,
-    kind text NOT NULL CHECK(kind IN ('departments','position-assignments','roles','customizations')),
+    kind text NOT NULL CHECK(kind IN ('departments','position-assignments','roles')),
     request_digest char(64) NOT NULL,
     version char(64) NOT NULL,
     expires_at timestamptz NOT NULL
@@ -4425,97 +4257,10 @@ CREATE TABLE public.permission_change_operations (
     actor_membership_id uuid NOT NULL REFERENCES public.memberships(id) ON DELETE CASCADE,
     actor_session_id uuid NOT NULL,
     target_membership_id uuid NOT NULL REFERENCES public.memberships(id) ON DELETE CASCADE,
-    kind text NOT NULL CHECK(kind IN ('departments','position-assignments','roles','customizations')),
+    kind text NOT NULL CHECK(kind IN ('departments','position-assignments','roles')),
     request_digest char(64) NOT NULL,
     result jsonb NOT NULL,
     created_at timestamptz NOT NULL DEFAULT now()
-);
-
-CREATE TABLE public.data_policies (
- id uuid PRIMARY KEY CHECK(public.is_uuid_v7(id)),
- organization_id uuid NOT NULL REFERENCES public.organizations(id),
- application_id uuid NOT NULL REFERENCES public.applications(id),
- name text NOT NULL CHECK(length(name) BETWEEN 1 AND 100),
- code text NOT NULL CHECK(length(code) BETWEEN 1 AND 100),
- status text NOT NULL DEFAULT 'ENABLED' CHECK(status IN ('ENABLED','DISABLED')),
- draft_version bigint NOT NULL DEFAULT 1,
- published_version bigint,
- revision bigint NOT NULL DEFAULT 1,
- draft jsonb NOT NULL,
- UNIQUE(organization_id,application_id,code), UNIQUE(id,organization_id)
-);
-CREATE TABLE public.data_policy_revisions (
- policy_id uuid NOT NULL REFERENCES public.data_policies(id),
- version bigint NOT NULL CHECK(version>0),
- name text NOT NULL, code text NOT NULL,
- created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
- PRIMARY KEY(policy_id,version)
-);
-CREATE TABLE public.data_policy_rules (
- policy_id uuid NOT NULL, version bigint NOT NULL,
- resource text NOT NULL, action text NOT NULL, allow jsonb NOT NULL,
- PRIMARY KEY(policy_id,version,resource,action),
- FOREIGN KEY(policy_id,version) REFERENCES public.data_policy_revisions(policy_id,version)
-);
-ALTER TABLE public.data_policies ADD FOREIGN KEY(id,published_version) REFERENCES public.data_policy_revisions(policy_id,version) DEFERRABLE INITIALLY DEFERRED;
-ALTER TABLE public.positions ADD CONSTRAINT positions_policy_org_unique UNIQUE(id,organization_id);
-CREATE TABLE public.position_data_policies (
- position_id uuid NOT NULL, policy_id uuid NOT NULL, organization_id uuid NOT NULL,
- PRIMARY KEY(position_id,policy_id),
- FOREIGN KEY(position_id,organization_id) REFERENCES public.positions(id,organization_id),
- FOREIGN KEY(policy_id,organization_id) REFERENCES public.data_policies(id,organization_id)
-);
-CREATE INDEX position_data_policies_policy ON public.position_data_policies(policy_id,position_id);
-CREATE FUNCTION public.reject_published_policy_edit() RETURNS trigger LANGUAGE plpgsql AS $$
-BEGIN RAISE EXCEPTION 'published policy revision is immutable' USING ERRCODE='23514'; END $$;
-CREATE TRIGGER immutable_policy_revision BEFORE UPDATE OR DELETE ON public.data_policy_revisions FOR EACH ROW EXECUTE FUNCTION public.reject_published_policy_edit();
-CREATE TRIGGER immutable_policy_rule BEFORE UPDATE OR DELETE ON public.data_policy_rules FOR EACH ROW EXECUTE FUNCTION public.reject_published_policy_edit();
-CREATE FUNCTION public.guard_published_rule_insert() RETURNS trigger LANGUAGE plpgsql AS $$
-BEGIN
- IF EXISTS(SELECT 1 FROM public.data_policies WHERE id=NEW.policy_id AND published_version>=NEW.version) THEN
-  RAISE EXCEPTION 'cannot append to a published policy' USING ERRCODE='23514';
- END IF;
- RETURN NEW;
-END $$;
-CREATE TRIGGER immutable_policy_rule_insert BEFORE INSERT ON public.data_policy_rules FOR EACH ROW EXECUTE FUNCTION public.guard_published_rule_insert();
-CREATE TABLE public.data_policy_operations (
- id uuid PRIMARY KEY CHECK(public.is_uuid_v7(id)),
- actor_membership_id uuid NOT NULL REFERENCES public.memberships(id),
- session_id uuid NOT NULL, kind text NOT NULL, target_id uuid NOT NULL,
- digest text NOT NULL, result jsonb NOT NULL,
- created_at timestamptz NOT NULL DEFAULT clock_timestamp()
-);
-CREATE TABLE public.data_policy_previews (
- token_hash text PRIMARY KEY, operation_id uuid NOT NULL,
- actor_membership_id uuid NOT NULL REFERENCES public.memberships(id),
- session_id uuid NOT NULL, kind text NOT NULL, target_id uuid NOT NULL,
- digest text NOT NULL, version text NOT NULL, expires_at timestamptz NOT NULL
-);
-CREATE INDEX data_policy_previews_expiry ON public.data_policy_previews(expires_at);
-
--- One aggregate per exact organization member, independent of public sources.
-CREATE TABLE public.membership_customizations (
-    membership_id uuid PRIMARY KEY,
-    organization_id uuid NOT NULL,
-    revision bigint NOT NULL DEFAULT 0 CHECK (revision >= 0),
-    FOREIGN KEY (membership_id, organization_id) REFERENCES public.memberships(id, organization_id) ON DELETE CASCADE
-);
-CREATE TABLE public.membership_function_exclusions (
-    membership_id uuid NOT NULL REFERENCES public.membership_customizations(membership_id) ON DELETE CASCADE,
-    application_id uuid NOT NULL,
-    permission_id uuid NOT NULL,
-    PRIMARY KEY (membership_id, application_id, permission_id),
-    FOREIGN KEY (permission_id, application_id) REFERENCES public.application_permissions(id, application_id)
-);
-CREATE TABLE public.membership_data_restrictions (
-    membership_id uuid NOT NULL REFERENCES public.membership_customizations(membership_id) ON DELETE CASCADE,
-    application_id uuid NOT NULL REFERENCES public.applications(id),
-    resource text NOT NULL CHECK (resource ~ '^[a-z][a-z0-9_-]{0,99}$'),
-    action text NOT NULL CHECK (action ~ '^[a-z][a-z0-9_-]{0,99}$'),
-    disabled boolean NOT NULL,
-    retain jsonb CHECK (jsonb_typeof(retain) = 'object'),
-    exclude jsonb CHECK (jsonb_typeof(exclude) = 'object'),
-    PRIMARY KEY (membership_id, application_id, resource, action)
 );
 
 -- Minimal expiry projection, without granting access to identity-owned rows.
@@ -4539,20 +4284,6 @@ RETURNS timestamptz LANGUAGE sql STABLE SECURITY DEFINER SET search_path TO pg_c
 $$;
 REVOKE ALL ON FUNCTION public.authorization_identity_deadline(uuid,uuid,uuid) FROM PUBLIC;
 
-
-CREATE TABLE IF NOT EXISTS public.data_query_endpoints (
- application_id uuid NOT NULL REFERENCES public.applications(id) ON DELETE CASCADE,
- menu_id uuid NOT NULL REFERENCES public.menus(id) ON DELETE CASCADE,
- name text NOT NULL CHECK(length(name) BETWEEN 1 AND 100),
- method text NOT NULL CHECK(method IN ('GET','POST')),
- path text NOT NULL CHECK(path LIKE '/%' AND path NOT LIKE '//%'),
- resource text NOT NULL, action text NOT NULL,
- status text NOT NULL DEFAULT 'ENABLED' CHECK(status IN ('ENABLED','DISABLED')),
- created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
- updated_at timestamptz NOT NULL DEFAULT clock_timestamp(),
- PRIMARY KEY (application_id, resource, action)
-);
-CREATE INDEX IF NOT EXISTS data_query_endpoints_menu ON public.data_query_endpoints(menu_id);
 
 -- Independent operation catalog: administrative registration is distinct from
 -- executable data-scope contracts and from third-party integration evidence.
@@ -4579,7 +4310,6 @@ CREATE TABLE IF NOT EXISTS public.api_operations (
  name text NOT NULL CHECK(length(name) BETWEEN 1 AND 100),
  function_requirement text NOT NULL DEFAULT '' CHECK(length(function_requirement)<=100),
  status text NOT NULL DEFAULT 'ENABLED' CHECK(status IN ('ENABLED','DISABLED')),
- supports_data_permission boolean NOT NULL DEFAULT false,
  primary_menu_id uuid REFERENCES public.menus(id) ON DELETE SET NULL,
  config_version bigint NOT NULL DEFAULT 1 CHECK(config_version>=1),
  created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
@@ -4603,29 +4333,6 @@ CREATE TABLE IF NOT EXISTS public.api_menu_operation_refs (
  CONSTRAINT api_menu_operation_refs_application FOREIGN KEY (application_id,operation_id) REFERENCES public.api_operations(application_id,id)
 );
 CREATE INDEX IF NOT EXISTS api_menu_operation_refs_operation ON public.api_menu_operation_refs(operation_id);
-
-CREATE TABLE IF NOT EXISTS public.api_operation_data_capabilities (
- id uuid PRIMARY KEY,
- application_id uuid NOT NULL REFERENCES public.applications(id) ON DELETE CASCADE,
- operation_id uuid NOT NULL REFERENCES public.api_operations(id) ON DELETE CASCADE,
- resource text NOT NULL CHECK(resource ~ '^[a-z0-9][a-z0-9_-]{0,99}$'),
- action text NOT NULL CHECK(action ~ '^[a-z0-9][a-z0-9_-]{0,99}$'),
- requested_conditions jsonb NOT NULL DEFAULT '[]'::jsonb CHECK (jsonb_typeof(requested_conditions)='array'),
- verified_conditions jsonb NOT NULL DEFAULT '[]'::jsonb CHECK (jsonb_typeof(verified_conditions)='array'),
- binding text,
- integration_status text NOT NULL DEFAULT 'PENDING' CHECK(integration_status IN ('PENDING','READY','INVALID')),
- verified_contract_digest text,
- verification_evidence text NOT NULL DEFAULT '',
- version bigint NOT NULL DEFAULT 1 CHECK(version>=1),
- created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
- updated_at timestamptz NOT NULL DEFAULT clock_timestamp(),
- CONSTRAINT api_operation_data_capabilities_id_uuid_v7 CHECK (public.is_uuid_v7(id)),
- CONSTRAINT api_operation_data_capabilities_operation UNIQUE (operation_id),
- CONSTRAINT api_operation_data_capabilities_key UNIQUE (application_id,resource,action),
- CONSTRAINT api_operation_data_capabilities_app FOREIGN KEY (application_id,operation_id) REFERENCES public.api_operations(application_id,id),
- CONSTRAINT api_operation_data_capabilities_ready CHECK (integration_status<>'READY' OR (verified_contract_digest ~ '^[0-9a-f]{64}$' AND jsonb_array_length(verified_conditions)>0 AND binding IS NOT NULL))
-);
-CREATE INDEX IF NOT EXISTS api_operation_data_capabilities_status ON public.api_operation_data_capabilities(integration_status);
 
 -- Identity administration calls this only after proving the actual platform root.
 -- Resolve canonical member roles, logical exclusions and transitive dependencies.
@@ -4658,8 +4365,7 @@ BEGIN
                     WHERE mr.membership_id=c.membership_id AND mr.organization_id=c.organization_id
                       AND mr.status='ENABLED' AND mr.valid_from<=statement_timestamp()
                       AND (mr.valid_until IS NULL OR mr.valid_until>statement_timestamp())))
-            AND NOT EXISTS(SELECT 1 FROM public.membership_function_exclusions e
-                WHERE e.membership_id=c.membership_id AND e.application_id=a.id AND e.permission_id=p.id) AS available
+            AS available
         FROM context c CROSS JOIN public.application_permissions p
         JOIN public.applications a ON a.id=p.application_id
     )
@@ -4675,3 +4381,115 @@ BEGIN
 END $$;
 
 REVOKE ALL ON FUNCTION public.platform_member_function_allowed(uuid,text) FROM PUBLIC;
+
+
+-- 合并来源：0002_interface_operation_remarks.sql
+-- 当前接口目录增加可编辑备注；保留已执行的 0001 和既有业务数据。
+-- NULL 表示尚未初始化描述，显式空串表示管理员清空，启动同步不重新填充。
+ALTER TABLE public.api_operations ADD COLUMN remarks text;
+ALTER TABLE public.api_operations ADD CONSTRAINT api_operations_remarks_length CHECK (remarks IS NULL OR char_length(remarks)<=1000);
+COMMENT ON COLUMN public.api_operations.remarks IS '接口用途与注意事项；NULL为尚未初始化，空串为显式清空';
+
+-- 合并来源：0009_responsibility_scope.sql
+-- 负责范围：客户成员到当前有效负责员工的受控关联。
+-- 平台不推断创建人、处理人或通用 owner；该关系由受控管理接口写入。
+CREATE TABLE public.customer_member_responsibilities (
+    customer_membership_id uuid PRIMARY KEY,
+    responsible_membership_id uuid NOT NULL,
+    tenant_id uuid NOT NULL,
+    organization_id uuid NOT NULL,
+    version bigint NOT NULL DEFAULT 1 CHECK (version > 0),
+    created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    updated_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    CHECK (customer_membership_id <> responsible_membership_id),
+    FOREIGN KEY (customer_membership_id) REFERENCES public.memberships(id) ON DELETE CASCADE,
+    FOREIGN KEY (responsible_membership_id) REFERENCES public.memberships(id) ON DELETE RESTRICT,
+    FOREIGN KEY (tenant_id) REFERENCES public.tenants(id),
+    FOREIGN KEY (organization_id) REFERENCES public.organizations(id)
+);
+COMMENT ON TABLE public.customer_member_responsibilities IS '客户成员当前有效负责人；负责范围只按此受控关系求值';
+
+CREATE TABLE public.customer_member_responsibility_history (
+    id uuid PRIMARY KEY,
+    customer_membership_id uuid NOT NULL,
+    responsible_membership_id uuid NOT NULL,
+    version bigint NOT NULL CHECK (version > 0),
+    changed_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    actor_membership_id uuid NOT NULL,
+    reason text NOT NULL CHECK (char_length(reason) BETWEEN 1 AND 500),
+    FOREIGN KEY (customer_membership_id) REFERENCES public.memberships(id) ON DELETE CASCADE,
+    FOREIGN KEY (responsible_membership_id) REFERENCES public.memberships(id),
+    FOREIGN KEY (actor_membership_id) REFERENCES public.memberships(id)
+);
+CREATE INDEX customer_member_responsibility_history_lookup
+    ON public.customer_member_responsibility_history (customer_membership_id, version DESC);
+
+CREATE FUNCTION public.customer_member_responsibility_guard() RETURNS trigger
+LANGUAGE plpgsql AS $$
+DECLARE
+    c_type text;
+    c_status text;
+    c_org uuid;
+    c_tenant uuid;
+    r_type text;
+    r_status text;
+    r_org uuid;
+    r_tenant uuid;
+BEGIN
+    SELECT m.member_type, m.status, m.organization_id, o.tenant_id
+      INTO c_type, c_status, c_org, c_tenant
+      FROM public.memberships m JOIN public.organizations o ON o.id=m.organization_id
+     WHERE m.id=NEW.customer_membership_id;
+    SELECT m.member_type, m.status, m.organization_id, o.tenant_id
+      INTO r_type, r_status, r_org, r_tenant
+      FROM public.memberships m JOIN public.organizations o ON o.id=m.organization_id
+     WHERE m.id=NEW.responsible_membership_id;
+    IF c_type IS NULL OR r_type IS NULL THEN
+        RAISE EXCEPTION 'RESPONSIBILITY_MEMBERSHIP_MISSING';
+    END IF;
+    IF c_type <> 'CUSTOMER' OR c_status <> 'ENABLED' THEN
+        RAISE EXCEPTION 'RESPONSIBILITY_CUSTOMER_INVALID';
+    END IF;
+    IF r_type <> 'EMPLOYEE' OR r_status <> 'ENABLED' THEN
+        RAISE EXCEPTION 'RESPONSIBILITY_EMPLOYEE_INVALID';
+    END IF;
+    IF c_tenant IS DISTINCT FROM NEW.tenant_id OR r_tenant IS DISTINCT FROM NEW.tenant_id
+       OR c_org IS DISTINCT FROM NEW.organization_id THEN
+        RAISE EXCEPTION 'RESPONSIBILITY_TENANT_OR_ORGANIZATION_INVALID';
+    END IF;
+    IF NOT EXISTS (
+        WITH RECURSIVE chain(id,parent_id) AS (
+            SELECT id,parent_id FROM public.organizations WHERE id=c_org
+            UNION ALL
+            SELECT o.id,o.parent_id FROM public.organizations o JOIN chain ch ON o.id=ch.parent_id
+        )
+        SELECT 1 FROM chain WHERE id=r_org
+    ) THEN
+        RAISE EXCEPTION 'RESPONSIBILITY_EMPLOYEE_OUTSIDE_SCOPE';
+    END IF;
+    RETURN NEW;
+END $$;
+CREATE TRIGGER customer_member_responsibility_guard
+    BEFORE INSERT OR UPDATE ON public.customer_member_responsibilities
+    FOR EACH ROW EXECUTE FUNCTION public.customer_member_responsibility_guard();
+
+DO $grant_responsibility_runtime$
+DECLARE runtime_role name; owner_role name;
+BEGIN
+    SELECT platform_runtime, platform_owner INTO runtime_role, owner_role FROM public.identity_deployment_state WHERE singleton;
+    IF FOUND THEN
+        IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname=runtime_role
+            AND NOT rolsuper AND NOT rolcreatedb AND NOT rolcreaterole AND NOT rolbypassrls)
+          OR NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname=owner_role
+            AND NOT rolcanlogin AND NOT rolsuper AND NOT rolcreatedb AND NOT rolcreaterole AND NOT rolbypassrls) THEN
+            RAISE EXCEPTION 'RESPONSIBILITY_ROLE_INVALID';
+        END IF;
+        EXECUTE pg_catalog.format('ALTER TABLE public.customer_member_responsibilities OWNER TO %I',owner_role);
+        EXECUTE pg_catalog.format('GRANT SELECT,INSERT,UPDATE,DELETE ON public.customer_member_responsibilities TO %I',runtime_role);
+        EXECUTE pg_catalog.format('ALTER TABLE public.customer_member_responsibility_history OWNER TO %I',owner_role);
+        EXECUTE pg_catalog.format('GRANT SELECT,INSERT ON public.customer_member_responsibility_history TO %I',runtime_role);
+        EXECUTE pg_catalog.format('ALTER FUNCTION public.customer_member_responsibility_guard() OWNER TO %I',owner_role);
+        EXECUTE pg_catalog.format('GRANT EXECUTE ON FUNCTION public.customer_member_responsibility_guard() TO %I',runtime_role);
+    END IF;
+END
+$grant_responsibility_runtime$;

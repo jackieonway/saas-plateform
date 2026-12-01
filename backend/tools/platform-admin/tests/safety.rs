@@ -72,7 +72,6 @@ fn offline_bootstrap_plans_show_qiankun_entry_defaults_for_both_apps() {
             assert_eq!(output["entryType"], "HTML");
             assert_eq!(output["entryUrl"], entry);
             assert_eq!(output["basePath"], format!("/micro/{app}"));
-            assert_eq!(output["grants"], json!([]));
             assert!(!output.to_string().contains("CANARY"));
         }
     }
@@ -193,118 +192,6 @@ fn app_selection_is_closed_and_each_release_prefix_belongs_to_the_selected_app()
         .unwrap_err()
         .category(),
         "INVALID_RELEASE"
-    );
-    fs::remove_file(path).unwrap();
-}
-
-#[test]
-fn grants_use_manifest_app_and_reject_explicit_selection_conflicts_before_network() {
-    let mut manifest: Value = serde_json::from_str(include_str!(
-        "../manifests/stores-grants.manifest.example.json"
-    ))
-    .unwrap();
-    manifest["applicationId"] = json!("11111111-1111-7111-8111-111111111111");
-    for (index, value) in manifest["menuIds"]
-        .as_object_mut()
-        .unwrap()
-        .values_mut()
-        .enumerate()
-    {
-        *value = json!(format!("00000000-0000-7000-8000-{:012x}", index + 10));
-    }
-    let path = temp_json(&manifest);
-    let environment =
-        BTreeMap::from([("PLATFORM_API_ORIGIN".into(), "invalid secret origin".into())]);
-    for command in ["grants-plan", "grants-apply"] {
-        assert_eq!(
-            run(
-                args(&[
-                    command,
-                    "--app-id",
-                    "22222222-2222-7222-8222-222222222222",
-                    "--manifest",
-                    path.to_str().unwrap()
-                ]),
-                &environment
-            )
-            .unwrap_err()
-            .category(),
-            "APPLICATION_SELECTION_CONFLICT"
-        );
-        assert!(
-            run(
-                args(&[
-                    command,
-                    "--app-id",
-                    "11111111-1111-7111-8111-111111111111",
-                    "--manifest",
-                    path.to_str().unwrap()
-                ]),
-                &environment
-            )
-            .is_ok()
-        );
-        let output = run(
-            args(&[command, "--manifest", path.to_str().unwrap()]),
-            &environment,
-        )
-        .unwrap();
-        assert_eq!(output["applicationCode"], "stores");
-        assert!(
-            run(
-                args(&[
-                    command,
-                    "--app-code",
-                    "stores",
-                    "--manifest",
-                    path.to_str().unwrap()
-                ]),
-                &environment
-            )
-            .is_ok()
-        );
-        assert_eq!(
-            run(
-                args(&[
-                    command,
-                    "--app-code",
-                    "work-orders",
-                    "--manifest",
-                    path.to_str().unwrap()
-                ]),
-                &environment
-            )
-            .unwrap_err()
-            .category(),
-            "APPLICATION_SELECTION_CONFLICT"
-        );
-    }
-    assert_eq!(
-        run(
-            args(&[
-                "grants-apply",
-                "--apply",
-                "--app-code",
-                "work-orders",
-                "--manifest",
-                path.to_str().unwrap()
-            ]),
-            &environment
-        )
-        .unwrap_err()
-        .category(),
-        "APPLICATION_SELECTION_CONFLICT"
-    );
-    manifest["applicationCode"] = json!("unknown-app");
-    fs::write(&path, manifest.to_string()).unwrap();
-    assert_eq!(
-        run(
-            args(&["grants-plan", "--manifest", path.to_str().unwrap()]),
-            &environment
-        )
-        .unwrap_err()
-        .category(),
-        "INVALID_GRANT_MANIFEST"
     );
     fs::remove_file(path).unwrap();
 }

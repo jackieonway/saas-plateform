@@ -72,7 +72,6 @@ monitoring、recovery 分别进入 `backend/ops/monitoring`、`backend/ops/recov
 | `release_tests::database_upgrade::` | 1 | 标准初始化与历史基线升级 |
 | `release_tests::qiankun_only::` | 1 | qiankun 准入、旧入口处理与历史发布归档 |
 | `release_tests::url_entries::` | 1 | 环境 URL 入口与代理配置 |
-| `data_grant_tests::` | 2 | 数据授权写入与隔离 |
 | `data_grant_discovery_tests::` | 2 | 授权发现与成员范围 |
 | `platform_session_refresh_tests::` | 2 | 会话刷新和成员变更 |
 | `routes::application_setup::tests::` | 2 | 微应用就绪、授权、审计与锁顺序 |

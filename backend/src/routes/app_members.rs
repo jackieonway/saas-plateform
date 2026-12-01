@@ -1,5 +1,5 @@
 //! Minimal direct-member view for business assignment, protected by the current
-//! application's operation permission and independent resource data grant.
+//! application's operation permission.
 //! Legacy user-ID responses always resolve one enabled EMPLOYEE relationship;
 //! another relationship type can neither qualify nor duplicate that target.
 use crate::util::uuid7::ParseUuid7;
@@ -78,41 +78,17 @@ fn organization_ids(value: &Value) -> Option<Vec<Uuid>> {
         .collect()
 }
 
-fn organization_allowed(
-    ctx: &Value,
-    grant: &Value,
-    org: Uuid,
-    target: Uuid,
-) -> Result<bool, AppError> {
-    use saas_platform_backend::authorization_policy::{
-        member_organization_allowed, MemberScope, OrganizationCeiling,
-    };
-    let finite = match ctx.get("organizationScopeIds") {
-        Some(value) if !value.is_null() => Some(
-            organization_ids(value)
+fn organization_allowed(ctx: &Value, org: Uuid, target: Uuid) -> Result<bool, AppError> {
+    match ctx.get("organizationScopeIds") {
+        Some(Value::Null) => Ok(true),
+        Some(value) => {
+            let ids = organization_ids(value)
                 .filter(|ids| ids.contains(&org))
-                .ok_or_else(|| AppError::unauthorized("应用组织数据范围无效"))?,
-        ),
-        _ => None,
-    };
-    let ceiling = match (ctx.get("organizationScopeIds"), finite.as_deref()) {
-        (None, _) => OrganizationCeiling::Current,
-        (Some(Value::Null), _) => OrganizationCeiling::Tenant,
-        (_, Some(ids)) => OrganizationCeiling::Finite(ids),
-        _ => return Err(AppError::unauthorized("应用组织数据范围无效")),
-    };
-    let ids = organization_ids(&grant["organizationIds"])
-        .ok_or_else(|| AppError::forbidden("成员用途的数据授权范围无效"))?;
-    let scope = match grant["scope"].as_str() {
-        Some("SELF") => MemberScope::SelfScope,
-        Some("ORG") => MemberScope::Org,
-        Some("ORG_SUBTREE") => MemberScope::OrgSubtree,
-        Some("TENANT") => MemberScope::Tenant,
-        _ => return Ok(false),
-    };
-    Ok(member_organization_allowed(
-        scope, &ids, ceiling, org, target,
-    ))
+                .ok_or_else(|| AppError::unauthorized("应用组织数据范围无效"))?;
+            Ok(ids.contains(&target))
+        }
+        None => Ok(org == target),
+    }
 }
 
 struct LookupProof {
@@ -161,12 +137,7 @@ async fn authorize_projection(
     let tenant = uuid_of(ctx, "tenant")?;
     let org = uuid_of(ctx, "organization")?;
     let app = uuid_of(ctx, "application")?;
-    let capability = state
-        .config
-        .data_grant_policy
-        .assignment_members(app, &query.resource, &query.action)
-        .ok_or_else(|| AppError::bad_request("成员分配用途未登记或资源动作不受支持"))?;
-    let permission = format!("{}:{}", capability.resource, capability.action);
+    let permission = format!("{}:{}", query.resource, query.action);
     if !ctx["permissions"].as_array().is_some_and(|items| {
         items
             .iter()
@@ -174,18 +145,7 @@ async fn authorize_projection(
     }) {
         return Err(AppError::forbidden("缺少当前应用的成员用途操作权限"));
     }
-    let grant = ctx["dataGrants"]
-        .as_array()
-        .and_then(|items| {
-            items.iter().find(|item| {
-                item["resource"] == capability.resource
-                    && item["action"] == capability.action
-                    && item["subjectUserId"].as_str() == Some(user.to_string().as_str())
-                    && item["tenantId"].as_str() == Some(tenant.to_string().as_str())
-            })
-        })
-        .ok_or_else(|| AppError::forbidden("缺少成员用途的独立数据授权"))?;
-    if !organization_allowed(ctx, grant, org, query.organization_id)? {
+    if !organization_allowed(ctx, org, query.organization_id)? {
         return Err(AppError::not_found("组织不存在或不在授权范围内"));
     }
     validate_target(state, query.organization_id, tenant, app).await?;
@@ -368,34 +328,20 @@ mod tests {
     }
 
     #[test]
-    fn assignment_scopes_intersect_a_separate_ceiling_and_self_stays_current() {
+    fn organization_ceiling_limits_the_target_without_grant_scopes() {
         let org = crate::util::uuid7::fixture_uuid(1);
         let child = crate::util::uuid7::fixture_uuid(2);
         let peer = crate::util::uuid7::fixture_uuid(3);
-        for scope in ["SELF", "ORG_SUBTREE", "TENANT"] {
-            let grant = json!({"scope":scope,"organizationIds":if scope=="TENANT" {vec![]} else {vec![org,child,peer]}});
-            let ctx = json!({"organizationScopeIds":[org,child]});
-            assert!(organization_allowed(&ctx, &grant, org, org).unwrap());
-            assert_eq!(
-                organization_allowed(&ctx, &grant, org, child).unwrap(),
-                scope != "SELF"
-            );
-            assert!(!organization_allowed(&ctx, &grant, org, peer).unwrap());
-            assert!(!organization_allowed(&json!({}), &grant, org, child).unwrap());
-        }
-        let tenant = json!({"scope":"TENANT","organizationIds":[]});
-        assert!(
-            organization_allowed(&json!({"organizationScopeIds":null}), &tenant, org, peer)
-                .unwrap()
-        );
+        let ctx = json!({"organizationScopeIds":[org,child]});
+        assert!(organization_allowed(&ctx, org, org).unwrap());
+        assert!(organization_allowed(&ctx, org, child).unwrap());
+        assert!(!organization_allowed(&ctx, org, peer).unwrap());
+        assert!(!organization_allowed(&json!({}), org, child).unwrap());
+        assert!(organization_allowed(&json!({"organizationScopeIds":null}), org, peer).unwrap());
         for ceiling in [json!([]), json!([child]), json!([org, "bad"]), json!("bad")] {
-            assert!(organization_allowed(
-                &json!({"organizationScopeIds":ceiling}),
-                &tenant,
-                org,
-                org
-            )
-            .is_err());
+            assert!(
+                organization_allowed(&json!({"organizationScopeIds":ceiling}), org, org).is_err()
+            );
         }
     }
 }

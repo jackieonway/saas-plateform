@@ -36,11 +36,7 @@ pub async fn initialize_in_tx(tx: &mut Transaction<'_, Postgres>) -> Result<()> 
              ('system:customer:write','system:customer'), \
              ('system:role:assign','system:role'), \
              ('system:position:assign','system:user'), \
-             ('system:position:assign','system:position'), \
-             ('system:data-policy:write','system:data-policy:read'), \
-             ('system:data-policy:publish','system:data-policy:read'), \
-             ('system:position:data-policy','system:data-policy:read'), \
-             ('system:member-customization:write','system:member-customization:read') \
+             ('system:position:assign','system:position') \
          ) AS dependency(operation_code,required_code) \
          JOIN applications app ON app.code='system' \
          JOIN application_permissions operation ON operation.application_id=app.id \

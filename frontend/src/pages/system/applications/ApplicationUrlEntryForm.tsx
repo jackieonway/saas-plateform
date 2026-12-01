@@ -74,7 +74,7 @@ export function ApplicationUrlEntryForm({ application, environment, entry, ready
     mutationFn: () => applicationsApi.removeUrlEntry(application.id, environment),
     onSuccess: async () => {
       queryClient.setQueryData(["application-url-entry", application.id, environment], null)
-      if (mounted.current) toast.success("已移除直接地址", { description: "当前环境恢复使用已激活版本；若没有版本，请先发布。" })
+      if (mounted.current) toast.success("已清除直接地址", { description: "当前环境回退到应用基础入口；如需继续接入，请重新保存地址。" })
       await refresh()
     },
     onError: (error: Error) => { if (mounted.current) toast.error(error.message || "入口移除失败") },
@@ -86,7 +86,7 @@ export function ApplicationUrlEntryForm({ application, environment, entry, ready
   return <section className="mb-6 rounded-xl border border-primary/25 bg-primary/[0.025] p-4" aria-label="已部署应用接入">
     <div className="mb-4 flex flex-wrap items-start justify-between gap-3">
       <div><h3 className="flex items-center gap-2 text-sm font-semibold"><Globe className="size-4 text-primary" />已部署应用</h3>
-        <p className="mt-1 text-xs leading-relaxed text-muted-foreground">填写应用地址，保存后即可使用，无需上传文件或填写版本号。</p></div>
+        <p className="mt-1 text-xs leading-relaxed text-muted-foreground">填写应用地址，保存后即可使用。</p></div>
       <Badge variant={entry && !reconfigure ? "default" : "outline"}>{reconfigure ? "需重新配置" : entry ? "当前使用" : "按环境配置"}</Badge>
     </div>
     <Form {...form}><form className="space-y-4" onSubmit={form.handleSubmit(values => { if (!disabled) save.mutate(values) })}>
@@ -109,7 +109,7 @@ export function ApplicationUrlEntryForm({ application, environment, entry, ready
       </details>
       <div className="flex flex-wrap items-center justify-between gap-3 border-t pt-3">
         <p className="text-xs text-muted-foreground">当前配置仅影响 {environment} 环境，菜单与访问范围继续由平台管理。</p>
-        <div className="flex gap-2">{entry && <Button type="button" variant="outline" size="sm" disabled={disabled} onClick={() => { if (!disabled) remove.mutate() }}>{remove.isPending ? <Loader2 className="size-4 animate-spin" /> : <RotateCcw className="size-4" />}恢复版本入口</Button>}
+        <div className="flex gap-2">{entry && <Button type="button" variant="outline" size="sm" disabled={disabled} onClick={() => { if (!disabled) remove.mutate() }}>{remove.isPending ? <Loader2 className="size-4 animate-spin" /> : <RotateCcw className="size-4" />}清除直接地址</Button>}
           <Button type="submit" size="sm" disabled={disabled}>{save.isPending && <Loader2 className="size-4 animate-spin" />}{reconfigure ? "保存 qiankun 配置（保持停用）" : "保存并使用"}</Button></div>
       </div>
     </form></Form>

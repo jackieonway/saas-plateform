@@ -67,7 +67,7 @@ impl Database {
         let database = Self { pool, admin, name };
         // These exercise the current HTTP adapters, including their nullable
         // BFF binding and source projection, rather than a historical upgrade.
-        let migrator = sqlx::migrate!("./migrations");
+        let migrator = &*crate::database::MIGRATIONS;
         if let Err(error) = migrator.run(&database.pool).await {
             let _ = database.finish(Ok(())).await;
             return Err(error.into());

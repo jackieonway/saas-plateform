@@ -81,7 +81,7 @@ impl Database {
     async fn migrate(&self, version: i64) -> Result<()> {
         sqlx::migrate::Migrator {
             migrations: std::borrow::Cow::Owned(
-                sqlx::migrate!("./migrations")
+                crate::database::MIGRATIONS
                     .iter()
                     .filter(|migration| migration.version <= version)
                     .cloned()

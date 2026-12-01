@@ -210,11 +210,7 @@ fn public_contract_rejects_old_uuid_epochs_in_nested_identity_fields() {
             "/tenant/id",
             "/organization/id",
             "/organizationScopeIds/0",
-            "/roles/0/id",
-            "/dataGrants/0/subjectUserId",
-            "/dataGrants/0/tenantId",
-            "/dataGrants/0/organizationIds/0",
-            "/menus/0/id",
+            "/roles/0/id",            "/menus/0/id",
             "/menus/0/parentId",
         ] {
             let mut value = context();
@@ -304,12 +300,6 @@ fn public_contract_invalid_or_over_limit_organization_scopes_fail_closed() {
         value["organizationScopeIds"] = scope;
         assert!(protocol::AppAuthorizationContext::from_json(&bytes(&value)).is_err());
     }
-    let mut value = context();
-    value["dataGrants"][0]["organizationIds"] = json!(vec![
-        "019c0000-0000-7000-8000-000000000004";
-        protocol::ORGANIZATION_LIMIT + 1
-    ]);
-    assert!(protocol::AppAuthorizationContext::from_json(&bytes(&value)).is_err());
 }
 
 #[test]

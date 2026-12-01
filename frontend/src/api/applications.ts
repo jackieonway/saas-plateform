@@ -1,11 +1,8 @@
 import { api, qs } from "@/lib/api"
 import type {
-  ApplicationDeploymentRecord,
   ApplicationEnvironment,
   ApplicationPayload,
   ApplicationRecord,
-  ApplicationReleasePayload,
-  ApplicationReleaseRecord,
   ApplicationUrlEntryPayload,
   ApplicationUrlEntryRecord,
 } from "./types"
@@ -23,22 +20,4 @@ export const applicationsApi = {
     }),
   removeUrlEntry: (id: string, environment: ApplicationEnvironment) =>
     api.del(`/api/applications/${encodeURIComponent(id)}/url-entry${qs({ environment })}`),
-  releases: (id: string, environment?: ApplicationEnvironment) =>
-    api.get<ApplicationReleaseRecord[]>(`/api/applications/${id}/releases${qs({ environment })}`),
-  registerRelease: (id: string, body: ApplicationReleasePayload) =>
-    api.post<ApplicationReleaseRecord>(`/api/applications/${id}/releases`, {
-      environment: body.environment, version: body.version, entryType: "HTML",
-      entryUrl: body.entryUrl, healthUrl: body.healthUrl,
-      resources: body.resources.map(({ url, kind }) => ({ url, kind })),
-    }),
-  preflightRelease: (id: string, releaseId: string) =>
-    api.post<ApplicationReleaseRecord>(`/api/applications/${id}/releases/${releaseId}/preflight`),
-  removeRelease: (id: string, releaseId: string) =>
-    api.del(`/api/applications/${encodeURIComponent(id)}/releases/${encodeURIComponent(releaseId)}`),
-  activateRelease: (id: string, releaseId: string) =>
-    api.post<ApplicationDeploymentRecord>(`/api/applications/${id}/releases/${releaseId}/activate`),
-  deployments: (id: string) =>
-    api.get<ApplicationDeploymentRecord[]>(`/api/applications/${id}/deployments`),
-  rollbackDeployment: (id: string, environment: ApplicationEnvironment) =>
-    api.post<ApplicationDeploymentRecord>(`/api/applications/${id}/deployments/${environment}/rollback`),
 }

@@ -1,5 +1,5 @@
-//! 独立接口目录：登记 HTTP 端点、业务操作、菜单引用及数据权限接入证据。
-//! 本模块只维护目录与核验事实，不直接授予运行时数据权限。
+//! 独立接口目录：登记 HTTP 端点、业务操作与菜单引用。
+//! 本模块维护 HTTP 端点、业务操作与菜单引用，不承载业务数据范围策略。
 use crate::{
     authorization,
     error::AppError,
@@ -21,7 +21,6 @@ use uuid::Uuid;
 const MAX_BODY: usize = 1024 * 1024;
 const MAX_ROUTE: usize = 300;
 const MAX_TEXT: usize = 100;
-const MAX_CONDITIONS: usize = 128;
 
 pub(crate) fn routes() -> Router<AppState> {
     Router::new()
@@ -29,20 +28,12 @@ pub(crate) fn routes() -> Router<AppState> {
         .route("/api/interface-catalog/tree", get(tree))
         .route("/api/interface-catalog/registrations", post(register))
         .route(
-            "/api/interface-catalog/operations/{id}/settings",
-            axum::routing::put(update_settings),
-        )
-        .route(
-            "/api/interface-catalog/operations/{id}/menu-references",
-            axum::routing::put(replace_references),
+            "/api/interface-catalog/operations/{id}",
+            axum::routing::put(update).delete(remove),
         )
         .route(
             "/api/interface-catalog/operations/{id}/integration",
             get(integration),
-        )
-        .route(
-            "/api/interface-catalog/operations/{id}/integration-verifications",
-            post(verify_integration),
         )
         .layer(DefaultBodyLimit::max(MAX_BODY))
 }
@@ -59,14 +50,13 @@ pub(crate) struct RegistrationRequest {
     application_id: Uuid,
     menu_id: Uuid,
     name: String,
+    #[serde(default)]
+    remarks: Option<String>,
     method: String,
     route_template: String,
     operation_code: String,
     variant_key: String,
     function_requirement: Option<String>,
-    supports_data_permission: bool,
-    resource: Option<String>,
-    action: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -75,7 +65,6 @@ pub(crate) struct SettingsRequest {
     name: String,
     function_requirement: String,
     status: String,
-    supports_data_permission: bool,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -90,42 +79,6 @@ pub(crate) struct MenuReferenceRequest {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct ReplaceReferencesRequest {
     references: Vec<MenuReferenceRequest>,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(crate) struct VerificationRequest {
-    integration_status: String,
-    verified_conditions: Vec<Value>,
-    binding: Option<String>,
-    verified_contract_digest: Option<String>,
-    verification_evidence: String,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum IntegrationStatus {
-    Pending,
-    Ready,
-    Invalid,
-}
-
-impl IntegrationStatus {
-    fn parse(value: &str) -> Result<Self, AppError> {
-        match value {
-            "PENDING" => Ok(Self::Pending),
-            "READY" => Ok(Self::Ready),
-            "INVALID" => Ok(Self::Invalid),
-            _ => Err(AppError::bad_request("执行接入状态不合法")),
-        }
-    }
-
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::Pending => "PENDING",
-            Self::Ready => "READY",
-            Self::Invalid => "INVALID",
-        }
-    }
 }
 
 fn valid_method(value: &str) -> bool {
@@ -182,30 +135,6 @@ fn valid_name(value: &str) -> bool {
         && !value.chars().any(char::is_control)
 }
 
-fn valid_conditions(values: &[Value]) -> bool {
-    if values.is_empty() || values.len() > MAX_CONDITIONS {
-        return false;
-    }
-    values.iter().all(|value| {
-        value.is_object()
-            && !value.as_object().is_some_and(|object| object.is_empty())
-            && serde_json::to_string(value).is_ok_and(|text| text.len() <= 8192)
-    })
-}
-
-fn valid_digest(value: Option<&str>) -> bool {
-    value.is_some_and(|digest| {
-        digest.len() == 64
-            && digest
-                .bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-    })
-}
-
-fn valid_binding(value: Option<&str>) -> bool {
-    value.is_some_and(|binding| valid_name(binding))
-}
-
 fn validate_registration(input: &RegistrationRequest) -> Result<(), AppError> {
     let fail = || AppError::bad_request("接口登记字段不合法");
     if !uuid7::is_uuid_v7(input.application_id) || !uuid7::is_uuid_v7(input.menu_id) {
@@ -220,27 +149,20 @@ fn validate_registration(input: &RegistrationRequest) -> Result<(), AppError> {
     {
         return Err(fail());
     }
+    if input.remarks.as_deref().is_some_and(|value| {
+        value.chars().count() > 1000
+            || value
+                .chars()
+                .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+    }) {
+        return Err(AppError::bad_request(
+            "备注最多1000个字符，不能包含非法控制字符",
+        ));
+    }
     if input.function_requirement.as_deref().is_some_and(|value| {
         value.chars().count() > MAX_TEXT || value.chars().any(char::is_control)
     }) {
         return Err(fail());
-    }
-    if input.resource.is_some() != input.action.is_some()
-        || input
-            .resource
-            .as_deref()
-            .is_some_and(|value| !valid_identifier(value))
-        || input
-            .action
-            .as_deref()
-            .is_some_and(|value| !valid_identifier(value))
-    {
-        return Err(fail());
-    }
-    if input.supports_data_permission && input.resource.is_none() {
-        return Err(AppError::bad_request(
-            "支持数据权限的接口必须提供数据权限键",
-        ));
     }
     Ok(())
 }
@@ -280,28 +202,6 @@ fn validate_references(input: &ReplaceReferencesRequest) -> Result<(), AppError>
     Ok(())
 }
 
-fn validate_verification(input: &VerificationRequest) -> Result<IntegrationStatus, AppError> {
-    let status = IntegrationStatus::parse(&input.integration_status)?;
-    if input.verification_evidence.chars().count() > 2000
-        || input.verification_evidence.chars().any(char::is_control)
-        || input.binding.as_deref().is_some_and(|value| {
-            value.chars().count() > MAX_TEXT || value.chars().any(char::is_control)
-        })
-    {
-        return Err(AppError::bad_request("核验证据或执行绑定不合法"));
-    }
-    if status == IntegrationStatus::Ready
-        && (!valid_conditions(&input.verified_conditions)
-            || !valid_digest(input.verified_contract_digest.as_deref())
-            || !valid_binding(input.binding.as_deref()))
-    {
-        return Err(AppError::bad_request(
-            "READY 必须具备已核验条件、合同摘要和执行绑定",
-        ));
-    }
-    Ok(status)
-}
-
 async fn application_maintainer(
     state: &AppState,
     application_id: Uuid,
@@ -335,69 +235,6 @@ async fn application_maintainer(
         .ok_or_else(|| AppError::unauthorized("应用接入凭证未获授权"))?;
     if binding.application_id != application_id {
         return Err(AppError::forbidden("应用接入凭证不能维护其他应用"));
-    }
-    let Some(application) = state
-        .config
-        .data_grant_policy
-        .applications
-        .iter()
-        .find(|application| application.application_id == application_id)
-    else {
-        return Err(AppError::forbidden("应用未获接口目录维护授权"));
-    };
-    let client_id = binding.client_id.parse::<Uuid>().ok();
-    if !client_id.is_some_and(|id| application.catalog_maintainers.contains(&id)) {
-        return Err(AppError::forbidden("应用接入凭证不能维护接口目录"));
-    }
-    Ok(())
-}
-
-async fn application_verifier(
-    state: &AppState,
-    application_id: Uuid,
-    headers: &HeaderMap,
-) -> Result<(), AppError> {
-    let token = crate::extractors::bearer_token(headers)?;
-    let unverified = jsonwebtoken::decode::<crate::util::jwt::Claims>(
-        &token,
-        &jsonwebtoken::DecodingKey::from_secret(state.config.jwt_secret.as_bytes()),
-        &jsonwebtoken::Validation::new(jsonwebtoken::Algorithm::HS256),
-    )
-    .map_err(|_| AppError::unauthorized("应用接入凭证无效"))?
-    .claims;
-    let expected_audience = unverified
-        .aud
-        .clone()
-        .filter(|audience| !audience.is_empty())
-        .ok_or_else(|| AppError::unauthorized("应用接入凭证缺少受众"))?;
-    let claims = crate::util::jwt::verify_internal(
-        &token,
-        &state.config.jwt_secret,
-        crate::util::jwt::InternalUse::AppSession,
-        Some(&expected_audience),
-    )
-    .map_err(|_| AppError::unauthorized("应用接入凭证无效"))?;
-    if claims.typ != "app_session" {
-        return Err(AppError::unauthorized("凭证类型错误"));
-    }
-    let binding = crate::app_token::inspect_authorized(state, &token, &claims)
-        .await?
-        .ok_or_else(|| AppError::unauthorized("应用接入凭证未获授权"))?;
-    if binding.application_id != application_id {
-        return Err(AppError::forbidden("应用接入凭证不能核验其他应用"));
-    }
-    let Some(application) = state
-        .config
-        .data_grant_policy
-        .applications
-        .iter()
-        .find(|application| application.application_id == application_id)
-    else {
-        return Err(AppError::forbidden("应用未获执行核验授权"));
-    };
-    let client_id = binding.client_id.parse::<Uuid>().ok();
-    if !client_id.is_some_and(|id| application.catalog_verifiers.contains(&id)) {
-        return Err(AppError::forbidden("应用接入凭证不能登记核验结果"));
     }
     Ok(())
 }
@@ -509,36 +346,31 @@ pub(crate) async fn catalog(
     let mut tx = begin(&state).await?;
     require_permission(&state, &mut tx, &actor, "system:interface").await?;
     verify_application(&mut tx, query.application_id).await?;
+    let app_code: String = sqlx::query_scalar("SELECT code FROM applications WHERE id=$1")
+        .bind(query.application_id)
+        .fetch_one(&mut *tx)
+        .await?;
     let operations: Vec<Value> = sqlx::query_scalar(
         r#"SELECT jsonb_build_object(
           'id',o.id,'applicationId',o.application_id,'name',o.name,
-          'operationCode',o.operation_code,'variantKey',o.variant_key,
+          'operationCode',o.operation_code,'variantKey',o.variant_key,'remarks',COALESCE(o.remarks,''),
           'functionRequirement',o.function_requirement,'status',o.status,
-          'supportsDataPermission',o.supports_data_permission,
-          'endpoint',jsonb_build_object('id',e.id,'method',e.method,'routeTemplate',e.route_template,'source',e.source),
-          'capability',c.capability,
+          'endpoint',jsonb_build_object('id',e.id,'method',e.method,'routeTemplate',e.route_template,'source',e.source,'contractDigest',e.contract_digest),
           'menuReferences',COALESCE(r.refs,'[]'::jsonb)
         )
         FROM api_operations o
         JOIN api_endpoints e ON e.id=o.endpoint_id
         LEFT JOIN LATERAL (
-          SELECT jsonb_build_object(
-            'resource',c.resource,'action',c.action,'requestedConditions',c.requested_conditions,
-            'verifiedConditions',c.verified_conditions,'binding',c.binding,
-            'integrationStatus',c.integration_status,'verifiedContractDigest',c.verified_contract_digest,
-            'verificationEvidence',c.verification_evidence,'version',c.version
-          ) AS capability FROM api_operation_data_capabilities c WHERE c.operation_id=o.id
-        ) c ON true
-        LEFT JOIN LATERAL (
           SELECT jsonb_agg(jsonb_build_object('menuId',m.menu_id,'name',m.name,'path',m.path,'type',m.type,'primary',m.primary,'sortOrder',m.sort_order) ORDER BY m.sort_order,m.name) AS refs
           FROM (
-            SELECT r.menu_id,mm.name,mm.path,mm.type,
+            SELECT r.menu_id,mm.title AS name,mm.path,mm.type,
               EXISTS(SELECT 1 FROM api_operations po WHERE po.id=r.operation_id AND po.primary_menu_id=r.menu_id) AS primary,
               r.sort_order
             FROM api_menu_operation_refs r JOIN menus mm ON mm.id=r.menu_id WHERE r.operation_id=o.id
           ) m
         ) r ON true
-        WHERE o.application_id=$1 ORDER BY o.name,o.operation_code,o.id LIMIT 1001"#,
+        WHERE o.application_id=$1 AND o.operation_code NOT LIKE 'removed-%'
+        ORDER BY o.name,o.operation_code,o.id LIMIT 1001"#,
     )
     .bind(query.application_id)
     .fetch_all(&mut *tx)
@@ -578,6 +410,9 @@ pub(crate) async fn register(
     ApiJson(input): ApiJson<RegistrationRequest>,
 ) -> Result<Json<Value>, AppError> {
     validate_registration(&input)?;
+    if input.operation_code.starts_with("native-") || input.operation_code.starts_with("removed-") {
+        return Err(AppError::bad_request("操作编号使用了系统保留前缀"));
+    }
     let digest = contract_digest(
         &input.method,
         &input.route_template,
@@ -585,6 +420,9 @@ pub(crate) async fn register(
         &input.variant_key,
     );
     let mut tx = begin(&state).await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(764351204988214)")
+        .execute(&mut *tx)
+        .await?;
     let platform_write =
         crate::membership_lifecycle::access::is_actual_platform_root_in_tx(&mut tx, &actor).await?;
     if platform_write {
@@ -628,10 +466,20 @@ pub(crate) async fn register(
         .await?;
         endpoint_id
     };
+    let duplicate: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM api_operations WHERE endpoint_id=$1 AND variant_key=$2)",
+    )
+    .bind(endpoint_id)
+    .bind(&input.variant_key)
+    .fetch_one(&mut *tx)
+    .await?;
+    if duplicate {
+        return Err(AppError::conflict("接口业务变体已存在，请引用现有接口"));
+    }
     let operation_id = {
         let operation_id = uuid7::new_uuid();
         sqlx::query(
-            "INSERT INTO api_operations(id,application_id,endpoint_id,operation_code,variant_key,name,function_requirement,supports_data_permission,primary_menu_id) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)",
+            "INSERT INTO api_operations(id,application_id,endpoint_id,operation_code,variant_key,name,function_requirement,primary_menu_id,remarks) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)",
         )
         .bind(operation_id)
         .bind(input.application_id)
@@ -640,8 +488,8 @@ pub(crate) async fn register(
         .bind(&input.variant_key)
         .bind(input.name.trim())
         .bind(input.function_requirement.as_deref().unwrap_or(""))
-        .bind(input.supports_data_permission)
         .bind(input.menu_id)
+        .bind(input.remarks.as_deref().unwrap_or_default().trim())
         .execute(&mut *tx)
         .await?;
         sqlx::query(
@@ -654,24 +502,6 @@ pub(crate) async fn register(
         .await?;
         operation_id
     };
-    if input.supports_data_permission {
-        let (resource, action) = match (input.resource.as_deref(), input.action.as_deref()) {
-            (Some(resource), Some(action)) => (resource, action),
-            _ => return Err(AppError::bad_request("支持数据权限必须提供权限键")),
-        };
-        let requested = json!([{"type":"PENDING_CONFIGURATION"}]);
-        sqlx::query(
-            "INSERT INTO api_operation_data_capabilities(id,application_id,operation_id,resource,action,requested_conditions,verified_conditions,integration_status,verification_evidence) VALUES($1,$2,$3,$4,$5,$6,'[]'::jsonb,'PENDING','')",
-        )
-        .bind(uuid7::new_uuid())
-        .bind(input.application_id)
-        .bind(operation_id)
-        .bind(resource)
-        .bind(action)
-        .bind(&requested)
-        .execute(&mut *tx)
-        .await?;
-    }
     write_audit(
         &mut tx,
         &actor,
@@ -685,126 +515,155 @@ pub(crate) async fn register(
     Ok(Json(json!({"operationId":operation_id})))
 }
 
-pub(crate) async fn update_settings(
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct UpdateRequest {
+    registration: RegistrationRequest,
+    status: String,
+    references: Vec<MenuReferenceRequest>,
+}
+
+/// 名称、菜单引用、能力和手工端点在同一事务维护。
+pub(crate) async fn update(
     State(state): State<AppState>,
     actor: CurrentUser,
     headers: HeaderMap,
     Path(id): Path<Uuid>,
-    ApiJson(input): ApiJson<SettingsRequest>,
+    ApiJson(input): ApiJson<UpdateRequest>,
 ) -> Result<Json<Value>, AppError> {
-    validate_settings(&input)?;
-    if !uuid7::is_uuid_v7(id) {
-        return Err(AppError::bad_request("操作ID不合法"));
+    let r = &input.registration;
+    validate_registration(r)?;
+    validate_settings(&SettingsRequest {
+        name: r.name.clone(),
+        function_requirement: r.function_requirement.clone().unwrap_or_default(),
+        status: input.status.clone(),
+    })?;
+    validate_references(&ReplaceReferencesRequest {
+        references: input.references.clone(),
+    })?;
+    if !input
+        .references
+        .iter()
+        .any(|v| v.primary && v.menu_id == r.menu_id)
+    {
+        return Err(AppError::bad_request("主菜单与引用不一致"));
     }
     let mut tx = begin(&state).await?;
-    let application_id = operation_application(&mut tx, id).await?;
-    let platform_write =
-        crate::membership_lifecycle::access::is_actual_platform_root_in_tx(&mut tx, &actor).await?;
-    if platform_write {
+    let app = operation_application(&mut tx, id).await?;
+    if app != r.application_id {
+        return Err(AppError::bad_request("不能修改接口所属应用"));
+    }
+    if crate::membership_lifecycle::access::is_actual_platform_root_in_tx(&mut tx, &actor).await? {
         require_permission(&state, &mut tx, &actor, "system:interface:write").await?;
     } else {
-        application_maintainer(&state, application_id, &headers).await?;
+        application_maintainer(&state, app, &headers).await?;
     }
-    let result = sqlx::query(
-        "UPDATE api_operations SET name=$2,function_requirement=$3,status=$4,supports_data_permission=$5,config_version=config_version+1,updated_at=clock_timestamp() WHERE id=$1",
-    )
-    .bind(id)
-    .bind(input.name.trim())
-    .bind(&input.function_requirement)
-    .bind(&input.status)
-    .bind(input.supports_data_permission)
-    .execute(&mut *tx)
-    .await?;
-    affected(result)?;
-    if !input.supports_data_permission {
-        sqlx::query("DELETE FROM api_operation_data_capabilities WHERE operation_id=$1")
-            .bind(id)
-            .execute(&mut *tx)
-            .await?;
-    } else if sqlx::query_scalar::<_, bool>(
-        "SELECT EXISTS(SELECT 1 FROM api_operation_data_capabilities WHERE operation_id=$1)",
-    )
-    .bind(id)
-    .fetch_one(&mut *tx)
-    .await?
+    // 与启动同步使用同一锁，删除/编辑不会与启动登记交错。
+    sqlx::query("SELECT pg_advisory_xact_lock(764351204988214)")
+        .execute(&mut *tx)
+        .await?;
+    operation_application(&mut tx, id).await?;
+    let old:(String,String,String,String)=sqlx::query_as("SELECT o.operation_code,o.variant_key,e.method,e.route_template FROM api_operations o JOIN api_endpoints e ON e.id=o.endpoint_id WHERE o.id=$1 FOR UPDATE OF o")
+        .bind(id).fetch_one(&mut *tx).await?;
+    let native = old.0.starts_with("native-");
+    if native
+        && (r.operation_code != old.0
+            || r.variant_key != old.1
+            || r.method != old.2
+            || r.route_template != old.3)
     {
-        sqlx::query("UPDATE api_operation_data_capabilities SET integration_status=CASE WHEN integration_status='READY' THEN 'INVALID' ELSE integration_status END,version=version+1,updated_at=clock_timestamp() WHERE operation_id=$1")
-            .bind(id)
-            .execute(&mut *tx)
-            .await?;
+        return Err(AppError::bad_request(
+            "原生接口的方法、路径、操作编号和变体由代码维护",
+        ));
+    }
+    if !native
+        && (r.operation_code.starts_with("native-") || r.operation_code.starts_with("removed-"))
+    {
+        return Err(AppError::bad_request("操作编号使用了系统保留前缀"));
+    }
+    for reference in &input.references {
+        verify_menu(&mut tx, app, reference.menu_id).await?;
+    }
+    let conflict:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM api_operations o JOIN api_endpoints e ON e.id=o.endpoint_id WHERE o.application_id=$1 AND o.id<>$2 AND (o.operation_code=$3 OR (e.method=$4 AND e.route_template=$5 AND o.variant_key=$6)))")
+        .bind(app).bind(id).bind(&r.operation_code).bind(&r.method).bind(&r.route_template).bind(&r.variant_key).fetch_one(&mut *tx).await?;
+    if conflict {
+        return Err(AppError::conflict("操作编号或接口业务变体已存在"));
+    }
+    let digest = contract_digest(
+        &r.method,
+        &r.route_template,
+        &r.operation_code,
+        &r.variant_key,
+    );
+    let endpoint:Uuid=sqlx::query_scalar("INSERT INTO api_endpoints(id,application_id,method,route_template,source,contract_digest) VALUES($1,$2,$3,$4,'MANUAL',$5) ON CONFLICT(application_id,method,route_template) DO UPDATE SET updated_at=api_endpoints.updated_at RETURNING id")
+        .bind(uuid7::new_uuid()).bind(app).bind(&r.method).bind(&r.route_template).bind(&digest).fetch_one(&mut *tx).await?;
+    sqlx::query("UPDATE api_operations SET endpoint_id=$2,operation_code=$3,variant_key=$4,name=$5,function_requirement=$6,status=$7,primary_menu_id=$8,remarks=COALESCE($9,remarks),config_version=config_version+1,updated_at=clock_timestamp() WHERE id=$1")
+        .bind(id).bind(endpoint).bind(&r.operation_code).bind(&r.variant_key).bind(r.name.trim()).bind(r.function_requirement.as_deref().unwrap_or("")).bind(&input.status).bind(r.menu_id).bind(r.remarks.as_deref().map(str::trim)).execute(&mut *tx).await?;
+    sqlx::query("DELETE FROM api_menu_operation_refs WHERE operation_id=$1")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    for v in &input.references {
+        sqlx::query("INSERT INTO api_menu_operation_refs(application_id,menu_id,operation_id,sort_order) VALUES($1,$2,$3,$4)").bind(app).bind(v.menu_id).bind(id).bind(v.sort_order).execute(&mut *tx).await?;
     }
     write_audit(
         &mut tx,
         &actor,
         &headers,
-        application_id,
+        app,
         "API_CATALOG_CHANGE",
-        &json!({"operation":"SETTINGS","operationId":id}),
+        &json!({"operation":"UPDATE","operationId":id}),
     )
     .await?;
     tx.commit().await?;
     Ok(Json(json!({"saved":true})))
 }
 
-pub(crate) async fn replace_references(
+pub(crate) async fn remove(
     State(state): State<AppState>,
     actor: CurrentUser,
     headers: HeaderMap,
     Path(id): Path<Uuid>,
-    ApiJson(input): ApiJson<ReplaceReferencesRequest>,
 ) -> Result<Json<Value>, AppError> {
-    validate_references(&input)?;
-    if !uuid7::is_uuid_v7(id) {
-        return Err(AppError::bad_request("操作ID不合法"));
-    }
     let mut tx = begin(&state).await?;
-    let application_id = operation_application(&mut tx, id).await?;
-    let platform_write =
-        crate::membership_lifecycle::access::is_actual_platform_root_in_tx(&mut tx, &actor).await?;
-    if platform_write {
+    let app = operation_application(&mut tx, id).await?;
+    if crate::membership_lifecycle::access::is_actual_platform_root_in_tx(&mut tx, &actor).await? {
         require_permission(&state, &mut tx, &actor, "system:interface:write").await?;
     } else {
-        application_maintainer(&state, application_id, &headers).await?;
+        application_maintainer(&state, app, &headers).await?;
     }
-    for item in &input.references {
-        verify_menu(&mut tx, application_id, item.menu_id).await?;
-    }
+    sqlx::query("SELECT pg_advisory_xact_lock(764351204988214)")
+        .execute(&mut *tx)
+        .await?;
+    operation_application(&mut tx, id).await?;
+    let code: String =
+        sqlx::query_scalar("SELECT operation_code FROM api_operations WHERE id=$1 FOR UPDATE")
+            .bind(id)
+            .fetch_one(&mut *tx)
+            .await?;
+    // 保留移除记录作为原生启动同步的墓碑；手工操作可以重新登记原操作编号。
+    let removed_code = if code.starts_with("native-") {
+        format!("removed-{code}")
+    } else {
+        format!("removed-{}", id.simple())
+    };
+    sqlx::query("UPDATE api_operations SET operation_code=$2,variant_key=$3,status='DISABLED',primary_menu_id=NULL,updated_at=clock_timestamp(),config_version=config_version+1 WHERE id=$1")
+        .bind(id).bind(removed_code).bind(format!("removed-{}",id.simple())).execute(&mut *tx).await?;
     sqlx::query("DELETE FROM api_menu_operation_refs WHERE operation_id=$1")
         .bind(id)
-        .execute(&mut *tx)
-        .await?;
-    let mut primary = None;
-    for item in &input.references {
-        sqlx::query(
-            "INSERT INTO api_menu_operation_refs(application_id,menu_id,operation_id,sort_order) VALUES($1,$2,$3,$4)",
-        )
-        .bind(application_id)
-        .bind(item.menu_id)
-        .bind(id)
-        .bind(item.sort_order)
-        .execute(&mut *tx)
-        .await?;
-        if item.primary {
-            primary = Some(item.menu_id);
-        }
-    }
-    let primary = primary.ok_or_else(|| AppError::bad_request("必须指定唯一主归属菜单"))?;
-    sqlx::query("UPDATE api_operations SET primary_menu_id=$2,config_version=config_version+1,updated_at=clock_timestamp() WHERE id=$1")
-        .bind(id)
-        .bind(primary)
         .execute(&mut *tx)
         .await?;
     write_audit(
         &mut tx,
         &actor,
         &headers,
-        application_id,
+        app,
         "API_CATALOG_CHANGE",
-        &json!({"operation":"REFERENCES","operationId":id,"menus":input.references.iter().map(|item|item.menu_id).collect::<Vec<_>>()}),
+        &json!({"operation":"DELETE","operationId":id,"operationCode":code}),
     )
     .await?;
     tx.commit().await?;
-    Ok(Json(json!({"saved":true})))
+    Ok(Json(json!({"deleted":true})))
 }
 
 pub(crate) async fn integration(
@@ -816,89 +675,26 @@ pub(crate) async fn integration(
     require_permission(&state, &mut tx, &actor, "system:interface").await?;
     let value: Option<Value> = sqlx::query_scalar(
         r#"SELECT jsonb_build_object(
-             'operationId',o.id,'supportsDataPermission',o.supports_data_permission,
-             'capability',c.capability
+             'operationId',o.id,'applicationId',o.application_id,'operationCode',o.operation_code,
+             'variantKey',o.variant_key,'functionRequirement',o.function_requirement,
+             'endpoint',jsonb_build_object('source',e.source,'contractDigest',e.contract_digest,'method',e.method,'routeTemplate',e.route_template)
            ) FROM api_operations o
-           LEFT JOIN LATERAL (
-             SELECT jsonb_build_object('resource',c.resource,'action',c.action,
-               'requestedConditions',c.requested_conditions,'verifiedConditions',c.verified_conditions,
-               'binding',c.binding,'integrationStatus',c.integration_status,
-               'verifiedContractDigest',c.verified_contract_digest,'verificationEvidence',c.verification_evidence,
-               'version',c.version) AS capability
-             FROM api_operation_data_capabilities c WHERE c.operation_id=o.id
-           ) c ON true WHERE o.id=$1"#,
+           JOIN api_endpoints e ON e.id=o.endpoint_id
+           WHERE o.id=$1"#,
     )
     .bind(id)
     .fetch_optional(&mut *tx)
     .await?;
+    let value = value.ok_or_else(|| AppError::not_found("接口操作不存在"))?;
     tx.commit().await?;
-    value
-        .ok_or_else(|| AppError::not_found("接口操作不存在"))
-        .map(Json)
+    Ok(Json(value))
 }
 
-pub(crate) async fn verify_integration(
-    State(state): State<AppState>,
-    actor: CurrentUser,
-    headers: HeaderMap,
-    Path(id): Path<Uuid>,
-    ApiJson(input): ApiJson<VerificationRequest>,
-) -> Result<Json<Value>, AppError> {
-    let status = validate_verification(&input)?;
-    if !uuid7::is_uuid_v7(id) {
-        return Err(AppError::bad_request("操作ID不合法"));
-    }
-    let mut tx = begin(&state).await?;
-    let application_id = operation_application(&mut tx, id).await?;
-    let platform_verify =
-        crate::membership_lifecycle::access::is_actual_platform_root_in_tx(&mut tx, &actor).await?;
-    if platform_verify {
-        require_permission(&state, &mut tx, &actor, "system:interface:verify").await?;
-    } else {
-        application_verifier(&state, application_id, &headers).await?;
-    }
-    let supports = sqlx::query_scalar::<_, bool>(
-        "SELECT supports_data_permission FROM api_operations WHERE id=$1",
-    )
-    .bind(id)
-    .fetch_optional(&mut *tx)
-    .await?
-    .ok_or_else(|| AppError::not_found("接口操作不存在"))?;
-    if !supports {
-        return Err(AppError::bad_request(
-            "接口未声明支持数据权限，不能核验执行接入",
-        ));
-    }
-    let result = sqlx::query(
-        "UPDATE api_operation_data_capabilities SET integration_status=$2,verified_conditions=$3,binding=$4,verified_contract_digest=$5,verification_evidence=$6,version=version+1,updated_at=clock_timestamp() WHERE operation_id=$1",
-    )
-    .bind(id)
-    .bind(status.as_str())
-    .bind(&input.verified_conditions)
-    .bind(input.binding.as_deref())
-    .bind(input.verified_contract_digest.as_deref())
-    .bind(&input.verification_evidence)
-    .execute(&mut *tx)
-    .await?;
-    affected(result)?;
-    write_audit(
-        &mut tx,
-        &actor,
-        &headers,
-        application_id,
-        "API_CATALOG_CHANGE",
-        &json!({"operation":"VERIFY","operationId":id,"integrationStatus":status.as_str()}),
-    )
-    .await?;
-    tx.commit().await?;
-    Ok(Json(json!({"integrationStatus":status.as_str()})))
-}
-
-async fn operation_application(
+pub(crate) async fn operation_application(
     tx: &mut Transaction<'_, Postgres>,
     id: Uuid,
 ) -> Result<Uuid, AppError> {
-    sqlx::query_scalar::<_, Uuid>("SELECT application_id FROM api_operations WHERE id=$1")
+    sqlx::query_scalar::<_, Uuid>("SELECT application_id FROM api_operations o WHERE id=$1 AND operation_code NOT LIKE 'removed-%'")
         .bind(id)
         .fetch_optional(&mut **tx)
         .await?
@@ -949,30 +745,46 @@ mod tests {
     }
 
     #[test]
-    fn registration_requires_capability_key_when_supports_data_permission() {
-        let base = RegistrationRequest {
+    fn registration_rejects_client_capability_fields() {
+        let base = json!({"applicationId": Uuid::now_v7(), "menuId": Uuid::now_v7(),
+            "name":"员工列表", "method":"GET", "routeTemplate":"/api/users",
+            "operationCode":"employee-list", "variantKey":"employee"});
+        let valid: RegistrationRequest = serde_json::from_value(base.clone()).unwrap();
+        assert!(validate_registration(&valid).is_ok());
+        for (key, value) in [
+            ("supportsDataPermission", json!(true)),
+            ("resource", json!("employee-member")),
+            ("action", json!("read")),
+        ] {
+            let mut forged = base.clone();
+            forged[key] = value;
+            assert!(serde_json::from_value::<RegistrationRequest>(forged).is_err());
+        }
+        let settings =
+            json!({"name":"员工列表", "functionRequirement":"system:user", "status":"ENABLED"});
+        assert!(serde_json::from_value::<SettingsRequest>(settings.clone()).is_ok());
+        let mut forged = settings;
+        forged["supportsDataPermission"] = json!(true);
+        assert!(serde_json::from_value::<SettingsRequest>(forged).is_err());
+    }
+
+    #[test]
+    fn remarks_accept_multiline_text_and_reject_oversize_or_control_characters() {
+        let request = |remarks| RegistrationRequest {
             application_id: Uuid::now_v7(),
             menu_id: Uuid::now_v7(),
-            name: "员工列表".into(),
-            method: "GET".into(),
-            route_template: "/api/users".into(),
-            operation_code: "employee-list".into(),
-            variant_key: "employee".into(),
+            name: "权限预览".into(),
+            remarks: Some(remarks),
+            method: "POST".into(),
+            route_template: "/api/preview".into(),
+            operation_code: "preview".into(),
+            variant_key: "default".into(),
             function_requirement: None,
-            supports_data_permission: true,
-            resource: None,
-            action: None,
         };
-        assert!(validate_registration(&base).is_err());
-        let mut valid = base;
-        valid.resource = Some("employee-member".into());
-        valid.action = Some("read".into());
-        assert!(validate_registration(&valid).is_ok());
-        let wrong_method = RegistrationRequest {
-            method: "TRACE".into(),
-            ..valid.clone()
-        };
-        assert!(validate_registration(&wrong_method).is_err());
+        assert!(validate_registration(&request("POST查询\n不提交变更".into())).is_ok());
+        assert!(validate_registration(&request("备".repeat(1001))).is_err());
+        assert!(validate_registration(&request("包含\0控制字符".into())).is_err());
+        assert!(validate_registration(&request(String::new())).is_ok());
     }
 
     #[test]
@@ -1017,38 +829,5 @@ mod tests {
             }],
         };
         assert!(validate_references(&missing_primary).is_err());
-    }
-
-    #[test]
-    fn verification_cannot_skip_ready_evidence_requirements() {
-        let digest = hash::sha256_hex("contract");
-        let ready = VerificationRequest {
-            integration_status: "READY".into(),
-            verified_conditions: vec![json!({"type":"ORGANIZATION_SUBTREE"})],
-            binding: Some("platform-auth-v2".into()),
-            verified_contract_digest: Some(digest.clone()),
-            verification_evidence: "allow and deny paths verified".into(),
-        };
-        assert_eq!(
-            validate_verification(&ready).unwrap(),
-            IntegrationStatus::Ready
-        );
-        let mut missing = ready.clone();
-        missing.verified_conditions.clear();
-        assert!(validate_verification(&missing).is_err());
-        let mut wrong_digest = ready;
-        wrong_digest.verified_contract_digest = Some("xyz".into());
-        assert!(validate_verification(&wrong_digest).is_err());
-        let pending = VerificationRequest {
-            integration_status: "PENDING".into(),
-            verified_conditions: vec![],
-            binding: None,
-            verified_contract_digest: None,
-            verification_evidence: "".into(),
-        };
-        assert_eq!(
-            validate_verification(&pending).unwrap(),
-            IntegrationStatus::Pending
-        );
     }
 }

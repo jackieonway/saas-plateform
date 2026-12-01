@@ -106,7 +106,7 @@ impl Database {
     async fn migrate(&self, version: i64) -> Result<()> {
         sqlx::migrate::Migrator {
             migrations: std::borrow::Cow::Owned(
-                sqlx::migrate!("./migrations")
+                crate::database::MIGRATIONS
                     .iter()
                     .filter(|migration| migration.version <= version)
                     .cloned()
@@ -405,8 +405,6 @@ impl Harness {
         )
         .await?;
         let admin = credentials(pool, &manager, application).await?;
-        sqlx::query("INSERT INTO membership_data_grants(id,membership_id,application_id,resource_code,action_code,scope_type) VALUES($1,$2,$3,'notification','publish','TENANT')")
-            .bind(new_uuid()).bind(manager.id).bind(application).execute(pool).await?;
         let config = Config::from_values(&HashMap::from([
             ("APP_ENV".into(), "test".into()),
             (
@@ -631,12 +629,6 @@ async fn notification_identity_phase04_inbox_mutations_and_legacy_archive_never_
         ensure!(ids(&h.list(&employee_credentials).await?)?.len()==3&&stored_receipts(&h.pool,&customer).await?.len()==5,"read/delete mutations mixed the two inboxes");
         let untouched:bool=sqlx::query_scalar("SELECT count(*)=3 AND bool_and(NOT is_read AND read_at IS NULL) FROM notifications WHERE id=ANY($1)").bind(vec![other_id,legacy,old_system]).fetch_one(&h.pool).await?;
         ensure!(untouched,"unbound archives or second-org receipt were mutated through mixed IDs");
-        let archived=h.api(&h.admin.session,Method::GET,"/api/notifications/legacy?size=100",Value::Null).await?;
-        expect(&archived,StatusCode::OK,"platform audit archive")?;
-        let archived_ids=ids(&archived.body)?;
-        ensure!(archived_ids.contains(&legacy)&&archived_ids.contains(&old_system),"NULL recipient proofs were not available only through explicit administrator archive");
-        let denied=h.api(&customer_credentials.session,Method::GET,"/api/notifications/legacy",Value::Null).await?;
-        ensure!(matches!(denied.status,StatusCode::UNAUTHORIZED|StatusCode::FORBIDDEN),"customer context accessed archive administration");
         Ok(())
     }.await;
     db.finish(result).await

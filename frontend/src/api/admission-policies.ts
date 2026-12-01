@@ -32,7 +32,7 @@ function endpoint(target: AdmissionPolicyTarget): string {
   return `/api/applications/${target.id}/access-policy`
 }
 
-export function parseAdmissionPolicy(value: unknown, target: AdmissionPolicyTarget): AdmissionPolicy {
+function parseAdmissionPolicy(value: unknown, target: AdmissionPolicyTarget): AdmissionPolicy {
   if (!value || typeof value !== "object") throw new Error("准入策略响应无效")
   const record = value as Record<string, unknown>
   if (record.id !== target.id || !isUuidV7(record.id) || !["ENABLED", "DISABLED"].includes(record.status as string) ||
@@ -46,7 +46,7 @@ export function parseAdmissionPolicy(value: unknown, target: AdmissionPolicyTarg
     allowedMemberTypes: memberOrder.filter(type => allowed.includes(type)) }
 }
 
-export function admissionPolicyBody(change: AdmissionPolicyChange): AdmissionPolicyChange {
+function admissionPolicyBody(change: AdmissionPolicyChange): AdmissionPolicyChange {
   const reason = change.reason.trim()
   if (!Number.isSafeInteger(change.accessPolicyVersion) || change.accessPolicyVersion < 1) throw new Error("请先读取当前策略版本")
   if (!isAdmissionReasonValid(reason)) throw new Error("变更原因须为 1～500 字且不含控制字符")

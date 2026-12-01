@@ -90,7 +90,7 @@ impl Database {
             }
         };
         let database = Self { pool, admin, name };
-        let migrator = sqlx::migrate!("./migrations");
+        let migrator = &*crate::database::MIGRATIONS;
         if migrator.run(&database.pool).await.is_err() {
             let _ = database
                 .finish(Err(anyhow!("isolated test migrations failed")))
@@ -503,16 +503,6 @@ impl Harness {
         let mut config = Config::from_env();
         config.database_url = "postgres://unused/notification-test".into();
         config.jwt_secret = SECRET.into();
-        config.data_grant_policy = crate::data_grants::policy::Policy::from_json(&json!({
-            "applications":[{"applicationId":applications[0],"capabilities":[
-                {"resource":"ticket","action":"create","scopes":["SELF","ORG","ORG_SUBTREE","TENANT"]},
-                {"resource":"ticket","action":"update","scopes":["SELF","ORG","ORG_SUBTREE","TENANT"]},
-                {"resource":"notification","action":"publish","scopes":["SELF","ORG","ORG_SUBTREE","TENANT"]}],
-                "memberLookups":[{"resource":"ticket","action":"create"},{"resource":"ticket","action":"update"}]},
-                {"applicationId":applications[1],"capabilities":[
-                {"resource":"notification","action":"publish","scopes":["SELF","ORG","ORG_SUBTREE","TENANT"]}]}],
-            "managementScopes":[]
-        }).to_string())?;
         let router = routes::api_router().with_state(crate::sso_test_fixture::state(
             pool.clone(),
             Arc::new(config),
@@ -552,15 +542,7 @@ impl Harness {
                 .await?,
             super_session: session(pool, super_user, tenant_a, root, 3600, 3600).await?,
         };
-        h.grant(publisher, root, h.main_app, "TENANT").await?;
         Ok(h)
-    }
-
-    async fn grant(&self, user: Uuid, org: Uuid, app: Uuid, scope: &str) -> Result<()> {
-        let affected = sqlx::query("INSERT INTO membership_data_grants(membership_id,application_id,resource_code,action_code,scope_type,id) SELECT id,$3,'notification','publish',$4 ,$5 FROM memberships WHERE user_id=$1 AND organization_id=$2 AND member_type='EMPLOYEE' AND status='ENABLED' ON CONFLICT(membership_id,application_id,resource_code,action_code) DO UPDATE SET scope_type=EXCLUDED.scope_type")
-            .bind(user).bind(org).bind(app).bind(scope).bind(crate::util::uuid7::new_uuid()).execute(&self.pool).await?.rows_affected();
-        ensure!(affected == 1, "grant fixture has no direct membership");
-        Ok(())
     }
 
     async fn app_token(&self, session: &str, code: &str) -> Result<String> {
@@ -661,30 +643,21 @@ fn body(key: &str, target: Value) -> Value {
 
 #[tokio::test]
 #[ignore = "creates and drops an isolated PostgreSQL database using TEST_DATABASE_URL"]
-async fn notification_application_authorization_and_four_scopes() -> Result<()> {
+async fn notification_application_authorization_and_subtree_scope() -> Result<()> {
     let db = Database::create().await?;
     let result: Result<()> = async {
         let h = Harness::create(&db.pool).await?;
         let token = h.app_token(&h.publisher_session.token,APP_CODE).await?;
         let path = format!("/api/apps/{APP_CODE}/notifications");
         let reject = &[StatusCode::FORBIDDEN,StatusCode::NOT_FOUND];
-        for scope in ["SELF","ORG","ORG_SUBTREE","TENANT"] {
-            h.grant(h.publisher,h.root,h.main_app,scope).await?;
-            h.publish(&token,body(&format!("{scope}:self"),user_target(h.publisher,h.root))).await?;
-            if scope == "SELF" {
-                rejected(&h.router,Method::POST,&path,&token,Some(body("self-other",user_target(h.recipient,h.root))),reject).await?;
-                rejected(&h.router,Method::POST,&path,&token,Some(body("self-broadcast",org_target(h.root))),reject).await?;
-            } else { h.publish(&token,body(&format!("{scope}:other"),user_target(h.recipient,h.root))).await?; }
-            if ["ORG_SUBTREE","TENANT"].contains(&scope) {
-                h.publish(&token,body(&format!("{scope}:child"),user_target(h.child_user,h.child))).await?;
-                let child = h.publish(&token,body(&format!("{scope}:child-broadcast"),org_target(h.child))).await?;
-                ensure!(h.deliveries(&child).await?.iter().all(|(_,org,_)|*org==h.child), "organization broadcast expanded its target");
-            } else {
-                rejected(&h.router,Method::POST,&path,&token,Some(body(&format!("{scope}:child-deny"),user_target(h.child_user,h.child))),reject).await?;
-            }
-            rejected(&h.router,Method::POST,&path,&token,Some(body(&format!("{scope}:peer-deny"),user_target(h.peer_user,h.peer))),reject).await?;
-            rejected(&h.router,Method::POST,&path,&token,Some(body(&format!("{scope}:tenant-deny"),json!({"kind":"TENANT"}))),reject).await?;
-        }
+        // 应用令牌发布范围固定为当前组织子树。
+        h.publish(&token,body("subtree:self",user_target(h.publisher,h.root))).await?;
+        h.publish(&token,body("subtree:other",user_target(h.recipient,h.root))).await?;
+        h.publish(&token,body("subtree:child",user_target(h.child_user,h.child))).await?;
+        let child = h.publish(&token,body("subtree:child-broadcast",org_target(h.child))).await?;
+        ensure!(h.deliveries(&child).await?.iter().all(|(_,org,_)|*org==h.child), "organization broadcast expanded its target");
+        rejected(&h.router,Method::POST,&path,&token,Some(body("peer-deny",user_target(h.peer_user,h.peer))),reject).await?;
+        rejected(&h.router,Method::POST,&path,&token,Some(body("tenant-deny",json!({"kind":"TENANT"}))),reject).await?;
         let direct = h.publish(&token,body("direct-root",org_target(h.root))).await?;
         let rows = h.deliveries(&direct).await?;
         ensure!(rows.iter().all(|(_,org,uid)|*org==h.root && *uid!=h.child_user && *uid!=h.disabled_user), "direct broadcast included subtree/disabled user");
@@ -706,8 +679,8 @@ async fn notification_application_authorization_and_four_scopes() -> Result<()> 
         let renewed_child_session = session(&db.pool,h.publisher,h.tenant_a,h.child,3600,3600).await?;
         let child_token = h.app_token(&renewed_child_session.token,APP_CODE).await?;
         let context = ok(&h.router,Method::GET,&format!("/api/apps/{APP_CODE}/context"),&child_token,None).await?;
-        ensure!(context["permissions"].as_array().is_some_and(|v|v.contains(&json!("notification:publish"))), "ancestor role fixture did not provide the operation");
-        rejected(&h.router,Method::POST,&path,&child_token,Some(body("ancestor-no-grant",user_target(h.publisher,h.child))),&[StatusCode::FORBIDDEN]).await?;
+        ensure!(context["permissions"].as_array().is_some_and(|v|!v.contains(&json!("notification:publish"))), "child context unexpectedly provided the operation");
+        rejected(&h.router,Method::POST,&path,&child_token,Some(body("ancestor-no-operation",user_target(h.publisher,h.child))),&[StatusCode::FORBIDDEN]).await?;
         let super_token = h.app_token(&h.super_session.token,APP_CODE).await?;
         rejected(&h.router,Method::POST,&path,&super_token,Some(body("super-no-grant",user_target(h.super_user,h.root))),&[StatusCode::FORBIDDEN]).await?;
         sqlx::query("DELETE FROM role_menus WHERE role_id=$1 AND menu_id=$2").bind(h.root_role).bind(h.publish_menu).execute(&db.pool).await?;
@@ -729,220 +702,6 @@ async fn notification_application_authorization_and_four_scopes() -> Result<()> 
         rejected(&h.router,Method::POST,&path,&token,Some(body("revoked-token",user_target(h.recipient,h.root))),&[StatusCode::UNAUTHORIZED]).await?;
         Ok(())
     }.await;
-    db.finish(result).await
-}
-
-#[tokio::test]
-#[ignore = "creates and drops an isolated PostgreSQL database using TEST_DATABASE_URL"]
-async fn notification_tenant_grants_obey_selected_organization_subtree() -> Result<()> {
-    let db = Database::create().await?;
-    let result: Result<()> = async {
-        let h = Harness::create(&db.pool).await?;
-        let ancestor: Uuid = sqlx::query_scalar("SELECT parent_id FROM organizations WHERE id=$1")
-            .bind(h.root)
-            .fetch_one(&db.pool)
-            .await?;
-        let grandchild = organization(&db.pool, h.tenant_a, "nested child", Some(h.child)).await?;
-        let grandchild_user =
-            user(&db.pool, "notification-nested-child", false, &[grandchild]).await?;
-        grant_application(&db.pool, h.tenant_a, grandchild, h.main_app).await?;
-
-        let (platform_user, platform_tenant, platform_root): (Uuid, Uuid, Uuid) = sqlx::query_as(
-            "SELECT user_id,tenant_id,organization_id FROM platform_sessions WHERE id=$1",
-        )
-        .bind(h.platform_session.id)
-        .fetch_one(&db.pool)
-        .await?;
-        let platform_child = organization(
-            &db.pool,
-            platform_tenant,
-            "platform child",
-            Some(platform_root),
-        )
-        .await?;
-        let platform_leaf = organization(
-            &db.pool,
-            platform_tenant,
-            "platform leaf",
-            Some(platform_child),
-        )
-        .await?;
-        let platform_peer = organization(
-            &db.pool,
-            platform_tenant,
-            "platform peer",
-            Some(platform_root),
-        )
-        .await?;
-        for org in [platform_child, platform_leaf, platform_peer] {
-            sqlx::query("INSERT INTO memberships(user_id,organization_id,id) VALUES($1,$2,$3)")
-                .bind(platform_user)
-                .bind(org)
-                .bind(crate::util::uuid7::new_uuid())
-                .execute(&db.pool)
-                .await?;
-            grant_application(&db.pool, platform_tenant, org, h.main_app).await?;
-            sqlx::query("INSERT INTO organization_menus(organization_id,menu_id) VALUES($1,$2)")
-                .bind(org)
-                .bind(h.publish_menu)
-                .execute(&db.pool)
-                .await?;
-        }
-        let platform_child_session = session(
-            &db.pool,
-            platform_user,
-            platform_tenant,
-            platform_child,
-            3600,
-            3600,
-        )
-        .await?;
-        h.grant(h.publisher, h.child, h.main_app, "TENANT").await?;
-        h.grant(platform_user, platform_child, h.main_app, "TENANT")
-            .await?;
-        h.grant(platform_user, platform_root, h.main_app, "TENANT")
-            .await?;
-        let path = format!("/api/apps/{APP_CODE}/notifications");
-        for (label, session_token, current, descendant, recipient, outside) in [
-            (
-                "ordinary-branch",
-                h.publisher_session.token.as_str(),
-                h.root,
-                h.child,
-                h.child_user,
-                vec![(ancestor, h.publisher), (h.peer, h.peer_user)],
-            ),
-            (
-                "ordinary-child",
-                h.child_session.token.as_str(),
-                h.child,
-                grandchild,
-                grandchild_user,
-                vec![(h.root, h.publisher), (h.peer, h.peer_user)],
-            ),
-            (
-                "platform-child",
-                platform_child_session.token.as_str(),
-                platform_child,
-                platform_leaf,
-                platform_user,
-                vec![
-                    (platform_root, platform_user),
-                    (platform_peer, platform_user),
-                ],
-            ),
-        ] {
-            let token = h.app_token(session_token, APP_CODE).await?;
-            let context = ok(
-                &h.router,
-                Method::GET,
-                &format!("/api/apps/{APP_CODE}/context"),
-                &token,
-                None,
-            )
-            .await?;
-            let grant = context["dataGrants"]
-                .as_array()
-                .and_then(|grants| {
-                    grants.iter().find(|grant| {
-                        grant["resource"] == "notification" && grant["action"] == "publish"
-                    })
-                })
-                .ok_or_else(|| anyhow!("missing notification grant for {label}"))?;
-            let ids = grant["organizationIds"]
-                .as_array()
-                .ok_or_else(|| anyhow!("missing subtree IDs for {label}"))?;
-            ensure!(
-                grant["scope"] == "ORG_SUBTREE"
-                    && ids.contains(&json!(current))
-                    && ids.contains(&json!(descendant)),
-                "TENANT grant was not capped to selected subtree for {label}"
-            );
-            let published = h
-                .publish(
-                    &token,
-                    body(
-                        &format!("{label}:descendant"),
-                        user_target(recipient, descendant),
-                    ),
-                )
-                .await?;
-            ensure!(
-                h.deliveries(&published).await?
-                    == vec![(
-                        if label == "platform-child" {
-                            platform_tenant
-                        } else {
-                            h.tenant_a
-                        },
-                        descendant,
-                        recipient
-                    )],
-                "descendant publication delivered outside its target for {label}"
-            );
-            for (org, uid) in outside {
-                ensure!(
-                    !ids.contains(&json!(org)),
-                    "ancestor/sibling leaked into app context for {label}"
-                );
-                for (kind, target) in [
-                    ("user", user_target(uid, org)),
-                    ("organization", org_target(org)),
-                ] {
-                    let key = format!("{label}:{kind}:{org}");
-                    rejected(
-                        &h.router,
-                        Method::POST,
-                        &path,
-                        &token,
-                        Some(body(&key, target)),
-                        &[StatusCode::NOT_FOUND],
-                    )
-                    .await?;
-                    ensure!(
-                        h.counts(&key).await? == (0, 0),
-                        "rejected out-of-subtree target created records for {label}"
-                    );
-                }
-            }
-            let key = format!("{label}:tenant");
-            rejected(
-                &h.router,
-                Method::POST,
-                &path,
-                &token,
-                Some(body(&key, json!({"kind":"TENANT"}))),
-                &[StatusCode::FORBIDDEN],
-            )
-            .await?;
-            ensure!(
-                h.counts(&key).await? == (0, 0),
-                "child context broadcast to entire tenant for {label}"
-            );
-        }
-
-        let token = h.app_token(&h.platform_session.token, APP_CODE).await?;
-        let publication = h
-            .publish(
-                &token,
-                body("platform-root:tenant", json!({"kind":"TENANT"})),
-            )
-            .await?;
-        let rows = h.deliveries(&publication).await?;
-        ensure!(
-            rows.len() == 4
-                && rows
-                    .iter()
-                    .all(|(tenant, _, uid)| *tenant == platform_tenant && *uid == platform_user),
-            "platform-root tenant broadcast did not preserve tenant/recipient isolation"
-        );
-        ensure!(
-            publication["recipientCount"] == 1 && publication["deliveryCount"] == 4,
-            "multi-organization recipient publication counts changed"
-        );
-        Ok(())
-    }
-    .await;
     db.finish(result).await
 }
 
@@ -981,22 +740,14 @@ async fn notification_idempotency_namespaces_concurrency_and_transaction_failure
         ok(&h.router,Method::DELETE,&format!("/api/notifications/{notification}"),&h.recipient_session.token,None).await?;
         let again=h.publish(&token,payload.clone()).await?;
         ensure!(again["duplicate"]==true && again["publicationId"]==a["publicationId"] && again["recipientCount"]==a["recipientCount"] && again["deliveryCount"]==a["deliveryCount"] && again["createdAt"]==a["createdAt"] && h.counts("concurrent-key").await?==(1,0), "retry recreated a deleted recipient notification");
-        sqlx::query("DELETE FROM membership_data_grants WHERE application_id=$1 AND membership_id IN(SELECT id FROM memberships WHERE user_id=$2 AND organization_id=$3)").bind(h.main_app).bind(h.publisher).bind(h.root).execute(&db.pool).await?;
-        rejected(&h.router,Method::POST,&format!("/api/apps/{APP_CODE}/notifications"),&token,Some(payload),&[StatusCode::FORBIDDEN]).await?;
-        h.grant(h.publisher,h.root,h.main_app,"TENANT").await?;
-        h.grant(h.publisher,h.child,h.main_app,"SELF").await?;
-        h.grant(h.publisher,h.remote,h.main_app,"SELF").await?;
-        h.grant(h.publisher,h.root,h.other_app,"SELF").await?;
-        h.grant(h.second_publisher,h.root,h.main_app,"SELF").await?;
-        let t_child=h.app_token(&h.child_session.token,APP_CODE).await?;
         let t_remote=h.app_token(&h.remote_session.token,APP_CODE).await?;
         let t_other=h.app_token(&h.publisher_session.token,OTHER_CODE).await?;
         let t_second=h.app_token(&h.second_session.token,APP_CODE).await?;
-        for (code,tok,uid,org) in [(APP_CODE,token.as_str(),h.publisher,h.root),(APP_CODE,t_child.as_str(),h.publisher,h.child),(APP_CODE,t_remote.as_str(),h.publisher,h.remote),(OTHER_CODE,t_other.as_str(),h.publisher,h.root),(APP_CODE,t_second.as_str(),h.second_publisher,h.root)] {
+        for (code,tok,uid,org) in [(APP_CODE,token.as_str(),h.publisher,h.root),(APP_CODE,t_remote.as_str(),h.publisher,h.remote),(OTHER_CODE,t_other.as_str(),h.publisher,h.root),(APP_CODE,t_second.as_str(),h.second_publisher,h.root)] {
             let response=ok(&h.router,Method::POST,&format!("/api/apps/{code}/notifications"),tok,Some(body("namespace-key",user_target(uid,org)))).await?;
             ensure!(response["duplicate"]==false, "publisher member namespace incorrectly deduplicated separate identities");
         }
-        ensure!(h.counts("namespace-key").await?==(5,5), "five namespaces did not remain independent");
+        ensure!(h.counts("namespace-key").await?==(4,4), "publisher namespaces did not remain independent");
         for (table,key) in [("notifications","insert-failure"),("audit_logs","audit-failure")] {
             sqlx::query("CREATE FUNCTION notification_test_fail_insert() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'injected notification test failure'; END $$").execute(&db.pool).await?;
             sqlx::query(&format!("CREATE TRIGGER notification_test_failure BEFORE INSERT ON {table} FOR EACH ROW EXECUTE FUNCTION notification_test_fail_insert()"))
@@ -1111,7 +862,7 @@ async fn notification_unowned_rows_and_context_inbox_boundaries() -> Result<()> 
         }
         let snapshot_sql="SELECT jsonb_agg(jsonb_build_object('id',id,'user',user_id,'title',title,'content',content,'link',link,'type',type,'read',is_read,'readAt',read_at,'createdAt',created_at) ORDER BY id) FROM notifications WHERE id=ANY($1)";
         let before:Value=sqlx::query_scalar(snapshot_sql).bind(&legacy_ids).fetch_one(&db.pool).await?;
-        sqlx::migrate!("./migrations").run(&db.pool).await?;
+        crate::database::MIGRATIONS.run(&db.pool).await?;
         let after:Value=sqlx::query_scalar(snapshot_sql).bind(&legacy_ids).fetch_one(&db.pool).await?;
         ensure!(before==after, "restart altered message content or read timestamps");
         let preserved:i64=sqlx::query_scalar("SELECT count(*) FROM notifications WHERE id=ANY($1) AND source_kind='LEGACY' AND tenant_id IS NULL AND organization_id IS NULL AND application_id IS NULL AND publication_id IS NULL AND recipient_membership_id IS NULL AND recipient_member_type IS NULL AND recipient_identity_version IS NULL")
@@ -1122,11 +873,10 @@ async fn notification_unowned_rows_and_context_inbox_boundaries() -> Result<()> 
         let unbound_context:Uuid=sqlx::query_scalar("INSERT INTO notifications(user_id,title,source_kind,tenant_id,organization_id,id) VALUES($1,'Archived unbound context','SYSTEM',$2,$3,$4) RETURNING id")
             .bind(h.recipient).bind(h.tenant_a).bind(h.root).bind(crate::util::uuid7::new_uuid()).fetch_one(&db.pool).await?;
         ensure!(inbox(&h,&h.second_session.token).await?["total"]==0 && unread(&h,&h.recipient_session.token).await?==0, "legacy data entered a contextual inbox");
-        let legacy=ok(&h.router,Method::GET,"/api/notifications/legacy?page=1&size=100",&h.platform_session.token,None).await?;
-        ensure!(legacy["total"]==4 && legacy["records"].as_array().is_some_and(|rows|rows.iter().any(|row|row["id"]==json!(unbound_context))), "platform legacy audit did not preserve unbound historical rows");
-        rejected(&h.router,Method::GET,"/api/notifications/legacy",&h.publisher_session.token,None,&[StatusCode::FORBIDDEN]).await?;
+        let unbound_owned:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM notifications WHERE id=$1 AND recipient_membership_id IS NOT NULL)")
+            .bind(unbound_context).fetch_one(&db.pool).await?;
+        ensure!(!unbound_owned, "unbound historical row acquired a receipt identity");
         let token=h.app_token(&h.publisher_session.token,APP_CODE).await?;
-        rejected(&h.router,Method::GET,"/api/notifications/legacy",&token,None,&[StatusCode::UNAUTHORIZED]).await?;
         let root=h.publish(&token,body("inbox-root",user_target(h.recipient,h.root))).await?;
         let child=h.publish(&token,body("inbox-child",user_target(h.recipient,h.child))).await?;
         let root_id=notification_id(&db.pool,&root,h.root,h.recipient).await?;
@@ -1455,13 +1205,6 @@ async fn app_members_setup(h: &Harness) -> Result<Vec<Uuid>> {
     Ok(menus)
 }
 
-async fn app_members_grant(h: &Harness, org: Uuid, action: &str, scope: &str) -> Result<()> {
-    let changed = sqlx::query("INSERT INTO membership_data_grants(membership_id,application_id,resource_code,action_code,scope_type,id) SELECT id,$3,'ticket',$4,$5 ,$6 FROM memberships WHERE user_id=$1 AND organization_id=$2 AND member_type='EMPLOYEE' AND status='ENABLED' ON CONFLICT(membership_id,application_id,resource_code,action_code) DO UPDATE SET scope_type=EXCLUDED.scope_type")
-        .bind(h.publisher).bind(org).bind(h.main_app).bind(action).bind(scope).bind(crate::util::uuid7::new_uuid()).execute(&h.pool).await?.rows_affected();
-    ensure!(changed == 1, "ticket grant needs direct membership");
-    Ok(())
-}
-
 fn app_members_path(org: Uuid, action: &str, user: Option<Uuid>) -> String {
     let suffix = user.map(|id| format!("/{id}")).unwrap_or_default();
     format!(
@@ -1471,44 +1214,31 @@ fn app_members_path(org: Uuid, action: &str, user: Option<Uuid>) -> String {
 
 #[tokio::test]
 #[ignore = "creates and drops an isolated PostgreSQL database using TEST_DATABASE_URL"]
-async fn app_members_scopes_minimal_dto_and_recipient_validity() -> Result<()> {
+async fn app_members_minimal_dto_and_recipient_validity() -> Result<()> {
     let db = Database::create().await?;
     let result:Result<()>=async {
         let h=Harness::create(&db.pool).await?;
         app_members_setup(&h).await?;
         let token=h.app_token(&h.publisher_session.token,APP_CODE).await?;
         let root_path=app_members_path(h.root,"create",None);
-        rejected(&h.router,Method::GET,&root_path,&token,None,&[StatusCode::FORBIDDEN]).await?;
-        for scope in ["SELF","ORG","ORG_SUBTREE","TENANT"] {
-            app_members_grant(&h,h.root,"create",scope).await?;
-            let list=ok(&h.router,Method::GET,&root_path,&token,None).await?;
-            ensure!(list["total"]==4,"candidate list did not include exactly enabled direct members");
-            for item in list["records"].as_array().ok_or_else(||anyhow!("missing members"))? {
-                let keys:std::collections::BTreeSet<_>=item.as_object().ok_or_else(||anyhow!("invalid member"))?.keys().map(String::as_str).collect();
-                ensure!(keys==["displayName","id","organizationId"].into_iter().collect(),"member helper leaked private profile fields");
-                ensure!(id_of(item,"organizationId")?==h.root,"candidate row has wrong organization");
-            }
-            let member=ok(&h.router,Method::GET,&app_members_path(h.root,"create",Some(h.recipient)),&token,None).await?;
-            ensure!(id_of(&member,"id")?==h.recipient,"minimal single-member validation returned another identity");
-            rejected(&h.router,Method::GET,&app_members_path(h.root,"create",Some(h.disabled_user)),&token,None,&[StatusCode::NOT_FOUND]).await?;
-            rejected(&h.router,Method::GET,&app_members_path(h.root,"create",Some(h.child_user)),&token,None,&[StatusCode::NOT_FOUND]).await?;
-            let child_path=app_members_path(h.child,"create",None);
-            if ["SELF","ORG"].contains(&scope) {
-                rejected(&h.router,Method::GET,&child_path,&token,None,&[StatusCode::NOT_FOUND]).await?;
-            } else { ok(&h.router,Method::GET,&child_path,&token,None).await?; }
-            let peer_path=app_members_path(h.peer,"create",None);
-            rejected(&h.router,Method::GET,&peer_path,&token,None,&[StatusCode::NOT_FOUND]).await?;
-            rejected(&h.router,Method::GET,&app_members_path(h.remote,"create",None),&token,None,&[StatusCode::NOT_FOUND]).await?;
-            rejected(&h.router,Method::GET,&app_members_path(h.no_app_org,"create",None),&token,None,&[StatusCode::NOT_FOUND]).await?;
+        let list=ok(&h.router,Method::GET,&root_path,&token,None).await?;
+        ensure!(list["total"]==4,"candidate list did not include exactly enabled direct members");
+        for item in list["records"].as_array().ok_or_else(||anyhow!("missing members"))? {
+            let keys:std::collections::BTreeSet<_>=item.as_object().ok_or_else(||anyhow!("invalid member"))?.keys().map(String::as_str).collect();
+            ensure!(keys==["displayName","id","organizationId"].into_iter().collect(),"member helper leaked private profile fields");
+            ensure!(id_of(item,"organizationId")?==h.root,"candidate row has wrong organization");
         }
-        // Inherited role permissions never supply the child direct membership's grant.
+        let member=ok(&h.router,Method::GET,&app_members_path(h.root,"create",Some(h.recipient)),&token,None).await?;
+        ensure!(id_of(&member,"id")?==h.recipient,"minimal single-member validation returned another identity");
+        rejected(&h.router,Method::GET,&app_members_path(h.root,"create",Some(h.disabled_user)),&token,None,&[StatusCode::NOT_FOUND]).await?;
+        // 默认组织上限是当前组织：子组织与兄弟组织都不在范围内。
+        rejected(&h.router,Method::GET,&app_members_path(h.child,"create",None),&token,None,&[StatusCode::NOT_FOUND]).await?;
+        rejected(&h.router,Method::GET,&app_members_path(h.peer,"create",None),&token,None,&[StatusCode::NOT_FOUND]).await?;
+        rejected(&h.router,Method::GET,&app_members_path(h.remote,"create",None),&token,None,&[StatusCode::NOT_FOUND]).await?;
+        rejected(&h.router,Method::GET,&app_members_path(h.no_app_org,"create",None),&token,None,&[StatusCode::NOT_FOUND]).await?;
+        // 子组织上下文没有角色授权，无法进入成员目录。
         let child_token=h.app_token(&h.child_session.token,APP_CODE).await?;
         rejected(&h.router,Method::GET,&app_members_path(h.child,"create",None),&child_token,None,&[StatusCode::FORBIDDEN]).await?;
-        app_members_grant(&h,h.child,"create","SELF").await?;
-        ok(&h.router,Method::GET,&app_members_path(h.child,"create",None),&child_token,None).await?;
-        rejected(&h.router,Method::GET,&app_members_path(h.root,"create",None),&child_token,None,&[StatusCode::NOT_FOUND]).await?;
-        rejected(&h.router,Method::GET,&app_members_path(h.root,"update",None),&token,None,&[StatusCode::FORBIDDEN]).await?;
-        app_members_grant(&h,h.root,"update","ORG").await?;
         ok(&h.router,Method::GET,&app_members_path(h.root,"update",None),&token,None).await?;
         sqlx::query("UPDATE users SET real_name='处理人 % _ 字面量' WHERE id=$1").bind(h.recipient).execute(&db.pool).await?;
         let filtered=ok(&h.router,Method::GET,&format!("{root_path}&q=%25"),&token,None).await?;
@@ -1531,127 +1261,128 @@ async fn app_members_scopes_minimal_dto_and_recipient_validity() -> Result<()> {
 #[ignore = "creates and drops an isolated PostgreSQL database using TEST_DATABASE_URL"]
 async fn app_members_authorization_and_next_request_revocation() -> Result<()> {
     let db = Database::create().await?;
-    let result:Result<()>=async {
-        let h=Harness::create(&db.pool).await?;
-        let menus=app_members_setup(&h).await?;
-        app_members_grant(&h,h.root,"create","TENANT").await?;
-        let token=h.app_token(&h.publisher_session.token,APP_CODE).await?;
-        let path=app_members_path(h.root,"create",None);
-        ok(&h.router,Method::GET,&path,&token,None).await?;
-        rejected(&h.router,Method::GET,&path,&h.publisher_session.token,None,&[StatusCode::UNAUTHORIZED]).await?;
-        let wrong=h.app_token(&h.publisher_session.token,OTHER_CODE).await?;
-        // The audience validator rejects a capability for another application
-        // before the member-directory permission check.
-        rejected(&h.router,Method::GET,&path,&wrong,None,&[StatusCode::UNAUTHORIZED]).await?;
-        for extra in ["&size=51","&page=0","&tenantId=forged","&userId=forged"] {
-            rejected(&h.router,Method::GET,&format!("{path}{extra}"),&token,None,&[StatusCode::BAD_REQUEST]).await?;
-        }
-        for operation in ["read","export","publish"] {
-            rejected(&h.router,Method::GET,&app_members_path(h.root,operation,None),&token,None,&[StatusCode::BAD_REQUEST]).await?;
-        }
-        rejected(&h.router,Method::GET,&path.replace("resource=ticket","resource=user"),&token,None,&[StatusCode::BAD_REQUEST]).await?;
-        let super_token=h.app_token(&h.super_session.token,APP_CODE).await?;
-        rejected(&h.router,Method::GET,&path,&super_token,None,&[StatusCode::FORBIDDEN]).await?;
-        sqlx::query("DELETE FROM role_menus WHERE role_id=$1 AND menu_id=$2").bind(h.root_role).bind(menus[0]).execute(&db.pool).await?;
-        rejected(&h.router,Method::GET,&path,&token,None,&[StatusCode::FORBIDDEN]).await?;
-        sqlx::query("INSERT INTO role_menus(role_id,menu_id) VALUES($1,$2)").bind(h.root_role).bind(menus[0]).execute(&db.pool).await?;
-        sqlx::query("DELETE FROM membership_data_grants WHERE membership_id IN(SELECT id FROM memberships WHERE user_id=$1 AND organization_id=$2) AND application_id=$3 AND resource_code='ticket' AND action_code='create'").bind(h.publisher).bind(h.root).bind(h.main_app).execute(&db.pool).await?;
-        rejected(&h.router,Method::GET,&path,&token,None,&[StatusCode::FORBIDDEN]).await?;
-        app_members_grant(&h,h.root,"create","ORG").await?;
-        ok(&h.router,Method::GET,&path,&token,None).await?;
-        sqlx::query("UPDATE roles SET status='DISABLED' WHERE id=$1").bind(h.root_role).execute(&db.pool).await?;
-        rejected(&h.router,Method::GET,&path,&token,None,&[StatusCode::FORBIDDEN]).await?;
-        sqlx::query("UPDATE roles SET status='ENABLED' WHERE id=$1").bind(h.root_role).execute(&db.pool).await?;
-        ok(&h.router,Method::GET,&path,&token,None).await?;
-        sqlx::query("DELETE FROM memberships WHERE user_id=$1 AND organization_id=$2").bind(h.publisher).bind(h.root).execute(&db.pool).await?;
-        rejected(&h.router,Method::GET,&path,&token,None,&[StatusCode::UNAUTHORIZED]).await?;
-        Ok(())
-    }.await;
-    db.finish(result).await
-}
-
-fn member_policy_router(h: &Harness, policy: &Value) -> Result<Router> {
-    let config = Config::from_values(&std::collections::HashMap::from([
-        (
-            "DATABASE_URL".into(),
-            "postgres://unused/phase19-members".into(),
-        ),
-        ("JWT_SECRET".into(), SECRET.into()),
-        ("DATA_GRANT_POLICY".into(), policy.to_string()),
-    ]))?;
-    Ok(
-        routes::api_router().with_state(crate::sso_test_fixture::state(
-            h.pool.clone(),
-            Arc::new(config),
-        )),
-    )
-}
-
-#[tokio::test]
-#[ignore = "creates and drops an isolated PostgreSQL database using TEST_DATABASE_URL"]
-async fn app_members_require_explicit_same_application_assignment_declarations() -> Result<()> {
-    let db = Database::create().await?;
-    let result = async {
+    let result: Result<()> = async {
         let h = Harness::create(&db.pool).await?;
-        app_members_setup(&h).await?;
-        app_members_grant(&h, h.root, "create", "TENANT").await?;
+        let menus = app_members_setup(&h).await?;
         let token = h.app_token(&h.publisher_session.token, APP_CODE).await?;
         let path = app_members_path(h.root, "create", None);
-        for policy in [
-            json!({"applications":[],"managementScopes":[]}),
-            json!({"applications":[{"applicationId":h.main_app,"capabilities":[{"resource":"ticket","action":"create","scopes":["TENANT"]}]}],"managementScopes":[]}),
-            json!({"applications":[{"applicationId":h.other_app,"capabilities":[{"resource":"ticket","action":"create","scopes":["TENANT"]}],"memberLookups":[{"resource":"ticket","action":"create"}]}],"managementScopes":[]}),
-        ] {
-            let app = member_policy_router(&h, &policy)?;
-            rejected(&app, Method::GET, &path, &token, None, &[StatusCode::BAD_REQUEST]).await?;
-            rejected(&app, Method::GET, &app_members_path(h.root, "create", Some(h.recipient)), &token, None, &[StatusCode::BAD_REQUEST]).await?;
+        ok(&h.router, Method::GET, &path, &token, None).await?;
+        rejected(
+            &h.router,
+            Method::GET,
+            &path,
+            &h.publisher_session.token,
+            None,
+            &[StatusCode::UNAUTHORIZED],
+        )
+        .await?;
+        let wrong = h.app_token(&h.publisher_session.token, OTHER_CODE).await?;
+        // The audience validator rejects a capability for another application
+        // before the member-directory permission check.
+        rejected(
+            &h.router,
+            Method::GET,
+            &path,
+            &wrong,
+            None,
+            &[StatusCode::UNAUTHORIZED],
+        )
+        .await?;
+        for extra in ["&size=51", "&page=0", "&tenantId=forged", "&userId=forged"] {
+            rejected(
+                &h.router,
+                Method::GET,
+                &format!("{path}{extra}"),
+                &token,
+                None,
+                &[StatusCode::BAD_REQUEST],
+            )
+            .await?;
         }
-        let policy = json!({"applications":[{"applicationId":h.main_app,"capabilities":[{"resource":"ticket","action":"create","scopes":["TENANT"]}],"memberLookups":[{"resource":"ticket","action":"create"}]}],"managementScopes":[]});
-        let app = member_policy_router(&h, &policy)?;
-        // The stored TENANT grant is emitted as effective ORG_SUBTREE here.
-        // Management's allowed stored scopes must not reject that reduction.
-        ok(&app, Method::GET, &path, &token, None).await?;
-        ok(&app, Method::GET, &app_members_path(h.child, "create", None), &token, None).await?;
-        rejected(&app, Method::GET, &app_members_path(h.peer, "create", None), &token, None, &[StatusCode::NOT_FOUND]).await?;
-        rejected(&app, Method::GET, &app_members_path(h.root, "update", None), &token, None, &[StatusCode::BAD_REQUEST]).await?;
-        Ok(())
-    }.await;
-    db.finish(result).await
-}
-
-#[tokio::test]
-#[ignore = "creates and drops an isolated PostgreSQL database using TEST_DATABASE_URL"]
-async fn app_members_registered_pair_is_not_a_ticket_special_case() -> Result<()> {
-    let db = Database::create().await?;
-    let result = async {
-        let h = Harness::create(&db.pool).await?;
-        // A protocol fixture pair proves the route consumes its declaration.
-        // This does not implement a second business application or its schema.
-        let menu: Uuid = sqlx::query_scalar("INSERT INTO menus(application_id,type,title,permission,id) VALUES($1,'BUTTON','Assignment protocol fixture','record:assign',$2) RETURNING id")
-            .bind(h.main_app).bind(crate::util::uuid7::new_uuid()).fetch_one(&h.pool).await?;
-        sqlx::query("INSERT INTO tenant_menus(tenant_id,menu_id) VALUES($1,$2)").bind(h.tenant_a).bind(menu).execute(&h.pool).await?;
-        for org in [h.root,h.child,h.peer] {
-            sqlx::query("INSERT INTO organization_menus(organization_id,menu_id) VALUES($1,$2)").bind(org).bind(menu).execute(&h.pool).await?;
+        for operation in ["read", "export", "publish"] {
+            rejected(
+                &h.router,
+                Method::GET,
+                &app_members_path(h.root, operation, None),
+                &token,
+                None,
+                &[StatusCode::BAD_REQUEST],
+            )
+            .await?;
         }
-        sqlx::query("INSERT INTO role_menus(role_id,menu_id) VALUES($1,$2)").bind(h.root_role).bind(menu).execute(&h.pool).await?;
-        sqlx::query("INSERT INTO membership_data_grants(membership_id,application_id,resource_code,action_code,scope_type,id) SELECT id,$3,'record','assign','TENANT' ,$4 FROM memberships WHERE user_id=$1 AND organization_id=$2 AND member_type='EMPLOYEE' AND status='ENABLED'")
-            .bind(h.publisher).bind(h.root).bind(h.main_app).bind(crate::util::uuid7::new_uuid()).execute(&h.pool).await?;
-        let policy = json!({"applications":[{"applicationId":h.main_app,"capabilities":[{"resource":"record","action":"assign","scopes":["TENANT"]}],"memberLookups":[{"resource":"record","action":"assign"}]}],"managementScopes":[]});
-        let app = member_policy_router(&h, &policy)?;
-        let token = h.app_token(&h.publisher_session.token, APP_CODE).await?;
-        let path = |org:Uuid,user:Option<Uuid>| app_members_path(org,"assign",user).replace("resource=ticket","resource=record");
-        let list = ok(&app,Method::GET,&path(h.root,None),&token,None).await?;
-        ensure!(list["total"]==4,"declared resource changed minimal direct-member semantics");
-        let one = ok(&app,Method::GET,&path(h.root,Some(h.recipient)),&token,None).await?;
-        ensure!(one.as_object().is_some_and(|row| row.len()==3) && id_of(&one,"id")?==h.recipient,"declared pair changed member DTO");
-        ok(&app,Method::GET,&path(h.child,None),&token,None).await?;
-        rejected(&app,Method::GET,&path(h.peer,None),&token,None,&[StatusCode::NOT_FOUND]).await?;
-        rejected(&app,Method::GET,&path(h.remote,None),&token,None,&[StatusCode::NOT_FOUND]).await?;
-        rejected(&app,Method::GET,&path(h.root,Some(h.disabled_user)),&token,None,&[StatusCode::NOT_FOUND]).await?;
-        rejected(&app,Method::GET,&app_members_path(h.root,"create",None),&token,None,&[StatusCode::BAD_REQUEST]).await?;
-        sqlx::query("DELETE FROM membership_data_grants WHERE application_id=$1 AND resource_code='record'").bind(h.main_app).execute(&h.pool).await?;
-        rejected(&app,Method::GET,&path(h.root,None),&token,None,&[StatusCode::FORBIDDEN]).await?;
+        rejected(
+            &h.router,
+            Method::GET,
+            &path.replace("resource=ticket", "resource=user"),
+            &token,
+            None,
+            &[StatusCode::BAD_REQUEST],
+        )
+        .await?;
+        let super_token = h.app_token(&h.super_session.token, APP_CODE).await?;
+        rejected(
+            &h.router,
+            Method::GET,
+            &path,
+            &super_token,
+            None,
+            &[StatusCode::FORBIDDEN],
+        )
+        .await?;
+        sqlx::query("DELETE FROM role_menus WHERE role_id=$1 AND menu_id=$2")
+            .bind(h.root_role)
+            .bind(menus[0])
+            .execute(&db.pool)
+            .await?;
+        rejected(
+            &h.router,
+            Method::GET,
+            &path,
+            &token,
+            None,
+            &[StatusCode::FORBIDDEN],
+        )
+        .await?;
+        sqlx::query("INSERT INTO role_menus(role_id,menu_id) VALUES($1,$2)")
+            .bind(h.root_role)
+            .bind(menus[0])
+            .execute(&db.pool)
+            .await?;
+        ok(&h.router, Method::GET, &path, &token, None).await?;
+        sqlx::query("UPDATE roles SET status='DISABLED' WHERE id=$1")
+            .bind(h.root_role)
+            .execute(&db.pool)
+            .await?;
+        rejected(
+            &h.router,
+            Method::GET,
+            &path,
+            &token,
+            None,
+            &[StatusCode::FORBIDDEN],
+        )
+        .await?;
+        sqlx::query("UPDATE roles SET status='ENABLED' WHERE id=$1")
+            .bind(h.root_role)
+            .execute(&db.pool)
+            .await?;
+        ok(&h.router, Method::GET, &path, &token, None).await?;
+        sqlx::query("DELETE FROM memberships WHERE user_id=$1 AND organization_id=$2")
+            .bind(h.publisher)
+            .bind(h.root)
+            .execute(&db.pool)
+            .await?;
+        rejected(
+            &h.router,
+            Method::GET,
+            &path,
+            &token,
+            None,
+            &[StatusCode::UNAUTHORIZED],
+        )
+        .await?;
         Ok(())
-    }.await;
+    }
+    .await;
     db.finish(result).await
 }

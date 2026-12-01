@@ -67,9 +67,7 @@ docker build -t saas-platform-gateway:local nginx
 
 `Dockerfile.micro-static` 使用 [micro-static.example.json](micro-static.example.json) 渲染的配置，只服务已有版本文件，缺资源 404。该服务先剥离公开 `/sub-apps/` 前缀，`microRoot` 内直接保存 `<app>/versions/<version>/`，应映射到平台 `MICRO_APPS_DIR` 或节点 `rootDirectory` 的实际版本根。它传输静态文件，求值发生在宿主文档中，所以自身样例和默认 CSP 保持 `trustedHtmlEval: false`。该服务不安装或激活版本，基础 Compose 不启动它或挂载版本卷。
 
-多节点 ZIP 使用 [zip-distribution.conf.example](zip-distribution.conf.example) 的 `auth_request` 门禁和固定 HTTPS 节点，见[分发指南](../docs/zip-distribution-runbook.md)。门禁不用于受管镜像路径。
-
-受管镜像 worker 写出 location include 并检查、reload Nginx。网关必须显式挂载路由目录并在正确的 HTTPS `server` 中 include；基础 Compose 和渲染器不会自动完成。手写 `versionRoutes` 与 worker 不能重复管理同一前缀，见[部署代理](../tools/deployment-agent/README.md)。
+平台不再提供多节点 ZIP 分发与受管镜像部署，网关只服务本地已有版本文件。
 
 ## 认证权威与退役路径
 

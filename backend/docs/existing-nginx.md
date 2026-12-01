@@ -4,7 +4,7 @@
 
 ## 1. 平台容器
 
-将 [compose.host-nginx.env.example](../compose.host-nginx.env.example) 复制到源码外私有文件，例如 `/srv/saas/private/platform.env`，填写镜像摘要、数据库、管理员、签名凭据、指标凭据、公开来源和数据授权策略。先创建或核对受控网络：
+将 [compose.host-nginx.env.example](../compose.host-nginx.env.example) 复制到源码外私有文件，例如 `/srv/saas/private/platform.env`，填写镜像摘要、数据库、管理员、签名凭据、指标凭据、公开来源。先创建或核对受控网络：
 
 ```sh
 docker network create --driver bridge --subnet 172.30.0.0/24 platform-edge

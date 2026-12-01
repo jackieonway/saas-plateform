@@ -1,0 +1,17 @@
+{
+  "schemaVersion": 1,
+  "routes": [],
+  "unresolved": [
+    {
+      "file": "management_audit_tests.rs",
+      "reasonCode": "nest_service-prefix",
+      "reason": "仅测试模块中的静态资源嵌套，不由生产 API 路由挂载。",
+      "evidence": "backend/src/main.rs:115-116; backend/src/management_audit_tests.rs:1513",
+      "count": 1,
+      "sourceHashes": {
+        "main.rs": "3d89b18a1091beb19b6fdcb95e619d6e7093bdab160b8a4af4f01eae753b3ecc",
+        "management_audit_tests.rs": "f112e99deb8f4d6d3f05499463abe549344ab63a7d8e36fb82252aa08e22e8da"
+      }
+    }
+  ]
+}

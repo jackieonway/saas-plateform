@@ -30,7 +30,6 @@ pub struct Config {
     pub micro_allowed_origins: Vec<String>,
     pub cors_allowed_origins: Vec<String>,
     pub trusted_proxy_ips: Vec<IpAddr>,
-    pub(crate) data_grant_policy: crate::data_grants::policy::Policy,
     pub password_concurrency: usize,
     pub password_queue_capacity: usize,
     pub password_queue_timeout_ms: u64,
@@ -519,10 +518,6 @@ impl Config {
             micro_allowed_origins,
             cors_allowed_origins,
             trusted_proxy_ips,
-            data_grant_policy: match env.get("DATA_GRANT_POLICY") {
-                Some(raw) => crate::data_grants::policy::Policy::from_json(raw)?,
-                None => crate::data_grants::policy::Policy::default(),
-            },
             password_concurrency: number(env, "PASSWORD_CONCURRENCY", 2, 1, 32)? as usize,
             password_queue_capacity: number(env, "PASSWORD_QUEUE_CAPACITY", 8, 0, 1024)? as usize,
             password_queue_timeout_ms: number(env, "PASSWORD_QUEUE_TIMEOUT_MS", 250, 1, 30000)?
@@ -1575,58 +1570,6 @@ mod tests {
         )]))
         .unwrap();
         assert_eq!(no_queue.password_queue_capacity, 0);
-    }
-
-    #[test]
-    fn data_grant_policy_defaults_to_empty_and_explicit_json_is_strict() {
-        let defaults = Config::from_values(&HashMap::new()).unwrap();
-        assert!(defaults.data_grant_policy.applications.is_empty());
-        assert!(defaults.data_grant_policy.management_scopes.is_empty());
-        for raw in [
-            "",
-            " ",
-            "{}",
-            "null",
-            "{\"applications\":[]}",
-            "{\"applications\":[],\"managementScopes\":[],\"private-policy-secret\":true}",
-        ] {
-            let values = HashMap::from([("DATA_GRANT_POLICY".into(), raw.into())]);
-            let error = Config::from_values(&values)
-                .err()
-                .expect("invalid policy accepted")
-                .to_string();
-            assert!(error.contains("DATA_GRANT_POLICY"));
-            assert!(!error.contains("private-policy-secret"));
-        }
-        let values = HashMap::from([(
-            "DATA_GRANT_POLICY".into(),
-            "{\"applications\":[],\"managementScopes\":[]}".into(),
-        )]);
-        assert_eq!(
-            Config::from_values(&values).unwrap().data_grant_policy,
-            defaults.data_grant_policy
-        );
-    }
-
-    #[test]
-    fn data_grant_policy_loads_typed_explicit_capabilities_and_boundaries_once() {
-        let policy = serde_json::json!({
-            "applications":[{"applicationId":"00000000-0000-7000-8000-000000000001",
-                "capabilities":[{"resource":"ticket","action":"read","scopes":["ORG"]}]}],
-            "managementScopes":[{"tenantId":"00000000-0000-7000-8000-000000000002",
-                "organizationId":"00000000-0000-7000-8000-000000000003",
-                "includeDescendants":true,"read":false,"write":true}]
-        });
-        let mut values = HashMap::from([("DATA_GRANT_POLICY".into(), policy.to_string())]);
-        let config = Config::from_values(&values).unwrap();
-        values.insert("DATA_GRANT_POLICY".into(), "broken after startup".into());
-        let capability = &config.data_grant_policy.applications[0].capabilities[0];
-        assert_eq!(capability.resource, "ticket");
-        assert_eq!(capability.action, "read");
-        assert_eq!(capability.scopes[0].as_str(), "ORG");
-        assert!(!config.data_grant_policy.management_scopes[0].read);
-        assert!(config.data_grant_policy.management_scopes[0].write);
-        assert!(config.data_grant_policy.management_scopes[0].include_descendants);
     }
 
     #[test]

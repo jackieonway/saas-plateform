@@ -18,7 +18,6 @@ use uuid::Uuid;
 
 pub(crate) fn routes() -> Router<AppState> {
     Router::new()
-        .merge(super::customizations::routes())
         .route(
             "/api/memberships/{id}/departments",
             get(read_departments).put(write_departments),
@@ -85,33 +84,6 @@ async fn preview(
     headers: HeaderMap,
     ApiJson(body): ApiJson<StrictValue>,
 ) -> Result<Json<Value>, AppError> {
-    if let Some(kind) = body.0["kind"]
-        .as_str()
-        .and_then(|s| s.strip_prefix("policy-"))
-    {
-        let object = body
-            .0
-            .as_object()
-            .ok_or_else(|| AppError::bad_request("预览须为对象"))?;
-        if object.len() != 3 {
-            return Err(AppError::bad_request("策略预览包含未知字段"));
-        }
-        let target = body.0["target"]
-            .as_str()
-            .and_then(|s| s.parse().ok())
-            .ok_or_else(|| AppError::bad_request("策略预览target须为UUIDv7"))?;
-        uuid7::validate_uuid(target)?;
-        return crate::data_policies::routes::preview(
-            &state,
-            &actor,
-            kind,
-            target,
-            body.0["request"].clone(),
-            &headers,
-        )
-        .await
-        .map(Json);
-    }
     let body: Preview = serde_json::from_value(body.0)
         .map_err(|_| AppError::bad_request("预览必须包含kind、完整target及request"))?;
     uuid7::validate_uuid(body.target.membership_id)?;
@@ -147,17 +119,6 @@ async fn options(
 ) -> Result<Json<Value>, AppError> {
     let Query(q) =
         query.map_err(|_| AppError::bad_request("候选目录参数缺失、未知或格式不合法"))?;
-    if matches!(q.kind.as_str(), "policies" | "resources") {
-        return crate::data_policies::routes::options(
-            &state,
-            &actor,
-            q.organization_id,
-            &q.kind,
-            0,
-        )
-        .await
-        .map(Json);
-    }
     let membership_id = q
         .membership_id
         .ok_or_else(|| AppError::bad_request("成员目录缺少membershipId"))?;
@@ -189,17 +150,6 @@ async fn result(
     actor: CurrentUser,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, AppError> {
-    let parsed = uuid7::parse_uuid(&id)?;
-    let exists: bool =
-        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM data_policy_operations WHERE id=$1)")
-            .bind(parsed)
-            .fetch_one(&state.pool)
-            .await?;
-    if exists {
-        return crate::data_policies::routes::result(&state, &actor, parsed)
-            .await
-            .map(Json);
-    }
     Ok(Json(
         super::result(&state, &actor, uuid7::parse_uuid(&id)?).await?,
     ))

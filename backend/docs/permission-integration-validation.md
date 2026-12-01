@@ -1,6 +1,6 @@
 # 平台权限隔离集成验证
 
-本流程只验证平台源码、权威求值和固定消费者合同。不使用业务库、不切换已有预览、不创建容器、不改消费者仓库。浏览器使用真实成员目录与个人收缩组件、真实平台Router、临时PostgreSQL；仅登录完成态和测试身份选择为适配器，不是产品登录入口。
+本流程只验证平台源码、权威求值和固定消费者合同。不使用业务库、不切换已有预览、不创建容器、不改消费者仓库。浏览器使用真实成员目录组件、真实平台Router、临时PostgreSQL；仅登录完成态和测试身份选择为适配器，不是产品登录入口。
 
 ## 环境与资源
 
@@ -30,7 +30,7 @@ cargo test --locked --offline --bin saas-platform-backend   permission_evaluatio
 
 不要只用 `phase11` 作为全仓过滤词：其他独立认证/客户门户测试也可能有同名历史编号，需其自己的显式数据库，不能混入本权限测试结果。
 
-关键现有回归可逐个使用完整过滤名执行：`phase03_complete_target_http_matrix`、`phase03_future_capacity_concurrency_and_directory_restore`、`phase03_preview_contract_and_stale_boundaries`、`phase05_policy_lifecycle_immutability_scopes_audit_and_recovery`、`phase09_preview_restore_delegation_audit_and_replay`、`permission_evaluation::tests::`、`phase09_resource_adapter_projects_canonical_sources_and_capabilities`、`unsupported_projection_and_customer_never_enter_employee_context`、`data_policies::model::tests::`。数据库项需 `--include-ignored --test-threads=1`。不必无理由重复全量默认测试。
+关键现有回归可逐个使用完整过滤名执行：`phase03_complete_target_http_matrix`、`phase03_future_capacity_concurrency_and_directory_restore`、`phase03_preview_contract_and_stale_boundaries`、`unsupported_projection_and_customer_never_enter_employee_context`。数据库项需 `--include-ignored --test-threads=1`。不必无理由重复全量默认测试。
 
 ## 真实后端浏览器
 
@@ -79,7 +79,7 @@ node --test --test-name-pattern="archived and unknown|authorization identity|unc
 cargo test --locked --offline --bin saas-platform-backend membership_relation_management::tests::phase12::phase12_fresh_bootstrap_restricted_runtime_complete_permission_chain -- --exact --ignored --nocapture --test-threads=1
 ```
 
-用例从空库迁移、调用当前bootstrap、核对幂等/665923地区/敏感权限，执行实际create-roles/provision/verify，再让真实Router连接平台受限runtime；账号/目录及已登录证明为显式fixture，策略发布、岗位关联、成员分配和个人收缩均用实际管理API。测试普通成员在无来源、已关联策略、disabled后分别读取0、2、0条，并检查普通角色不能管理平台设置或个人收缩。远端身份fixture不是运行角色对身份私表的访问权限。
+用例从空库迁移、调用当前bootstrap、核对幂等/665923地区/敏感权限，执行实际create-roles/provision/verify，再让真实Router连接平台受限runtime；账号/目录及已登录证明为显式fixture，成员分配用实际管理API。测试普通成员列表在功能权限与组织边界约束下返回正确结果，并检查普通角色不能管理平台设置。远端身份fixture不是运行角色对身份私表的访问权限。
 
 先构建Linux release二进制，再在backend目录使用本轮显式环境执行实际CLI检查：
 

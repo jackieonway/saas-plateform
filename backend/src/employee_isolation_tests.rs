@@ -69,7 +69,7 @@ impl Database {
             }
         };
         let db = Self { pool, admin, name };
-        if let Err(error) = sqlx::migrate!("./migrations").run(&db.pool).await {
+        if let Err(error) = crate::database::MIGRATIONS.run(&db.pool).await {
             let _ = db.finish(Ok(())).await;
             return Err(error.into());
         }
@@ -152,21 +152,6 @@ fn expect(reply: &Reply, status: StatusCode, operation: &str) -> Result<()> {
             .get("code")
             .or_else(|| reply.body.get("error"))
             .unwrap_or(&Value::Null)
-    );
-    Ok(())
-}
-
-fn rejected(reply: &Reply, operation: &str) -> Result<()> {
-    ensure!(
-        matches!(
-            reply.status,
-            StatusCode::BAD_REQUEST
-                | StatusCode::UNAUTHORIZED
-                | StatusCode::FORBIDDEN
-                | StatusCode::NOT_FOUND
-        ),
-        "{operation}: expected an explicit authorization/target rejection, got {}",
-        reply.status
     );
     Ok(())
 }
@@ -423,8 +408,6 @@ impl Harness {
         for (app, permission) in [
             (system, "system:user"),
             (system, "system:role"),
-            (system, "system:data-grant:read"),
-            (system, "system:data-grant:write"),
             (application, "ticket:create"),
         ] {
             let id = new_uuid();
@@ -462,9 +445,6 @@ impl Harness {
         let manager = member(pool, manager, tenant, root, "EMPLOYEE", "ENABLED").await?;
         let admin = credentials(pool, &manager, application).await?;
         let ancestor_role = role(pool, tenant, root, "phase03-ancestor-role", &menus).await?;
-        let policy = json!({"applications":[{"applicationId":application,"capabilities":[{"resource":"ticket","action":"create","scopes":["SELF","ORG","ORG_SUBTREE","TENANT"]}],
-            "memberLookups":[{"resource":"ticket","action":"create"}]}],
-            "managementScopes":[{"tenantId":tenant,"organizationId":root,"includeDescendants":true,"read":true,"write":true}]});
         let config = Config::from_values(&HashMap::from([
             ("APP_ENV".into(), "test".into()),
             (
@@ -475,7 +455,6 @@ impl Harness {
             ("MEMBERSHIP_LIFECYCLE_ENABLED".into(), "true".into()),
             ("CUSTOMER_MEMBERSHIPS_ENABLED".into(), "true".into()),
             ("DUAL_MEMBERSHIPS_ENABLED".into(), "true".into()),
-            ("DATA_GRANT_POLICY".into(), policy.to_string()),
         ]))?;
         let state = crate::sso_test_fixture::state(pool.clone(), Arc::new(config));
         let app = crate::routes::api_router()
@@ -521,22 +500,8 @@ impl Harness {
         .await
     }
 
-    async fn grant(&self, target: &Member) -> Result<()> {
-        sqlx::query("INSERT INTO membership_data_grants(id,membership_id,application_id,resource_code,action_code,scope_type) VALUES($1,$2,$3,'ticket','create','ORG')")
-            .bind(new_uuid()).bind(target.id).bind(self.application).execute(&self.pool).await?;
-        Ok(())
-    }
-
     async fn api(&self, method: Method, path: &str, body: Value) -> Result<Reply> {
         call(&self.app, &self.admin.session, method, path, body).await
-    }
-
-    fn target(&self, member: &Member) -> Value {
-        json!({"tenantId":member.tenant,"organizationId":member.org,"userId":member.user,"membershipId":member.id,"applicationId":self.application})
-    }
-
-    fn target_path(&self, member: &Member) -> String {
-        format!("/api/data-grants?tenantId={}&organizationId={}&userId={}&membershipId={}&applicationId={}",member.tenant,member.org,member.user,member.id,self.application)
     }
 
     async fn status(&self, member: &Member, status: &str) -> Result<Reply> {
@@ -572,7 +537,6 @@ async fn employee_isolation_phase03_customer_actor_and_directory_targets() -> Re
         )
         .await?;
         attach_role(&h.pool, employee.user, h.ancestor_role, h.root).await?;
-        h.grant(&employee).await?;
         let employee_token = credentials(&h.pool, &employee, h.application).await?;
         let customer_token = credentials(&h.pool, &customer, h.application).await?;
         ensure!(
@@ -649,8 +613,6 @@ async fn employee_isolation_phase03_customer_actor_and_directory_targets() -> Re
             "/api/roles".to_owned(),
             "/api/auth/permissions".to_owned(),
             "/api/auth/menus".to_owned(),
-            h.target_path(&employee),
-            "/api/data-grants/options".to_owned(),
         ] {
             expect(
                 &call(
@@ -753,76 +715,6 @@ async fn employee_isolation_phase03_customer_actor_and_directory_targets() -> Re
         Ok(())
     }
     .await;
-    db.finish(result).await
-}
-
-#[tokio::test]
-#[ignore = "creates and drops identity_phase03_* databases using explicit IDENTITY_PHASE03_TEST_DATABASE_URL"]
-async fn employee_isolation_phase03_bidirectional_roles_and_data_grants() -> Result<()> {
-    let db = Database::create().await?;
-    let result=async {
-        let h=Harness::create(&db.pool).await?;
-        let employee=h.person("phase03-dual-role-target",h.child,"EMPLOYEE","ENABLED",false).await?;
-        let customer=member(&h.pool,employee.user,h.tenant,h.child,"CUSTOMER","ENABLED").await?;
-        let only_customer=h.person("phase03-only-customer-role-target",h.child,"CUSTOMER","ENABLED",false).await?;
-        let disabled=h.person("phase03-disabled-role-target",h.child,"EMPLOYEE","DISABLED",false).await?;
-        member(&h.pool,disabled.user,h.tenant,h.child,"CUSTOMER","ENABLED").await?;
-        let selected_role=role(&h.pool,h.tenant,h.root,"phase03-selected-role",&h.menus).await?;
-        for target in [&only_customer,&disabled] {
-            rejected(&h.api(Method::PUT,&format!("/api/users/{}/roles",target.user),json!({"items":[{"roleId":selected_role,"organizationId":h.root}]})).await?,"user-to-role rejects absent employee qualification")?;
-            rejected(&h.api(Method::PUT,&format!("/api/roles/{selected_role}/users"),json!({"userIds":[target.user]})).await?,"role-to-user rejects absent employee qualification")?;
-            ensure!(!has_role(&h.pool,target.user,selected_role).await?,"failed employee-role assignment wrote a binding");
-        }
-        expect(&h.api(Method::PUT,&format!("/api/users/{}/roles",employee.user),json!({"items":[{"roleId":selected_role,"organizationId":h.root}]})).await?,StatusCode::OK,"dual user-to-role resolves valid employee")?;
-        expect(&h.api(Method::PUT,&format!("/api/roles/{selected_role}/users"),json!({"userIds":[employee.user]})).await?,StatusCode::OK,"dual role-to-user resolves valid employee")?;
-        let employee_credentials=credentials(&h.pool,&employee,h.application).await?;
-        let customer_credentials=credentials(&h.pool,&customer,h.application).await?;
-        expect(&call(&h.app,&employee_credentials.session,Method::GET,"/api/auth/permissions",Value::Null).await?,StatusCode::OK,"assigned employee role is usable")?;
-        expect(&call(&h.app,&customer_credentials.session,Method::GET,"/api/auth/permissions",Value::Null).await?,StatusCode::UNAUTHORIZED,"same-account customer cannot use assigned employee role")?;
-        // An old-format stale binding is an owned negative fixture, not a
-        // production grant writer. Employee read paths must not expose it.
-        attach_role(&h.pool,only_customer.user,selected_role,h.root).await?;
-        attach_role(&h.pool,disabled.user,selected_role,h.root).await?;
-        let customer_roles=h.api(Method::GET,&format!("/api/users/{}/roles",only_customer.user),Value::Null).await?;
-        expect(&customer_roles,StatusCode::OK,"customer-only role projection")?;
-        ensure!(customer_roles.body==json!([]),"customer-only query exposed stale employee roles");
-        let role_users=h.api(Method::GET,&format!("/api/roles/{selected_role}/users"),Value::Null).await?;
-        expect(&role_users,StatusCode::OK,"role user projection")?;
-        ensure!(role_users.body.as_array().is_some_and(|rows|rows.iter().all(|row|row["userId"]!=json!(only_customer.user))),"platform-root role projection leaked customer-only qualification");
-        ensure!(role_users.body.as_array().is_some_and(|rows|rows.iter().all(|row|row["userId"]!=json!(disabled.user))),"platform-root role projection treated disabled configuration as employee qualification");
-        let role_list=h.api(Method::GET,"/api/roles",Value::Null).await?;
-        expect(&role_list,StatusCode::OK,"role employee counts")?;
-        let counted=role_list.body["records"].as_array().and_then(|rows|rows.iter().find(|row|row["id"]==json!(selected_role))).ok_or_else(||anyhow!("role count fixture not returned"))?;
-        ensure!(counted["userCount"]==1,"role userCount included customer-only or disabled employee bindings");
-        let disabled_roles=h.api(Method::GET,&format!("/api/users/{}/roles",disabled.user),Value::Null).await?;
-        expect(&disabled_roles,StatusCode::OK,"disabled employee role projection")?;
-        ensure!(disabled_roles.body==json!([])&&has_role(&h.pool,disabled.user,selected_role).await?,"disabled role projection either exposed or deleted preserved configuration");
-        let snapshot=h.api(Method::GET,&h.target_path(&employee),Value::Null).await?;
-        expect(&snapshot,StatusCode::OK,"dual employee exact data-grant target")?;
-        for (target,eligible) in [(&employee,true),(&only_customer,false),(&disabled,false)] {
-            let options=h.api(Method::GET,&format!("/api/data-grants/options?applicationId={}&userId={}",h.application,target.user),Value::Null).await?;
-            expect(&options,StatusCode::OK,"data grant target options")?;
-            ensure!(options.body["total"]==if eligible{1}else{0},"data-grant target options counted customer, disabled or duplicate dual members");
-            if eligible {
-                ensure!(options.body["records"][0]["target"]["membershipId"]==json!(employee.id),"data grant options selected the same-account customer row");
-            }
-        }
-        for target in [&customer,&only_customer,&disabled] {
-            let denied=h.api(Method::GET,&h.target_path(target),Value::Null).await?;
-            ensure!(matches!(denied.status,StatusCode::FORBIDDEN|StatusCode::NOT_FOUND),"data-grant read did not reject the ineligible target");
-            let change=json!({"target":h.target(target),"expectedVersion":snapshot.body["version"],"upsert":[{"resource":"ticket","action":"create","scope":"ORG"}],"remove":[]});
-            for (method,path) in [(Method::POST,"/api/data-grants/preview"),(Method::PATCH,"/api/data-grants")] {
-                let denied=h.api(method,path,change.clone()).await?;
-                ensure!(matches!(denied.status,StatusCode::FORBIDDEN|StatusCode::NOT_FOUND),"data-grant mutation did not reject the ineligible target before version processing: {}",denied.status);
-            }
-            let count:i64=sqlx::query_scalar("SELECT count(*) FROM membership_data_grants WHERE membership_id=$1").bind(target.id).fetch_one(&h.pool).await?;
-            ensure!(count==0,"rejected customer/disabled data grant mutated storage");
-        }
-        let change=json!({"target":h.target(&employee),"expectedVersion":snapshot.body["version"],"upsert":[{"resource":"ticket","action":"create","scope":"ORG"}],"remove":[]});
-        expect(&h.api(Method::POST,"/api/data-grants/preview",change.clone()).await?,StatusCode::OK,"valid employee data-grant preview")?;
-        expect(&h.api(Method::PATCH,"/api/data-grants",change).await?,StatusCode::OK,"valid employee data-grant write")?;
-        Ok(())
-    }.await;
     db.finish(result).await
 }
 
@@ -1160,8 +1052,6 @@ async fn employee_isolation_phase03_publisher_rechecked_after_late_foreign_key_w
             let actor_credentials=credentials(&h.pool,&actor,h.application).await?;
             let customer_credentials=credentials(&h.pool,&customer,h.application).await?;
             let recipient=h.person(&format!("phase03-publisher-recipient-{scenario}"),h.child,"EMPLOYEE","ENABLED",false).await?;
-            sqlx::query("INSERT INTO membership_data_grants(id,membership_id,application_id,resource_code,action_code,scope_type) VALUES($1,$2,$3,'notification','publish','ORG')")
-                .bind(new_uuid()).bind(actor.id).bind(h.application).execute(&h.pool).await?;
             let before=publication_counts(&h.pool).await?;
             let mut blocker=h.pool.begin().await?;
             let blocker_pid:i32=sqlx::query_scalar("SELECT pg_backend_pid()").fetch_one(&mut *blocker).await?;

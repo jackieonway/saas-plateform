@@ -71,7 +71,7 @@ impl Database {
         let database = Self { pool, admin, name };
         let migrator = sqlx::migrate::Migrator {
             migrations: std::borrow::Cow::Owned(
-                sqlx::migrate!("./migrations")
+                crate::database::MIGRATIONS
                     .iter()
                     .filter(|migration| migration.version <= version)
                     .cloned()
@@ -465,68 +465,6 @@ impl Harness {
             (actor_root_member, root, fixture_positions[0].0),
             (actor_child_member, child, fixture_positions[1].0),
         ] {
-            let policy = new_uuid();
-            let rules = json!([
-                {
-                    "resource":"employee-member","action":"read",
-                    "allow":{"anyOf":[{"allOf":[{"type":"ORGANIZATION_RELATION","relation":"CURRENT_ORG_SUBTREE"}]}]}
-                },
-                {
-                    "resource":"employee-member","action":"detail",
-                    "allow":{"anyOf":[{"allOf":[{"type":"ORGANIZATION_RELATION","relation":"CURRENT_ORG_SUBTREE"}]}]}
-                },
-                {
-                    "resource":"customer-member","action":"read",
-                    "allow":{"anyOf":[{"allOf":[{"type":"ORGANIZATION_RELATION","relation":"CURRENT_ORG_SUBTREE"}]}]}
-                },
-                {
-                    "resource":"customer-member","action":"detail",
-                    "allow":{"anyOf":[{"allOf":[{"type":"ORGANIZATION_RELATION","relation":"CURRENT_ORG_SUBTREE"}]}]}
-                }
-            ]);
-            sqlx::query(
-                "INSERT INTO data_policies(\
-                    id,organization_id,application_id,name,code,status,draft_version,published_version,revision,draft\
-                 ) VALUES($1,$2,$3,'Identity fixture policy','identity-fixture-policy','ENABLED',1,NULL,1,$4)",
-            )
-            .bind(policy)
-            .bind(organization)
-            .bind(application)
-            .bind(&rules)
-            .execute(pool)
-            .await?;
-            sqlx::query(
-                "INSERT INTO data_policy_revisions(policy_id,version,name,code) \
-                 VALUES($1,1,'Identity fixture policy','identity-fixture-policy')",
-            )
-            .bind(policy)
-            .execute(pool)
-            .await?;
-            for rule in rules.as_array().cloned().unwrap_or_default() {
-                sqlx::query(
-                    "INSERT INTO data_policy_rules(policy_id,version,resource,action,allow) \
-                     VALUES($1,1,$2,$3,$4)",
-                )
-                .bind(policy)
-                .bind(rule["resource"].as_str().unwrap_or_default())
-                .bind(rule["action"].as_str().unwrap_or_default())
-                .bind(&rule["allow"])
-                .execute(pool)
-                .await?;
-            }
-            sqlx::query("UPDATE data_policies SET published_version=1 WHERE id=$1")
-                .bind(policy)
-                .execute(pool)
-                .await?;
-            sqlx::query(
-                "INSERT INTO position_data_policies(position_id,policy_id,organization_id) \
-                 VALUES($1,$2,$3)",
-            )
-            .bind(position)
-            .bind(policy)
-            .bind(organization)
-            .execute(pool)
-            .await?;
             sqlx::query(
                 "INSERT INTO membership_position_assignments(\
                     id,membership_id,organization_id,position_id,department_id,status,valid_from\

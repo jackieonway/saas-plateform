@@ -43,6 +43,7 @@ tar = "0.4"
 rustix = { version = "1.1.5", features = ["fs"] }
 
 [dev-dependencies]
+syn = { version = "2", features = ["full", "visit"] }
 uuid = { version = "1", features = ["v4"] }
 tower = { version = "0.5", features = ["util"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }

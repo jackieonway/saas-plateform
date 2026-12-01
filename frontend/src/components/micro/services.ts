@@ -46,9 +46,7 @@ export function createMicroServices(
         /[\\/:*?"<>|]/.test(filename) || [...filename].some(char => char.charCodeAt(0) < 32 || char.charCodeAt(0) === 127) || filename.startsWith(".") ||
         typeof content !== "string" || !content || content.length > MAX_CSV_BYTES ||
         new TextEncoder().encode(content).byteLength > MAX_CSV_BYTES ||
-        !props.permissions.includes(`${resource}:export`) || !props.dataGrants.some((grant) =>
-          grant.resource === resource && grant.action === "export" && grant.subjectUserId === props.user.id &&
-          grant.tenantId === props.tenant.id && ["SELF", "ORG", "ORG_SUBTREE", "TENANT"].includes(grant.scope)) ||
+        !props.permissions.includes(`${resource}:export`) ||
         timestamp - lastDownloadAt < 1000) throw denied()
 
     try {

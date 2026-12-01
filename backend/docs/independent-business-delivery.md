@@ -1,6 +1,6 @@
 # 独立业务应用接入与交付
 
-工单和门店拥有各自的前端、Rust API、迁移、平台契约、锁文件和 CI。平台提供身份、菜单、功能权限、数据授权与 qiankun 宿主，业务仓库自行构建和部署。
+工单和门店拥有各自的前端、Rust API、迁移、平台契约、锁文件和 CI。平台提供身份、菜单、功能权限与 qiankun 宿主，业务仓库自行构建和部署。
 
 仅需接入前端时，从[微应用接入](micro-application-onboarding.md)开始。本文覆盖同时部署业务 API 的交付过程。
 
@@ -10,8 +10,7 @@
 2. 为业务准备专属 PostgreSQL 数据库、运行账号和迁移执行条件。平台 Compose 不创建业务数据库。
 3. 为目标业务应用登记独立 APP_RESOURCE 私有服务身份，绑定准确受众与资源动作，将其 ID 和 secret 保存到业务 API 私有环境。外部 OAuth 客户端另外通过身份统一注册簿登记。
 4. 登记业务应用与菜单，并核对私有服务登记的应用绑定，核对业务 `backend/manifests` 的菜单、资源动作和平台协议。
-5. 在平台 `DATA_GRANT_POLICY` 中审阅应用 capability、成员查找和管理范围；空策略拒绝业务数据访问。
-6. 为用户当前直接成员配置功能权限和数据授权，实测读写、组织切换和撤权。
+5. 为用户当前组织角色配置功能权限，实测读写、组织切换和撤权。
 
 管理工具的 `bootstrap` 只补缺项，不能迁移或覆盖已有应用。所有 ID 使用平台真实 UUID。接口约束见[应用授权契约](application-authorization-contract.md)与[管理 CLI](../tools/platform-admin/README.md)。
 
@@ -33,7 +32,7 @@
 | ZIP 安装或多节点分发 | 由平台接收静态构建包 | 显式配置可写存储、静态网关及必要的节点门禁 |
 | 受管静态镜像 | 固定镜像仓库和目标由 worker 部署 | 平台目标配置、Docker worker、真实网关 route include 和保留策略 |
 
-环境 URL 优先于同环境发布指针，更新会改变代理 revision。它不是一次不可变版本发布；恢复到版本指针前需删除该环境 URL 配置并验收实际入口。[环境 URL](environment-url-entries.md)、[ZIP 分发](zip-distribution-runbook.md)和[部署代理](../tools/deployment-agent/README.md)分别说明配置。
+环境 URL 优先于同环境发布指针，更新会改变代理 revision。它不是一次不可变版本发布；恢复到版本指针前需删除该环境 URL 配置并验收实际入口。配置说明见[环境 URL](environment-url-entries.md)。
 
 ## 4. 部署 API、网关与授权
 

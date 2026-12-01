@@ -5,7 +5,6 @@ mod artifact;
 mod bootstrap;
 mod contract;
 mod error;
-mod grants;
 mod http;
 mod options;
 mod release;
@@ -38,13 +37,6 @@ pub fn run(
     ) {
         return artifact::execute(&options);
     }
-    if options.command == "grants-plan" || (options.command == "grants-apply" && !options.apply) {
-        return grants::plan(
-            options.manifest_path()?,
-            options.app_code,
-            options.app_id.as_deref(),
-        );
-    }
     // The guard runs before client construction, including every HTTP read.
     let artifact = if options.artifact_file.is_some() {
         Some(artifact::verify(&options)?.release)
@@ -61,7 +53,7 @@ pub fn run(
         )?;
     }
     if options.is_plan() {
-        let mut result = json!({"ok":true,"mode":"PLAN","command":options.command,"applicationCode":options.app().code(),"basePath":options.app().base_path(),"entryUrl":options.app().entry_url(),"runtimeMode":"TRUSTED","entryType":"HTML","environment":options.environment,"externalWrites":false,"permissions":options.app().permissions(),"grants":[],"credentialAuthority":"IDENTITY_AUTH_REGISTRY","activation":"SEPARATE_EXPLICIT_COMMAND"});
+        let mut result = json!({"ok":true,"mode":"PLAN","command":options.command,"applicationCode":options.app().code(),"basePath":options.app().base_path(),"entryUrl":options.app().entry_url(),"runtimeMode":"TRUSTED","entryType":"HTML","environment":options.environment,"externalWrites":false,"permissions":options.app().permissions(),"credentialAuthority":"IDENTITY_AUTH_REGISTRY","activation":"SEPARATE_EXPLICIT_COMMAND"});
         if matches!(options.command.as_str(), "plan" | "bootstrap") {
             result["applicationAccessPolicy"] = json!({"allowedMemberTypes":["EMPLOYEE"]});
         }
@@ -77,14 +69,6 @@ pub fn run(
         }
         return Ok(result);
     }
-    // Validate local grant input before loading credentials or making a request.
-    if options.command == "grants-apply" {
-        grants::plan(
-            options.manifest_path()?,
-            options.app_code,
-            options.app_id.as_deref(),
-        )?;
-    }
     if options.command == "access-policy-save" {
         access_policy::plan(&options)?;
     }
@@ -93,12 +77,6 @@ pub fn run(
         "inspect" => bootstrap::inspect(&api, &options),
         "bootstrap" => bootstrap::apply(&api, &options),
         "access-policy-read" | "access-policy-save" => access_policy::execute(&api, &options),
-        "grants-apply" => grants::apply(
-            options.manifest_path()?,
-            &api,
-            options.app_code,
-            options.app_id.as_deref(),
-        ),
         "retention-preview" => retention::execute(&api, &options),
         _ => release::execute(&api, &options, artifact.as_ref()),
     };

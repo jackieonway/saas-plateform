@@ -20,7 +20,7 @@ DECLARE
     v_hash text := current_setting('saas.bootstrap.password_hash');
     v_tenant uuid; v_root uuid; v_admin uuid; v_role uuid;
     v_system uuid; v_hermes uuid; v_menu uuid; v_parent uuid;
-    v_member uuid; v_position uuid; v_policy uuid;
+    v_member uuid; v_position uuid;
     item record;
 BEGIN
     IF NOT EXISTS(SELECT 1 FROM public._sqlx_migrations WHERE version=1 AND success) THEN
@@ -58,7 +58,6 @@ BEGIN
     v_hermes := pg_temp.platform_bootstrap_uuid_v7();
     v_member := pg_temp.platform_bootstrap_uuid_v7();
     v_position := pg_temp.platform_bootstrap_uuid_v7();
-    v_policy := pg_temp.platform_bootstrap_uuid_v7();
     INSERT INTO tenants(id,name,code,description,is_platform)
         VALUES(v_tenant,'平台管理租户','admin-tenant','平台控制层',true);
     INSERT INTO organizations(id,tenant_id,name,code,description)
@@ -98,7 +97,6 @@ BEGIN
         ('system','部门管理','/system/departments','FolderTree','system:department',4,'组织机构'),
         ('system','岗位管理','/system/positions','UserCog','system:position',5,'组织机构'),
         ('system','授权管理','/system/authorizations','ShieldCheck','system:authorization',5,'组织机构'),
-        ('system','数据权限','/system/data-policies','ShieldCheck','system:data-policy:read',6,'组织机构'),
         ('system','员工管理','/system/users','User','system:user',6,'用户与角色'),
         ('system','客户管理','/system/customers','UsersRound','system:customer',7,'用户与角色'),
         ('system','角色管理','/system/roles','Shield','system:role',8,'用户与角色'),
@@ -129,12 +127,6 @@ BEGIN
         ('/system/customers','维护客户成员','system:customer:write',1),
         ('/system/tenants','授权','system:tenant:auth',1),
         ('/system/sessions','吊销会话','system:session:revoke',1),
-        ('/system/authorizations','维护公共策略','system:data-policy:write',4),
-        ('/system/authorizations','发布公共策略','system:data-policy:publish',5),
-        ('/system/authorizations','关联岗位策略','system:position:data-policy',6),
-        ('/system/authorizations','读取个人收缩','system:member-customization:read',7),
-        ('/system/authorizations','维护个人收缩','system:member-customization:write',8),
-        ('/system/authorizations','读取有效授权','system:effective-authorization:read',9),
         ('/system/api-catalog','维护接口目录','system:interface:write',1),
         ('/system/api-catalog','核验执行接入','system:interface:verify',2),
         ('/system/oauth/clients','查看客户端','system:oauth:view',1),
@@ -165,10 +157,6 @@ BEGIN
         ('system:role:assign','system:role'),
         ('system:position:assign','system:user'),
         ('system:position:assign','system:position'),
-        ('system:data-policy:write','system:data-policy:read'),
-        ('system:data-policy:publish','system:data-policy:read'),
-        ('system:position:data-policy','system:data-policy:read'),
-        ('system:member-customization:write','system:member-customization:read'),
         ('system:interface:write','system:interface'),
         ('system:interface:verify','system:interface')
     ) AS dependency(operation_code,required_code)
@@ -177,33 +165,6 @@ BEGIN
         AND operation.code=dependency.operation_code
     JOIN application_permissions required ON required.application_id=operation.application_id
         AND required.code=dependency.required_code;
-
-    -- 平台超管默认岗位需要同时具备功能权限和数据来源，才能在全新环境中
-    -- 直接管理人员、账号、岗位策略和公共策略。策略覆盖平台组织子树。
-    INSERT INTO data_policies(
-        id,organization_id,application_id,name,code,status,
-        draft_version,published_version,revision,draft
-    ) VALUES(
-        v_policy,v_root,v_system,'平台默认成员读取策略','platform-default-member-read','ENABLED',
-        1,NULL,1,
-        (SELECT jsonb_agg(jsonb_build_object('resource', resource, 'action', action,
-            'allow',jsonb_build_object('anyOf',jsonb_build_array(
-                jsonb_build_object('allOf',jsonb_build_array(
-                    jsonb_build_object('type','ORGANIZATION_RELATION','relation','CURRENT_ORG_SUBTREE')
-                ))
-            ))))
-         FROM (VALUES ('employee-member'),('customer-member')) resources(resource)
-         CROSS JOIN (VALUES ('read'),('detail')) operations(action))
-    );
-    INSERT INTO data_policy_revisions(policy_id,version,name,code)
-    VALUES(v_policy,1,'平台默认成员读取策略','platform-default-member-read');
-    INSERT INTO data_policy_rules(policy_id,version,resource,action,allow)
-    SELECT v_policy,1,resource,action,allow
-    FROM jsonb_to_recordset((SELECT draft FROM data_policies WHERE id=v_policy))
-         AS rule(resource text,action text,allow jsonb);
-    UPDATE data_policies SET published_version=1 WHERE id=v_policy;
-    INSERT INTO position_data_policies(position_id,policy_id,organization_id)
-    VALUES(v_position,v_policy,v_root);
 
     -- 超管拥有当前初始化清单中的全部菜单与按钮权限。
     INSERT INTO role_menus(role_id,menu_id) SELECT v_role,id FROM menus WHERE application_id IN(v_system,v_hermes);

@@ -1,4 +1,6 @@
 @import "tailwindcss";
+/* 显式注册源码扫描源: 防止 .gitignore / 构建上下文变化导致 Tailwind 漏扫工具类 */
+@source "./";
 @import "tw-animate-css";
 @import "@fontsource-variable/inter";
 @import "@fontsource-variable/jetbrains-mono";

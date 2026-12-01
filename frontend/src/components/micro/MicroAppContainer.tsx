@@ -272,7 +272,7 @@ function MicroMountZone({ entryInfo: discovery }: { entryInfo: ApplicationEntryI
       organizationScopeIds: context.organizationScopeIds === null ? null
         : [...(context.organizationScopeIds ?? [context.organization.id])],
       roles: context.roles, permissions: context.permissions,
-      dataGrants: context.dataGrants, menus: context.menus,
+      menus: context.menus,
       theme: resolvedTheme,
       onNavigate: (path: string) => {
         if (signal.aborted || typeof path !== "string" || !path) return

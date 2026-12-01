@@ -14,7 +14,6 @@ struct Definition {
     schema_version: String,
     application: Application,
     menus: Vec<Menu>,
-    grants: Vec<Value>,
 }
 #[derive(Deserialize, serde::Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -75,7 +74,6 @@ fn validate_definition(value: &Definition, known: KnownApp) -> Result<(), SafeEr
         || app.auto_create_menu
         || app.status != "ENABLED"
         || app.allowed_member_types != ["EMPLOYEE"]
-        || !value.grants.is_empty()
         || value.menus.len() != known.menus().len()
     {
         return Err(SafeError::new("INVALID_BOOTSTRAP_MANIFEST"));
@@ -271,7 +269,7 @@ fn inspect_internal(api: &ManagementApi, options: &Options) -> Result<Inspection
 pub(crate) fn inspect(api: &ManagementApi, options: &Options) -> Result<Value, SafeError> {
     let state = inspect_internal(api, options)?;
     Ok(
-        json!({"ok":true,"mode":"READ_ONLY","applicationId":state.app.as_ref().map(|app|app["id"].clone()),"applicationStatus":state.app.as_ref().map(|app|app["status"].clone()),"menuIds":state.ids,"missingMenus":load(options.app())?.menus.iter().filter(|menu|!state.ids.contains_key(&menu.key)).map(|menu|menu.key.clone()).collect::<Vec<_>>(),"grants":[]}),
+        json!({"ok":true,"mode":"READ_ONLY","applicationId":state.app.as_ref().map(|app|app["id"].clone()),"applicationStatus":state.app.as_ref().map(|app|app["status"].clone()),"menuIds":state.ids,"missingMenus":load(options.app())?.menus.iter().filter(|menu|!state.ids.contains_key(&menu.key)).map(|menu|menu.key.clone()).collect::<Vec<_>>()}),
     )
 }
 pub(crate) fn apply(api: &ManagementApi, options: &Options) -> Result<Value, SafeError> {
@@ -337,7 +335,7 @@ pub(crate) fn apply(api: &ManagementApi, options: &Options) -> Result<Value, Saf
             state.ids.insert(menu.key.clone(), id);
         }
         Ok(
-            json!({"ok":true,"mode":"APPLIED","command":"bootstrap","applicationId":app_id,"menuIds":state.ids,"created":created,"grants":[],"releaseActivated":false}),
+            json!({"ok":true,"mode":"APPLIED","command":"bootstrap","applicationId":app_id,"menuIds":state.ids,"created":created,"releaseActivated":false}),
         )
     })();
     result.map_err(|error|if created.is_empty(){error}else{error.uncertain().with_completed(json!({"created":created,"applicationId":state.app.as_ref().map(|app|app["id"].clone()),"menuIds":state.ids}))})

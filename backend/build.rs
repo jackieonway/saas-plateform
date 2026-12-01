@@ -1,6 +1,6 @@
 fn main() {
-    // sqlx::migrate! embeds the directory at compile time. Track additions as
-    // well as edits so a warm library build cannot omit a new migration.
-    println!("cargo:rerun-if-changed=migrations");
+    // Production embeds only the canonical fresh-install baseline. Legacy
+    // working SQL files in this directory are deliberately not discovered.
+    println!("cargo:rerun-if-changed=migrations/0001_init.sql");
     println!("cargo:rerun-if-changed=ops/identity");
 }

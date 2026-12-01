@@ -1,7 +1,7 @@
 import { api } from "@/lib/api"
 import type { AuthorizationResp, AuthorizationPayload, OrgPayload, EntityCreationResult } from "./types"
 
-export interface OrganizationDeletionPreview {
+interface OrganizationDeletionPreview {
   id: string
   name: string
   canDelete: boolean
@@ -19,7 +19,6 @@ export const organizationsApi = {
   initializeAdministrator: (id: string) => api.post<EntityCreationResult>(`/api/organizations/${id}/initialize-administrator`, {}),
   remove: (id: string) => api.del(`/api/organizations/${id}`),
   deletionPreview: (id: string) => api.get<OrganizationDeletionPreview>(`/api/organizations/${id}/deletion-preview`),
-  setStatus: (id: string, status: string) => api.put(`/api/organizations/${id}/status`, { status }),
 
   authorizations: (id: string) => api.get<AuthorizationResp>(`/api/organizations/${id}/authorizations`),
   saveAuthorizations: (id: string, body: AuthorizationPayload) =>

@@ -66,13 +66,13 @@ Authorization: Bearer <platform-session-access-token>
 
 壳捕获完整用户/租户/组织/会话上下文，切换开始即中止旧连接，并检查迟到回调。实时通知按 ID 去重，未读数重新从数据库读取。免打扰及静音类型只影响提醒展示；相同标题在 10 秒内合并，10 秒窗口最多 3 个 toast。
 
-HTTP 接口包含 `GET /api/notifications`、`/{id}`、`/unread-count`、`/prefs`，以及标记已读和删除操作。列表支持 `filter=UNREAD`、type、q 和分页。旧无成员证明通知只通过 `/api/notifications/legacy` 由具有 `system:audit` 的平台根员工上下文查看。偏好按成员和身份版本独立保存，不从旧账号偏好复制。通知修改在行锁等待后重新验证会话及受影响应用的可见性，失败回滚。
+HTTP 接口包含 `GET /api/notifications`、`/{id}`、`/unread-count`、`/prefs`，以及标记已读和删除操作。列表支持 `filter=UNREAD`、type、q 和分页。缺少成员凭证的历史通知不进入任何上下文收件箱，也不提供平台侧读取入口。偏好按成员和身份版本独立保存，不从旧账号偏好复制。通知修改在行锁等待后重新验证会话及受影响应用的可见性，失败回滚。
 
 ## 微应用发布通知
 
 `POST /api/apps/{appCode}/notifications` 使用当前应用 Bearer 令牌，JSON 包含 `idempotencyKey`、`target`、`type`、`title` 及可选 `content`、`link`。target 的 `kind` 为 `USER`（userId、organizationId）、`ORGANIZATION`（organizationId）或 `TENANT`。
 
-发布要求当前有效员工、应用员工准入、`notification:publish` 操作权限和具体成员的 `notification/publish` 独立数据授权，范围受所选组织硬边界限制。广播与旧 SYSTEM 接口只展开有效员工，客户发布用途保持关闭。idempotency key 为 1–128 位 ASCII 字母数字或 `._:-`，命名空间绑定发布成员和身份版本；标题最多 200 字、正文 8192 字、链接 300 字，单次投递上限 1000。`link` 只能为空或位于当前应用 `/micro/{appCode}` 内，编码绕过和跨应用跳转会拒绝。
+发布要求当前有效员工、应用员工准入和 `notification:publish` 操作权限，范围固定为当前组织子树。广播与旧 SYSTEM 接口只展开有效员工，客户发布用途保持关闭。idempotency key 为 1–128 位 ASCII 字母数字或 `._:-`，命名空间绑定发布成员和身份版本；标题最多 200 字、正文 8192 字、链接 300 字，单次投递上限 1000。`link` 只能为空或位于当前应用 `/micro/{appCode}` 内，编码绕过和跨应用跳转会拒绝。
 
 成功响应包含 publication ID、recipient/delivery count、duplicate 和创建时间。幂等键相同但内容不同会冲突；通知持久化、投递记录与事务审计共同提交。平台会话发布接口 `POST /api/notifications` 另需明确 `applicationId`，不改变应用归属和独立授权规则。
 

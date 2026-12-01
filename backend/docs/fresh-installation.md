@@ -21,7 +21,7 @@
 4. 平台基础数据准备后，登记固定 HTTPS issuer、独立签名密钥、分别为平台员工和门户客户登记的独立 WEB_BFF / USER / PLATFORM_CONTEXT RP、精确 callback、CA 和不同用途的服务凭据，再完成运行角色权限交接。表结构存在不代表 RP 和业务授权已登记。
    - 平台菜单、按钮及超管授权的唯一初始化清单是 `backend/initialization/0001_platform.sql`。开发中新增菜单或权限时，在该文件的 `MENU`/`BUTTON` 清单中登记；初始化事务会自动生成应用权限目录、权限依赖，并将全部菜单授权给平台内置 `super_admin`。
    - 已初始化环境使用 `platform-sync-menus` 同步当前菜单目录，并为平台根内置超管补齐对应授权；该命令不删除既有业务数据。
-   - `platform-admin` 默认岗位、`super_admin` 默认角色、admin 的员工任职及默认成员读取数据策略由同一次初始化事务建立，避免出现“有超管账号但无岗位、角色或数据来源”的半初始化状态。
+   - `platform-admin` 默认岗位、`super_admin` 默认角色及 admin 的员工任职由同一次初始化事务建立，避免出现“有超管账号但无岗位或角色”的半初始化状态。
 5. 在共享平台库完成[运行角色交接](../ops/identity-deployment/README.md)，再用只读 readiness 验证启动身份和平台 runtime。独立部署的 runtime 不代替迁移作业执行 DDL。
 6. 使用新数据库分别启动业务 API、客户门户与通知服务，最后启动宿主和所需微应用。
 
@@ -33,7 +33,7 @@
 
 当前基线包含按组织归属的 `positions` 岗位目录，岗位名称和编码在组织内唯一。员工岗位由目录选择，初始化超管和组织联系人管理员的默认岗位同时登记目录；普通客户不具有员工部门或岗位。旧结构库缺少该表时须按本流程建立当前新库，不能通过改写 `_sqlx_migrations` 接管。
 
-当前 `0001` 包含[成员关系存储](member-relation-storage.md)、公共数据策略、岗位引用、成员功能排除/数据收缩与规范功能目录。运行授权已统一使用当前成员角色、有效岗位任职与发布策略；无公共来源不授予数据，初始化超管的功能菜单也不自动创建全部业务数据策略。旧账号关联及直接数据grant接口已移除，不因关闭管理开关恢复。ENABLED租户及唯一实际根须同事务创建，根不可单独删除或改挂。管理入口默认关闭，显式开启要求 `MEMBERSHIP_LIFECYCLE_ENABLED=true` 与 `MEMBERSHIP_RELATIONS_ENABLED=true`，并配置精确 `DATA_GRANT_POLICY.managementScopes`；未配置范围保持拒绝。
+当前 `0001` 包含[成员关系存储](member-relation-storage.md)与规范功能目录。运行授权统一使用当前成员角色与有效岗位任职。旧账号关联及直接数据授权接口已移除。ENABLED租户及唯一实际根须同事务创建，根不可单独删除或改挂。管理入口默认关闭，显式开启要求 `MEMBERSHIP_LIFECYCLE_ENABLED=true` 与 `MEMBERSHIP_RELATIONS_ENABLED=true`。
 
 平台会话必须具有真实 BFF/OIDC 绑定；schema 不预建旧控制台 OAuth 客户端，也不导入旧账号、会话、令牌、审计、工单或门店记录。平台租户、根组织、超管及基础菜单授权由显式初始化步骤创建，RP 和业务授权按实际部署另行登记。
 
@@ -66,7 +66,7 @@ unset BOOTSTRAP_ADMIN_PASSWORD
 
 ## 权限初始化和发布边界
 
-完成结构及基础数据初始化后，先按[数据权限操作指南](data-grant-user-guide.md)配置公共策略、发布、岗位引用、成员关联与个人收缩，再验证普通成员的真实请求；没有岗位策略时成员即使有功能菜单也可能读到空集合。敏感管理权限仅给平台根内置超管，普通角色不自动升级。
+完成结构及基础数据初始化后，验证普通成员的真实请求；成员列表只受功能权限和组织边界约束。敏感管理权限仅给平台根内置超管，普通角色不自动升级。
 
 先通过[受限运行角色交接](../ops/identity-deployment/README.md)和verify/readiness，再以平台runtime连接运行API；runtime不得执行DDL、读取users.password_hash或身份私有表。真实SSO issuer、RP、TLS、服务凭据必须由具体部署登记，测试fixture不替代它们。
 

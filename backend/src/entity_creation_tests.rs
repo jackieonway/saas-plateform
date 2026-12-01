@@ -100,7 +100,7 @@ impl Database {
             }
         };
         let database = Self { pool, admin, name };
-        let migrator = sqlx::migrate!("./migrations");
+        let migrator = &*crate::database::MIGRATIONS;
         if !matches!(
             tokio::time::timeout(Duration::from_secs(30), migrator.run(&database.pool)).await,
             Ok(Ok(()))

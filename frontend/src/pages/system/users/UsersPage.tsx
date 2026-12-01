@@ -1,4 +1,3 @@
-import { MemberCustomizationsDialog } from "./MemberCustomizationsDialog"
 import { EmployeeRelationsDialog } from "./EmployeeRelationsDialog"
 import * as React from "react"
 import { useMutation, useQueries, useQuery, useQueryClient } from "@tanstack/react-query"
@@ -83,6 +82,7 @@ import { toast } from "sonner"
 import type { DeptNode, OrgNode, RoleRecord, TenantRecord, UserRecord } from "@/api/types"
 import { membershipsApi, type MembershipMemberType, type MembershipRecord } from "@/api/memberships"
 import { MembershipDirectory } from "./MembershipDirectory"
+import { CustomerResponsibilityDialog } from "./CustomerResponsibilityDialog"
 import { useAccountOperationRecovery } from "./useAccountOperationRecovery"
 
 const userSchema = z.object({
@@ -130,7 +130,8 @@ export function MemberManagementPage({ memberType }: { memberType: MembershipMem
   const platformContext = useAuthStore(state => state.profile?.platformContext === true)
   const queryClient = useQueryClient()
   const [tab, setTab] = React.useState("members")
-  const [employeeAction, setEmployeeAction] = React.useState<{ member: MembershipRecord; action: "relations" | "customizations"; organizations: PickerNode[] } | null>(null)
+  const [employeeAction, setEmployeeAction] = React.useState<{ member: MembershipRecord; action: "relations"; organizations: PickerNode[] } | null>(null)
+  const [responsibilityCustomer, setResponsibilityCustomer] = React.useState<MembershipRecord | null>(null)
   const capabilities = useQuery({ queryKey: ["membership-capabilities", relationScope], queryFn: ({ signal }) => membershipsApi.capabilities(signal), enabled: !!namespace, staleTime: 0, retry: 1 })
   const relationCapability = capabilities.data?.employeeRelations
   const relationAccess = { departments: relationCapability?.canReadDepartments === true,
@@ -148,14 +149,15 @@ export function MemberManagementPage({ memberType }: { memberType: MembershipMem
           <p className="text-muted-foreground">{canManageAccount && canResetPassword ? "编辑账号资料、启停账号、退役账号及重置密码，请进入账号安全管理。" : canManageAccount ? "编辑账号资料、启停账号及退役账号，请进入账号安全管理。" : "重置登录密码，请进入账号安全管理。"}</p>
           <Button variant="outline" size="sm" onClick={() => setTab("accounts")}><Shield className="size-4" />管理账号安全</Button>
         </div>}
-        <MembershipDirectory memberType={memberType} onManageEmployee={(member, action, organizations) => setEmployeeAction({ member, action, organizations })} />
+        <MembershipDirectory memberType={memberType} onManageEmployee={(member, action, organizations) => setEmployeeAction({ member, action, organizations })} onManageResponsibility={memberType === "CUSTOMER" ? setResponsibilityCustomer : undefined} />
       </TabsContent>
       {accountAccess && <TabsContent value="accounts" className="mt-5"><UserDirectory memberType={memberType} canManageAccount={canManageAccount} canResetPassword={canResetPassword} /></TabsContent>}
     </Tabs>
-    {employeeAction?.action === "customizations" && <MemberCustomizationsDialog target={{ membershipId: employeeAction.member.id, organizationId: employeeAction.member.organizationId }} onClose={() => setEmployeeAction(null)} onSaved={refresh} />}
     {employeeAction?.action === "relations" && relationCapability?.enabled && Object.values(relationAccess).some(Boolean) &&
       <EmployeeRelationsDialog key={JSON.stringify([relationScope, employeeAction.member.id, employeeAction.member.identityVersion, relationAccess])}
         member={employeeAction.member} access={relationAccess} scope={relationScope} onClose={() => setEmployeeAction(null)} onSaved={refresh} />}
+    {responsibilityCustomer && <CustomerResponsibilityDialog key={`${relationScope}:${responsibilityCustomer.id}:${responsibilityCustomer.identityVersion}`}
+      customer={responsibilityCustomer} onClose={() => setResponsibilityCustomer(null)} onSaved={refresh} />}
 
   </div>
 }

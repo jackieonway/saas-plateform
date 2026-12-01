@@ -24,8 +24,6 @@
 
 当前 `0001_init.sql` 为非空邮箱和电话建立全局唯一索引。邮箱比较忽略首尾空格及大小写，电话比较忽略空白、括号和短横线；停用／退役账号仍保留联系方式占用。唯一约束同时覆盖创建和资料修改，并发重复写入会被数据库拒绝。初始化超管可暂不填写电话，之后新增业务员工／客户及为旧账号创建成员时必须具有有效电话。结构变化使用当前空库基线，不改写旧库 SQLx checksum。
 
-数据权限菜单使用公共策略、岗位引用和成员持续收缩；原生system资源由当前catalog登记，外部应用还须显式配置capability。`DATA_GRANT_POLICY.managementScopes` 必须精确匹配本环境租户和组织，管理功能本身不授予管理范围；未配置保持拒绝，见[数据权限配置](data-grant-management.md)和[操作指南](data-grant-user-guide.md)。修改启动策略需按环境授权重启相关平台进程，不自动更换已有预览。
-
 修改后运行[工具链与验证](engineering-baseline.md)中的相应门禁。数据库测试要使用任务自有空库，记录实际通过范围，并清理本次运行资源；旧阶段报告不作为当前通过证据。
 
 GitHub Actions 的数据库集成任务使用 runner 自有 PostgreSQL 服务，宿主端口为 `55494`。任务从该实例读取 `pg_control_system().system_identifier`，向当前 BFF 回归测试显式提供 `IDENTITY_PHASE24_TEST_DATABASE_URL` 和 `IDENTITY_PHASE24_TEST_CLUSTER_ID`；身份模型与权限测试分别使用 `IDENTITY_PHASE02_TEST_DATABASE_URL` 和 `IDENTITY_PHASE12_TEST_DATABASE_URL`。这些值只指向本次 CI 实例，各测试建立并清理自己的数据库，不使用开发或生产库。

@@ -85,7 +85,7 @@ impl Database {
             }
         };
         let db = Self { pool, admin, name };
-        if let Err(error) = sqlx::migrate!("./migrations").run(&db.pool).await {
+        if let Err(error) = crate::database::MIGRATIONS.run(&db.pool).await {
             db.finish(Ok(())).await?;
             return Err(error.into());
         }

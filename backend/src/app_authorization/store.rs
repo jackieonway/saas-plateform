@@ -2,13 +2,13 @@
 //! A separate transaction is required for the final fresh check.
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::{
     app_token::AppTokenInfo,
     error::AppError,
     permission_evaluation::{self, EmployeeBinding, Principal},
+    state::AppState,
 };
 
 #[derive(Serialize, Deserialize)]
@@ -17,7 +17,6 @@ pub(super) struct ContextRows {
     pub identity: (String, String, String, String, String, String, String, bool),
     pub menu_rows: Vec<Value>,
     pub roles: Vec<(Uuid, String, String)>,
-    pub grants: Vec<(String, String, String)>,
     #[serde(deserialize_with = "crate::util::uuid7::deserialize_vec")]
     pub subtree: Vec<Uuid>,
     pub can_manage_platform: bool,
@@ -30,37 +29,34 @@ pub(super) struct ContextRows {
 
 /// All SQL and database row shapes remain in the executable's private adapter.
 pub(super) async fn load(
-    pool: &PgPool,
+    state: &AppState,
     binding: &AppTokenInfo,
     environment: &str,
-    capabilities: &Value,
 ) -> Result<ContextRows, AppError> {
     if binding.member_type != "EMPLOYEE" {
         return Err(AppError::forbidden("客户身份不能读取员工授权投影"));
     }
     let timer = crate::observability::stages().timer(operational_telemetry::Stage::BusinessSql);
-    let result = load_inner(pool, binding, environment, capabilities, true).await;
+    let result = load_inner(state, binding, environment, true).await;
     timer.finish(crate::observability::outcome(&result));
     result
 }
 
 pub(super) async fn load_resource(
-    pool: &PgPool,
+    state: &AppState,
     binding: &AppTokenInfo,
     environment: &str,
-    capabilities: &Value,
 ) -> Result<ContextRows, AppError> {
     if binding.member_type != "EMPLOYEE" {
         return Err(AppError::forbidden("资源员工上下文拒绝客户身份"));
     }
-    load_inner(pool, binding, environment, capabilities, false).await
+    load_inner(state, binding, environment, false).await
 }
 
 async fn load_inner(
-    pool: &PgPool,
+    state: &AppState,
     binding: &AppTokenInfo,
     environment: &str,
-    capabilities: &Value,
     platform_session: bool,
 ) -> Result<ContextRows, AppError> {
     let menu_guard = crate::grant_policy::menu_guard("$1", "m.id");
@@ -118,14 +114,17 @@ SELECT jsonb_build_object(
    'path',path,'icon',icon,'permission',permission,'linkUrl',link_url,'linkTarget',link_target,'sortOrder',sort_order,'visible',visible)
    ORDER BY sort_order,created_at) FROM menu_rows),'[]'::jsonb),
  'roles',COALESCE((SELECT jsonb_agg(jsonb_build_array(id,name,code) ORDER BY id) FROM role_rows),'[]'::jsonb),
- 'grants','[]'::jsonb,
  'subtree',COALESCE((SELECT jsonb_agg(id ORDER BY id) FROM subtree),'[]'::jsonb),
  'can_manage_platform',EXISTS(SELECT 1 FROM organizations o JOIN tenants t ON t.id=o.tenant_id WHERE o.id=$1 AND t.id=$3 AND t.is_platform AND o.parent_id IS NULL),
  'runtime',(SELECT jsonb_build_array(runtime_mode,entry_type,entry_url,version,id) FROM runtime))
  FROM identity_row
 "#
     );
-    let mut tx = pool.begin().await.map_err(|_| AppError::Unavailable)?;
+    let mut tx = state
+        .pool
+        .begin()
+        .await
+        .map_err(|_| AppError::Unavailable)?;
     sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
         .execute(&mut *tx)
         .await
@@ -160,22 +159,19 @@ SELECT jsonb_build_object(
                 credential_expires: binding.expires_at,
             }),
             binding.application_id,
-            capabilities,
         )
         .await?
     } else {
         // The caller already verified the canonical resource proof. Its global
         // session is not a platform session and must never enter that loader.
-        permission_evaluation::load_subject_in_tx(
+        permission_evaluation::load_target_in_tx(
             &mut tx,
-            saas_platform_backend::membership_relations::Target {
+            &saas_platform_backend::membership_relations::Target {
                 tenant_id: binding.tenant_id,
                 organization_id: binding.organization_id,
                 membership_id: binding.membership_id,
             },
             binding.application_id,
-            capabilities,
-            &None,
             binding.expires_at,
         )
         .await?
@@ -186,7 +182,6 @@ SELECT jsonb_build_object(
             code.is_empty() || rows.permissions.iter().any(|allowed| allowed == code)
         })
     });
-    rows.grants = evaluation.resource_grants(chrono::Utc::now())?;
     rows.authorization_version = evaluation.version().to_owned();
     rows.business_expires_at = Some(
         rows.business_expires_at

@@ -125,7 +125,7 @@ impl Database {
                 .await;
             return Err(anyhow!("cannot record isolated test database ownership"));
         }
-        if sqlx::migrate!("./migrations")
+        if crate::database::MIGRATIONS
             .run(&database.pool)
             .await
             .is_err()

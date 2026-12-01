@@ -1,6 +1,5 @@
 //! Candidate-only complete-set management. Runtime authorization remains unchanged.
 mod authority;
-mod customizations;
 mod routes;
 mod store;
 use crate::{
@@ -73,8 +72,9 @@ async fn context(
     id: Uuid,
     kind: Kind,
     writing: bool,
+    visibility: store::TargetVisibility<'_>,
 ) -> Result<Context, AppError> {
-    let target = store::locate(tx, id).await?;
+    let target = store::locate(tx, id, visibility).await?;
     let proof = crate::authorization::require_employee_context_in_tx(tx, actor).await?;
     store::locks(
         tx,
@@ -84,8 +84,9 @@ async fn context(
         actor.session_id,
     )
     .await?;
-    let target = store::locate(tx, id).await?;
-    let (proof, auth) = authority::check(state, tx, actor, &target, kind, writing).await?;
+    let target = store::locate(tx, id, visibility).await?;
+    let (proof, auth) =
+        authority::check(state, tx, actor, &target, kind, writing, visibility).await?;
 
     let lock = relations::lock_member(tx, target.target, target.identity, target.revision)
         .await
@@ -116,6 +117,67 @@ fn capabilities() -> Value {
     json!({"completeSet":true,"previewRequired":true,"scheduledIntervals":true,
         "departmentLinkedEndings":true,"runtimeActivated":true})
 }
+/// 成员关联、个人限制及授权说明共享的员工目标读取门禁。
+///
+/// 返回的谓词直接内嵌进各入口的 SELECT，与成员列表/详情两个主查询一致；
+/// 不再单独做一次 EXISTS，避免同一请求内出现两次可见性判定。
+async fn employee_read_proof(
+    state: &AppState,
+    tx: &mut Transaction<'_, Postgres>,
+    actor: &CurrentUser,
+) -> Result<(String, crate::permission_evaluation::Evaluation), AppError> {
+    let _ = state;
+    let proof = crate::permission_evaluation::load_system_in_tx(tx, actor).await?;
+    let filter =
+        crate::permission_evaluation::member_visibility_sql(&proof, "m", "o", true, false)?;
+    Ok((filter, proof))
+}
+
+/// 需要“仅确认目标仍可见”的场景（写事务提交前复核）使用；
+/// 读入口请直接把谓词交给 SQL，不要再走这里。
+async fn employee_visible_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    id: Uuid,
+    visibility: store::TargetVisibility<'_>,
+) -> Result<(), AppError> {
+    let visible: bool = sqlx::query_scalar(&store::visible_sql(visibility.filter))
+        .bind(id)
+        .bind(visibility.scope)
+        .fetch_one(&mut **tx)
+        .await?;
+    if !visible {
+        return Err(AppError::not_found("有效员工成员不存在"));
+    }
+    Ok(())
+}
+
+/// 写事务中重算并绑定原授权版本，避免提交前撤权或目标离开范围后泄露响应。
+async fn confirm_employee_read_in_tx(
+    state: &AppState,
+    tx: &mut Transaction<'_, Postgres>,
+    actor: &CurrentUser,
+    id: Uuid,
+    proof: &crate::permission_evaluation::Evaluation,
+    visibility: store::TargetVisibility<'_>,
+) -> Result<(), AppError> {
+    let (filter, current) = employee_read_proof(state, tx, actor).await?;
+    if current.version() != proof.version() || Utc::now() >= proof.expires_at() {
+        return Err(AppError::conflict(
+            "员工数据读取授权已变化，请重新读取后重试",
+        ));
+    }
+    // 授权版本未变，但提交前仍须按同一组约束确认目标没有被移出管理范围。
+    employee_visible_in_tx(
+        tx,
+        id,
+        store::TargetVisibility {
+            filter: &filter,
+            scope: visibility.scope,
+        },
+    )
+    .await
+}
+
 pub(super) async fn read(
     state: &AppState,
     actor: &CurrentUser,
@@ -124,14 +186,24 @@ pub(super) async fn read(
 ) -> Result<Value, AppError> {
     authority::gate(state)?;
     let mut tx = store::begin(&state.pool).await?;
+    // 成员关联详情也是员工数据读取入口，不能仅以管理子树放行。
+    // 可见性谓词与管理组织范围都进 SQL，与成员列表/详情主查询同一口径。
+    let scope = state.scoped_org_ids(actor).await?;
+    let (filter, read_proof) = employee_read_proof(state, &mut tx, actor).await?;
+    let visibility = store::TargetVisibility {
+        filter: &filter,
+        scope: scope.as_ref(),
+    };
     let (target, _, snapshot, catalog, _, auth) =
-        context(state, &mut tx, actor, id, kind, false).await?;
+        context(state, &mut tx, actor, id, kind, false, visibility).await?;
     let result = sized(output(&target, &snapshot, &catalog, &auth, kind))?;
-    let (_, fresh) = authority::check(state, &mut tx, actor, &target, kind, false).await?;
+    let (_, fresh) =
+        authority::check(state, &mut tx, actor, &target, kind, false, visibility).await?;
     if fresh != auth {
         return Err(AppError::conflict("读取期间管理边界已变化"));
     }
     tx.commit().await?;
+    crate::permission_evaluation::revalidate(state, &read_proof).await?;
     Ok(result)
 }
 
@@ -239,8 +311,14 @@ pub(super) async fn change(
     let canonical = plan::canonical_request(kind, request.clone()).map_err(plan_error)?;
     let digest = hash::sha256_hex(&serde_json::to_string(&canonical).map_err(anyhow::Error::from)?);
     let mut tx = store::begin(&state.pool).await?;
+    let scope = state.scoped_org_ids(actor).await?;
+    let (filter, read_proof) = employee_read_proof(state, &mut tx, actor).await?;
+    let visibility = store::TargetVisibility {
+        filter: &filter,
+        scope: scope.as_ref(),
+    };
     let (target, mut lock, before, catalog, proof, auth) =
-        context(state, &mut tx, actor, id, kind, true).await?;
+        context(state, &mut tx, actor, id, kind, true, visibility).await?;
     if !preview {
         if let Some((member, session, target_id, old_kind, old_digest, result)) =
             store::operation(&mut tx, request.operation_id).await?
@@ -253,6 +331,7 @@ pub(super) async fn change(
             {
                 return Err(AppError::conflict("operationId已绑定其他意图或身份"));
             }
+            confirm_employee_read_in_tx(state, &mut tx, actor, id, &read_proof, visibility).await?;
             tx.commit().await?;
             return Ok(result);
         }
@@ -289,10 +368,12 @@ pub(super) async fn change(
         let result = sized(
             json!({"target":target.target,"kind":kind,"version":version,"before":before,"after":plan.after,"endPositionAssignmentIds":plan.affected_assignments,"request":normalized,"previewToken":token,"expiresAt":Utc::now()+chrono::Duration::minutes(3),"compatibility":{"runtimeActivated":true,"consumerProjection":"REVALIDATED_AT_READ"}}),
         )?;
-        let (_, fresh) = authority::check(state, &mut tx, actor, &target, kind, true).await?;
+        let (_, fresh) =
+            authority::check(state, &mut tx, actor, &target, kind, true, visibility).await?;
         if fresh != auth {
             return Err(AppError::conflict("预览期间管理权限已变化"));
         }
+        confirm_employee_read_in_tx(state, &mut tx, actor, id, &read_proof, visibility).await?;
         tx.commit().await?;
         return Ok(result);
     }
@@ -318,7 +399,8 @@ pub(super) async fn change(
         .map_err(storage_error)?;
     store::capacity(&mut tx, id).await?;
     let after = lock.snapshot(&mut tx).await.map_err(storage_error)?;
-    let (_, fresh) = authority::check(state, &mut tx, actor, &target, kind, true).await?;
+    let (_, fresh) =
+        authority::check(state, &mut tx, actor, &target, kind, true, visibility).await?;
     if fresh != auth {
         return Err(AppError::conflict("保存期间管理边界已变化"));
     }
@@ -342,10 +424,12 @@ pub(super) async fn change(
     result["auditId"] = json!(store::audit_id(&mut tx, actor.user_id, &detail).await?);
     let result = sized(result)?;
     store::save_operation(&mut tx, &binding, &result).await?;
-    let (_, fresh) = authority::check(state, &mut tx, actor, &target, kind, true).await?;
+    let (_, fresh) =
+        authority::check(state, &mut tx, actor, &target, kind, true, visibility).await?;
     if fresh != auth {
         return Err(AppError::conflict("提交前管理权限已变化"));
     }
+    confirm_employee_read_in_tx(state, &mut tx, actor, id, &read_proof, visibility).await?;
     tx.commit().await.map_err(database_error)?;
     Ok(result)
 }
@@ -358,8 +442,22 @@ pub(super) async fn options(
 ) -> Result<Value, AppError> {
     authority::gate(state)?;
     let mut tx = store::begin(&state.pool).await?;
-    let (member, _, before, catalog, proof, auth) =
-        context(state, &mut tx, actor, target.membership_id, kind, true).await?;
+    let scope = state.scoped_org_ids(actor).await?;
+    let (filter, read_proof) = employee_read_proof(state, &mut tx, actor).await?;
+    let visibility = store::TargetVisibility {
+        filter: &filter,
+        scope: scope.as_ref(),
+    };
+    let (member, _, before, catalog, proof, auth) = context(
+        state,
+        &mut tx,
+        actor,
+        target.membership_id,
+        kind,
+        true,
+        visibility,
+    )
+    .await?;
     if member.target != target {
         return Err(AppError::not_found("目标成员与租户组织不一致"));
     }
@@ -417,7 +515,8 @@ pub(super) async fn options(
         }
         records.push(record);
     }
-    let (_, fresh) = authority::check(state, &mut tx, actor, &member, kind, true).await?;
+    let (_, fresh) =
+        authority::check(state, &mut tx, actor, &member, kind, true, visibility).await?;
     if fresh != auth {
         return Err(AppError::conflict("目录读取期间权限已变化"));
     }
@@ -426,6 +525,7 @@ pub(super) async fn options(
         json!({"target":target,"version":store::version(&before,&catalog,&auth,Utc::now()),"records":records,"capabilities":capabilities(),"limits":{"maxActive":8,"maxRequestItems":128},"canManage":true,"readOnlyReason":null}),
     )?;
     tx.commit().await?;
+    crate::permission_evaluation::revalidate(state, &read_proof).await?;
     Ok(result)
 }
 pub(super) async fn result(
@@ -438,15 +538,24 @@ pub(super) async fn result(
     let (member, session, target, kind, _, result) = store::operation(&mut tx, id)
         .await?
         .ok_or_else(|| AppError::not_found("原操作结果不存在"))?;
-    if kind == customizations::KIND {
-        return customizations::recover(state, actor, tx, member, session, target, result).await;
+    let owner = crate::authorization::require_employee_context_in_tx(&mut tx, actor).await?;
+    if member != owner.membership_id || session != actor.session_id {
+        return Err(AppError::not_found("原操作结果不属于当前身份"));
     }
+    let scope = state.scoped_org_ids(actor).await?;
+    let (filter, read_proof) = employee_read_proof(state, &mut tx, actor).await?;
+    let visibility = store::TargetVisibility {
+        filter: &filter,
+        scope: scope.as_ref(),
+    };
     let kind = serde_json::from_value::<Kind>(json!(kind)).map_err(|_| AppError::Unavailable)?;
-    let (_, _, _, _, proof, _) = context(state, &mut tx, actor, target, kind, true).await?;
+    let (_, _, _, _, proof, _) =
+        context(state, &mut tx, actor, target, kind, true, visibility).await?;
     if member != proof.membership_id || session != actor.session_id {
         return Err(AppError::not_found("原操作结果不属于当前身份"));
     }
     tx.commit().await?;
+    crate::permission_evaluation::revalidate(state, &read_proof).await?;
     Ok(result)
 }
 

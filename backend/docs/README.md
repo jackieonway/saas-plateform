@@ -2,6 +2,8 @@
 
 以下文档描述当前源码和全新数据库基线。旧升级链、迁移台账、阶段验收与历史环境记录不作为当前运行说明。
 
+> 本索引是平台仓库内部的技术文档目录。跨项目的分类目录、需求与设计合并稿、变更记录与缺口清单见工作区[文档中心](../../../docs/README.md)的[平台分册](../../../docs/01-平台/README.md)。
+
 ## 初始化与部署
 
 - [全新安装与数据库边界](fresh-installation.md)
@@ -16,15 +18,12 @@
 - [组织层级与授权委派](organization-and-delegation.md)
 - [成员关系存储与隔离验证](member-relation-storage.md)
 - [成员关联管理 API](member-relation-management.md)
-- [公共数据策略与岗位管理 API](data-policy-management.md)
-- [成员统一个人收缩与有效权限接口](member-customization-management.md)
 - [平台权限隔离集成验证](permission-integration-validation.md)
 - [平台权限候选核验与回退](permission-release.md)
 
 - [SSO 登录保护](login-protection.md)、[统一 OAuth/OIDC 与客户端管理](oauth-issuance.md)
 - [应用授权合同](application-authorization-contract.md)
 - [组织目录](application-organization-directory.md)
-- [数据授权管理](data-grant-management.md)、[使用指南](data-grant-user-guide.md)
 - [管理审计](management-audit.md)、[通知协议](realtime-protocol.md)
 
 ## 应用交付与运维
@@ -32,8 +31,8 @@
 - [微应用接入](micro-application-onboarding.md)
 - [环境 URL](environment-url-entries.md)、[资源代理](micro-url-proxy.md)
 - [独立业务交付](independent-business-delivery.md)
-- [ZIP 分发](zip-distribution-runbook.md)、[版本保留](upgrade-and-retention.md)
-- [管理 CLI](../tools/platform-admin/README.md)、[部署代理](../tools/deployment-agent/README.md)、[制品代理](../tools/artifact-agent/README.md)
+- [版本保留](upgrade-and-retention.md)
+- [管理 CLI](../tools/platform-admin/README.md)
 - [运维工具](../ops/README.md)
 - [统一身份隔离恢复](../ops/identity-recovery/README.md)
 - [HTTPS 验证驱动与证据范围](../tests/unified-auth-https/README.md)

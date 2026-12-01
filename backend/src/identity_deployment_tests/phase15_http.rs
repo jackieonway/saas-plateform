@@ -233,7 +233,6 @@ async fn resource_http_matrix(notifications: bool) -> Result<()> {
         sqlx::query("INSERT INTO menus(id,application_id,title,permission) VALUES($1,$2,'Owned read operation','store:read')").bind(menu).bind(app).execute(&db.pool).await?;
         sqlx::query("INSERT INTO tenant_menus(tenant_id,menu_id) VALUES($1,$2)").bind(f.tenant).bind(menu).execute(&db.pool).await?;
         sqlx::query("INSERT INTO organization_menus(organization_id,menu_id) VALUES($1,$2)").bind(f.org).bind(menu).execute(&db.pool).await?;
-        sqlx::query("INSERT INTO membership_data_grants(id,membership_id,application_id,resource_code,action_code,scope_type) VALUES($1,$2,$3,'store','read','ORG')").bind(uuid7::new_uuid()).bind(f.member).bind(app).execute(&db.pool).await?;
         sqlx::query("INSERT INTO platform_resource_services(id,service_id,secret_hash,credential_version,purpose,application_id,audience,allowed_member_types,allowed_operations,status) VALUES($1,'owned-stores-resource',$2,1,'APP_RESOURCE',$3,'stores',ARRAY['EMPLOYEE'],ARRAY['store:read'],'ENABLED')").bind(service).bind(hash::sha256_hex(&"c".repeat(64))).bind(app).execute(&db.pool).await?;
         sqlx::query("INSERT INTO platform_resource_bindings(application_id,resource_code,action_code,canonical_resource,audience,oauth_scope,enabled) VALUES($1,'store','read','stores','stores','stores:read',true)").bind(app).execute(&db.pool).await?;
         let selection=Selection::confirm(Binding {transaction_id:Id::new(context_ref)?,source:Source{issuer:ISSUER.into(),user_id:Id::new(f.user)?,account_version:Version::new(3)?,global_session_id:Id::new(source.sid)?,interaction_id:Id::new(interaction)?,auth_time:DateTime::from_timestamp(source.auth_time,0).ok_or_else(||anyhow!("invalid fixture time"))?},registration:Registration{client_id:Id::new(source.client)?,client_policy_version:Version::new(1)?,member_type:MemberType::Employee,redirect_uri:"https://phase13.example.invalid/auth/callback".into(),application:Some(ApplicationBinding{id:Id::new(caller_app)?,policy_version:Version::new(1)?})},intent:Intent::Login{}},Member{user_id:Id::new(f.user)?,tenant_id:Id::new(f.tenant)?,organization_id:Id::new(f.org)?,membership_id:Id::new(f.member)?,member_type:MemberType::Employee,identity_version:Version::new(5)?},ISSUER,now,now+chrono::Duration::seconds(120),now+chrono::Duration::seconds(120))?;
@@ -245,7 +244,6 @@ async fn resource_http_matrix(notifications: bool) -> Result<()> {
             sqlx::query("INSERT INTO menus(id,application_id,title,permission) VALUES($1,$2,'Owned publication','notification:publish')").bind(publish_menu).bind(app).execute(&db.pool).await?;
             sqlx::query("INSERT INTO tenant_menus(tenant_id,menu_id) VALUES($1,$2)").bind(f.tenant).bind(publish_menu).execute(&db.pool).await?;
             sqlx::query("INSERT INTO organization_menus(organization_id,menu_id) VALUES($1,$2)").bind(f.org).bind(publish_menu).execute(&db.pool).await?;
-            sqlx::query("INSERT INTO membership_data_grants(id,membership_id,application_id,resource_code,action_code,scope_type) VALUES($1,$2,$3,'notification','publish','ORG')").bind(uuid7::new_uuid()).bind(f.member).bind(app).execute(&db.pool).await?;
             sqlx::query("UPDATE platform_resource_services SET allowed_operations=ARRAY['store:read','notification:publish'] WHERE id=$1").bind(service).execute(&db.pool).await?;
             sqlx::query("INSERT INTO platform_resource_bindings(application_id,resource_code,action_code,canonical_resource,audience,oauth_scope,enabled) VALUES($1,'notification','publish','stores','stores','stores:notification:publish',true)").bind(app).execute(&db.pool).await?;
         }
@@ -255,7 +253,6 @@ async fn resource_http_matrix(notifications: bool) -> Result<()> {
         config.oidc_issuer=Some(ISSUER.into());config.identity_service_url=Some(origin);
         config.identity_http_client=Some(reqwest::Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none()).timeout(Duration::from_secs(2)).build()?);
         config.resource_proof_service_client_id=Some(crate::util::uuid7::fixture_uuid(99).to_string());config.resource_proof_service_client_secret=Some("b".repeat(64));
-        config.data_grant_policy=crate::data_grants::policy::Policy::from_json(&json!({"applications":[{"applicationId":app,"capabilities":[{"resource":"store","action":"read","scopes":["ORG"]},{"resource":"notification","action":"publish","scopes":["ORG"]}],"memberLookups":[{"resource":"store","action":"read"}],"organizationLookups":[{"resource":"store","action":"read","organizationType":"STORE"}]}],"managementScopes":[]}).to_string())?;
         let state=crate::state::AppState::new(db.platform()?.clone(),Arc::new(config));
         let router=crate::routes::api_router_for_deployment(true).with_state(state.clone());
         let authorization=format!("Basic {}",STANDARD.encode(format!("owned-stores-resource:{}","c".repeat(64))));
@@ -320,8 +317,6 @@ async fn resource_http_matrix(notifications: bool) -> Result<()> {
         for field in [&body["expiresAt"],&body["context"]["expiresAt"]] {let end=DateTime::parse_from_rfc3339(field.as_str().ok_or_else(||anyhow!("missing resource deadline"))?)?;ensure!(end<=business_end,"USER response extended business deadline");}
         ensure!(body["introspection"]["exp"]==baseline["expiresAt"].as_str().and_then(|value|DateTime::parse_from_rfc3339(value).ok()).map(|end|json!(end.timestamp())).unwrap_or(Value::Null),"resource clamp rewrote original token expiry");
         sqlx::query("UPDATE tenants SET expires_at=NULL WHERE id=$1").bind(f.tenant).execute(&db.pool).await?;
-        sqlx::query("DELETE FROM membership_data_grants WHERE membership_id=$1 AND application_id=$2").bind(f.member).bind(app).execute(&db.pool).await?;
-        ensure!(call(&router,&authorization,&token,"store","read").await?.0==StatusCode::FORBIDDEN,"scope without independent data grant admitted");
         sqlx::query("UPDATE context_selection_registrations SET enabled=false WHERE client_id=$1").bind(source.client).execute(&db.pool).await?;
         ensure!(call(&router,&authorization,&token,"store","read").await?.0==StatusCode::UNAUTHORIZED,"disabled source RP registration retained old selection");
         sqlx::query("UPDATE context_selection_registrations SET enabled=true WHERE client_id=$1").bind(source.client).execute(&db.pool).await?;
@@ -358,7 +353,7 @@ async fn notification_matrix(
     baseline: &Value,
     ids: (Uuid, Uuid, Uuid, Uuid, &recipient_inbox::Inbox),
 ) -> Result<()> {
-    let (contact, org, member, app, inbox) = ids;
+    let (contact, org, _member, _app, inbox) = ids;
     let publish = "/internal/platform/apps/stores/notifications/publish";
     let result = "/internal/platform/apps/stores/notifications/result";
     let request = json!({"idempotencyKey":"phase18-original-operation","target":{"kind":"USER","userId":contact,"organizationId":org},"type":"INFO","title":"Owned original reminder","content":"Source bound publication fixture","link":"/micro/stores/owned"});
@@ -586,15 +581,6 @@ async fn notification_matrix(
         "MACHINE published personnel notifications"
     );
     *authority.reply.lock().unwrap() = baseline.clone();
-    sqlx::query("DELETE FROM membership_data_grants WHERE membership_id=$1 AND application_id=$2 AND resource_code='notification'").bind(member).bind(app).execute(pool).await?;
-    ensure!(
-        directory_call(router, result, authorization, &form(&request))
-            .await?
-            .0
-            == StatusCode::FORBIDDEN,
-        "result recovery bypassed independent data grant shrink"
-    );
-    sqlx::query("INSERT INTO membership_data_grants(id,membership_id,application_id,resource_code,action_code,scope_type) VALUES($1,$2,$3,'notification','publish','ORG')").bind(uuid7::new_uuid()).bind(member).bind(app).execute(pool).await?;
     let recipient:Uuid=sqlx::query_scalar("SELECT id FROM memberships WHERE user_id=$1 AND organization_id=$2 AND member_type='EMPLOYEE'").bind(contact).bind(org).fetch_one(pool).await?;
     sqlx::query(
         "UPDATE memberships SET status='DISABLED',identity_version=identity_version+1 WHERE id=$1",
@@ -667,6 +653,6 @@ async fn notification_matrix(
         count().await? == before + 2,
         "negative private publication scenarios wrote or replayed notifications"
     );
-    println!("phase18_private_notification_matrix: original operation/result/opaque USER/source namespace/scope/data-grant/service/form/customer-machine/recipient-shrink/public-inbox-delete-all-and-partial/immutable-recipient-recovery/outage PASS");
+    println!("phase18_private_notification_matrix: original operation/result/opaque USER/source namespace/scope/service/form/customer-machine/recipient-shrink/public-inbox-delete-all-and-partial/immutable-recipient-recovery/outage PASS");
     Ok(())
 }

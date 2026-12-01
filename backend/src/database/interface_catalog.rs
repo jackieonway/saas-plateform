@@ -1,10 +1,39 @@
 //! 平台原生接口声明与同步。只维护 NATIVE 来源，不触碰手工或第三方记录。
 use serde_json::json;
 use uuid::Uuid;
+mod metadata;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SyncResult {
     pub declared: usize,
+}
+
+#[derive(Clone, Debug)]
+struct NativeDeclaration {
+    operation_code: String,
+    variant_key: String,
+    name: String,
+    remarks: String,
+    method: String,
+    route: String,
+}
+
+fn native_declarations() -> Vec<NativeDeclaration> {
+    NATIVE_API_DECLARATIONS
+        .iter()
+        .map(|(operation_code, variant_key, _name, endpoint)| {
+            let (method, route) = endpoint.split_once(' ').expect("native endpoint");
+            let (name, remarks) = metadata::description(operation_code);
+            NativeDeclaration {
+                operation_code: (*operation_code).to_owned(),
+                variant_key: (*variant_key).to_owned(),
+                name: name.to_owned(),
+                remarks: remarks.to_owned(),
+                method: method.to_owned(),
+                route: route.to_owned(),
+            }
+        })
+        .collect::<Vec<_>>()
 }
 
 /// 平台自身路由的后台声明。启动同步只处理 NATIVE 来源，不覆盖手工资料和管理端选择。
@@ -44,54 +73,6 @@ pub const NATIVE_API_DECLARATIONS: &[(&str, &str, &str, &str)] = &[
         "default",
         "新增应用",
         "POST /api/applications",
-    ),
-    (
-        "native-application-managed-deployments",
-        "default",
-        "托管部署列表",
-        "GET /api/applications/{app}/managed-deployments",
-    ),
-    (
-        "native-post-api-applications-app-managed-deployments",
-        "default",
-        "POST /api/applications/{app}/managed-deployments",
-        "POST /api/applications/{app}/managed-deployments",
-    ),
-    (
-        "native-post-api-applications-app-managed-deployments-job-cleanup",
-        "default",
-        "POST /api/applications/{app}/managed-deployments/{job}/cleanup",
-        "POST /api/applications/{app}/managed-deployments/{job}/cleanup",
-    ),
-    (
-        "native-post-api-applications-app-managed-deployments-job-retry",
-        "default",
-        "POST /api/applications/{app}/managed-deployments/{job}/retry",
-        "POST /api/applications/{app}/managed-deployments/{job}/retry",
-    ),
-    (
-        "native-application-zip-distributions",
-        "default",
-        "压缩包分发列表",
-        "GET /api/applications/{app}/zip-distributions",
-    ),
-    (
-        "native-post-api-applications-app-zip-distributions",
-        "default",
-        "POST /api/applications/{app}/zip-distributions",
-        "POST /api/applications/{app}/zip-distributions",
-    ),
-    (
-        "native-post-api-applications-app-zip-distributions-job-retry",
-        "default",
-        "POST /api/applications/{app}/zip-distributions/{job}/retry",
-        "POST /api/applications/{app}/zip-distributions/{job}/retry",
-    ),
-    (
-        "native-post-api-applications-app-zip-distributions-job-verify",
-        "default",
-        "POST /api/applications/{app}/zip-distributions/{job}/verify",
-        "POST /api/applications/{app}/zip-distributions/{job}/verify",
     ),
     (
         "native-application-delete",
@@ -328,90 +309,6 @@ pub const NATIVE_API_DECLARATIONS: &[(&str, &str, &str, &str)] = &[
         "DELETE /api/auth/sessions/{id}",
     ),
     (
-        "native-data-policy-list",
-        "default",
-        "数据策略列表",
-        "GET /api/data-policies",
-    ),
-    (
-        "native-data-policy-create",
-        "default",
-        "新增数据策略",
-        "POST /api/data-policies",
-    ),
-    (
-        "native-data-policy-catalog",
-        "default",
-        "数据策略目录",
-        "GET /api/data-policies/catalog",
-    ),
-    (
-        "native-delete-api-data-policies-query-endpoints",
-        "default",
-        "DELETE /api/data-policies/query-endpoints",
-        "DELETE /api/data-policies/query-endpoints",
-    ),
-    (
-        "native-post-api-data-policies-query-endpoints",
-        "default",
-        "POST /api/data-policies/query-endpoints",
-        "POST /api/data-policies/query-endpoints",
-    ),
-    (
-        "native-put-api-data-policies-query-endpoints",
-        "default",
-        "PUT /api/data-policies/query-endpoints",
-        "PUT /api/data-policies/query-endpoints",
-    ),
-    (
-        "native-get-api-data-policies-query-endpoints-catalog",
-        "default",
-        "GET /api/data-policies/query-endpoints/catalog",
-        "GET /api/data-policies/query-endpoints/catalog",
-    ),
-    (
-        "native-put-api-data-policies-query-endpoints-platform",
-        "default",
-        "PUT /api/data-policies/query-endpoints/platform",
-        "PUT /api/data-policies/query-endpoints/platform",
-    ),
-    (
-        "native-data-policy-detail",
-        "default",
-        "数据策略详情",
-        "GET /api/data-policies/{id}",
-    ),
-    (
-        "native-data-policy-draft",
-        "default",
-        "保存数据策略草稿",
-        "PUT /api/data-policies/{id}/draft",
-    ),
-    (
-        "native-post-api-data-policies-id-preview",
-        "default",
-        "POST /api/data-policies/{id}/preview",
-        "POST /api/data-policies/{id}/preview",
-    ),
-    (
-        "native-data-policy-publish",
-        "default",
-        "发布数据策略",
-        "POST /api/data-policies/{id}/publish",
-    ),
-    (
-        "native-get-api-data-policies-id-references",
-        "default",
-        "GET /api/data-policies/{id}/references",
-        "GET /api/data-policies/{id}/references",
-    ),
-    (
-        "native-data-policy-status",
-        "default",
-        "维护数据策略状态",
-        "PUT /api/data-policies/{id}/status",
-    ),
-    (
         "native-department-create",
         "default",
         "新增部门",
@@ -440,30 +337,6 @@ pub const NATIVE_API_DECLARATIONS: &[(&str, &str, &str, &str)] = &[
         "default",
         "维护部门",
         "PUT /api/departments/{id}",
-    ),
-    (
-        "native-post-api-deployment-agent-target-claim",
-        "default",
-        "POST /api/deployment-agent/{target}/claim",
-        "POST /api/deployment-agent/{target}/claim",
-    ),
-    (
-        "native-post-api-deployment-agent-target-jobs-job-receipt",
-        "default",
-        "POST /api/deployment-agent/{target}/jobs/{job}/receipt",
-        "POST /api/deployment-agent/{target}/jobs/{job}/receipt",
-    ),
-    (
-        "native-get-api-deployment-targets",
-        "default",
-        "GET /api/deployment-targets",
-        "GET /api/deployment-targets",
-    ),
-    (
-        "native-get-api-distribution-targets",
-        "default",
-        "GET /api/distribution-targets",
-        "GET /api/distribution-targets",
     ),
     (
         "native-get-api-external-menus",
@@ -550,6 +423,18 @@ pub const NATIVE_API_DECLARATIONS: &[(&str, &str, &str, &str)] = &[
         "POST /api/identity/clients/{id}/credentials/revoke",
     ),
     (
+        "native-interface-catalog-update",
+        "default",
+        "编辑接口",
+        "PUT /api/interface-catalog/operations/{id}",
+    ),
+    (
+        "native-interface-catalog-remove",
+        "default",
+        "删除接口",
+        "DELETE /api/interface-catalog/operations/{id}",
+    ),
+    (
         "native-interface-catalog-list",
         "default",
         "接口目录列表",
@@ -560,24 +445,6 @@ pub const NATIVE_API_DECLARATIONS: &[(&str, &str, &str, &str)] = &[
         "default",
         "查看接口接入状态",
         "GET /api/interface-catalog/operations/{id}/integration",
-    ),
-    (
-        "native-interface-catalog-verify",
-        "default",
-        "核验接口执行接入",
-        "POST /api/interface-catalog/operations/{id}/integration-verifications",
-    ),
-    (
-        "native-interface-catalog-references",
-        "default",
-        "维护接口菜单引用",
-        "PUT /api/interface-catalog/operations/{id}/menu-references",
-    ),
-    (
-        "native-interface-catalog-settings",
-        "default",
-        "维护接口操作设置",
-        "PUT /api/interface-catalog/operations/{id}/settings",
     ),
     (
         "native-interface-catalog-register",
@@ -628,12 +495,6 @@ pub const NATIVE_API_DECLARATIONS: &[(&str, &str, &str, &str)] = &[
         "GET /api/maps/tiles/{z}/{x}/{file}",
     ),
     (
-        "native-get-api-memberships",
-        "default",
-        "GET /api/memberships",
-        "GET /api/memberships",
-    ),
-    (
         "native-post-api-memberships",
         "default",
         "POST /api/memberships",
@@ -652,30 +513,6 @@ pub const NATIVE_API_DECLARATIONS: &[(&str, &str, &str, &str)] = &[
         "DELETE /api/memberships/{id}",
     ),
     (
-        "native-get-api-memberships-id",
-        "default",
-        "GET /api/memberships/{id}",
-        "GET /api/memberships/{id}",
-    ),
-    (
-        "native-member-customization-read",
-        "default",
-        "读取个人权限收缩",
-        "GET /api/memberships/{id}/customizations",
-    ),
-    (
-        "native-member-customization-write",
-        "default",
-        "维护个人权限收缩",
-        "PUT /api/memberships/{id}/customizations",
-    ),
-    (
-        "native-post-api-memberships-id-customizations-preview",
-        "default",
-        "POST /api/memberships/{id}/customizations/preview",
-        "POST /api/memberships/{id}/customizations/preview",
-    ),
-    (
         "native-get-api-memberships-id-departments",
         "default",
         "GET /api/memberships/{id}/departments",
@@ -686,12 +523,6 @@ pub const NATIVE_API_DECLARATIONS: &[(&str, &str, &str, &str)] = &[
         "default",
         "PUT /api/memberships/{id}/departments",
         "PUT /api/memberships/{id}/departments",
-    ),
-    (
-        "native-effective-authorization",
-        "default",
-        "成员有效权限",
-        "GET /api/memberships/{id}/effective-authorization",
     ),
     (
         "native-get-api-memberships-id-position-assignments",
@@ -802,12 +633,6 @@ pub const NATIVE_API_DECLARATIONS: &[(&str, &str, &str, &str)] = &[
         "POST /api/notifications",
     ),
     (
-        "native-get-api-notifications-legacy",
-        "default",
-        "GET /api/notifications/legacy",
-        "GET /api/notifications/legacy",
-    ),
-    (
         "native-notification-prefs",
         "default",
         "通知偏好",
@@ -880,9 +705,9 @@ pub const NATIVE_API_DECLARATIONS: &[(&str, &str, &str, &str)] = &[
         "POST /api/organizations/account-operations/{operationId}",
     ),
     (
-        "native-get-api-organizations-tree",
-        "default",
-        "GET /api/organizations/tree",
+        "native-organization-management-tree",
+        "management",
+        "组织管理目录",
         "GET /api/organizations/tree",
     ),
     (
@@ -992,18 +817,6 @@ pub const NATIVE_API_DECLARATIONS: &[(&str, &str, &str, &str)] = &[
         "default",
         "维护岗位",
         "PUT /api/positions/{id}",
-    ),
-    (
-        "native-position-data-policy",
-        "default",
-        "岗位数据策略",
-        "GET /api/positions/{id}/data-policies",
-    ),
-    (
-        "native-put-api-positions-id-data-policies",
-        "default",
-        "PUT /api/positions/{id}/data-policies",
-        "PUT /api/positions/{id}/data-policies",
     ),
     (
         "native-region-list",
@@ -1165,6 +978,12 @@ pub const NATIVE_API_DECLARATIONS: &[(&str, &str, &str, &str)] = &[
     ),
     ("native-user-list", "employee", "员工列表", "GET /api/users"),
     (
+        "native-customer-user-list",
+        "customer",
+        "客户账号列表",
+        "GET /api/users",
+    ),
+    (
         "native-user-create",
         "employee",
         "新增员工",
@@ -1211,12 +1030,6 @@ pub const NATIVE_API_DECLARATIONS: &[(&str, &str, &str, &str)] = &[
         "employee",
         "维护员工状态",
         "PUT /api/users/{id}/status",
-    ),
-    (
-        "native-get-api-zip-distribution-route-ready",
-        "default",
-        "GET /api/zip-distribution/route-ready",
-        "GET /api/zip-distribution/route-ready",
     ),
     (
         "native-post-auth-backchannel-logout",
@@ -1273,30 +1086,6 @@ pub const NATIVE_API_DECLARATIONS: &[(&str, &str, &str, &str)] = &[
         "GET /auth/step-up",
     ),
     (
-        "native-get-micro-proxy",
-        "default",
-        "GET /micro-proxy",
-        "GET /micro-proxy",
-    ),
-    (
-        "native-get-micro-proxy-x",
-        "default",
-        "GET /micro-proxy/",
-        "GET /micro-proxy/",
-    ),
-    (
-        "native-get-micro-proxy-app-code",
-        "default",
-        "GET /micro-proxy/{app_code}",
-        "GET /micro-proxy/{app_code}",
-    ),
-    (
-        "native-get-micro-proxy-app-code-x",
-        "default",
-        "GET /micro-proxy/{app_code}/",
-        "GET /micro-proxy/{app_code}/",
-    ),
-    (
         "native-get-micro-proxy-app-code-revision",
         "default",
         "GET /micro-proxy/{app_code}/{revision}",
@@ -1332,22 +1121,29 @@ pub async fn synchronize_native(pool: &sqlx::PgPool) -> anyhow::Result<SyncResul
         .fetch_optional(&mut *tx)
         .await?
         .ok_or_else(|| anyhow::anyhow!("平台应用尚未初始化"))?;
-    let declarations = NATIVE_API_DECLARATIONS
+    let declarations = native_declarations();
+    let declaration_rows = declarations
         .iter()
-        .map(|(operation_code, _, _, endpoint)| {
-            let (method, route) = endpoint.split_once(' ').expect("native endpoint");
+        .map(|declaration| {
             json!({
-                "operation_code": operation_code,
-                "method": method,
-                "route": route,
+                "operation_code": declaration.operation_code,
+                "method": declaration.method,
+                "route": declaration.route,
             })
         })
         .collect::<Vec<_>>();
 
     // 端点冲突时保留原来源，避免把手工或第三方端点改成 NATIVE。
-    for (operation_code, variant_key, _, endpoint) in NATIVE_API_DECLARATIONS {
-        let (method, route) = endpoint.split_once(' ').expect("native endpoint");
-        let digest = hex::encode(Sha256::digest(endpoint.as_bytes()));
+    for declaration in &declarations {
+        let operation_code = declaration.operation_code.as_str();
+        let removed: bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM api_operations WHERE application_id=$1 AND operation_code=$2)")
+            .bind(system_id).bind(format!("removed-{operation_code}")).fetch_one(&mut *tx).await?;
+        if removed {
+            continue;
+        }
+        let method = declaration.method.as_str();
+        let route = declaration.route.as_str();
+        let digest = hex::encode(Sha256::digest(format!("{method} {route}").as_bytes()));
         let (endpoint_id, _): (Uuid, String) = sqlx::query_as(
             "INSERT INTO api_endpoints(id,application_id,method,route_template,source,contract_digest) \
              VALUES($1,$2,$3,$4,'NATIVE',$5) \
@@ -1386,22 +1182,79 @@ pub async fn synchronize_native(pool: &sqlx::PgPool) -> anyhow::Result<SyncResul
             )
             .bind(operation_id)
             .bind(endpoint_id)
-            .bind(variant_key)
+            .bind(&declaration.variant_key)
             .execute(&mut *tx)
             .await?;
         } else {
             sqlx::query(
-                "INSERT INTO api_operations(id,application_id,endpoint_id,operation_code,variant_key,name,function_requirement,status,supports_data_permission,primary_menu_id) \
-                 VALUES($1,$2,$3,$4,$5,$6,'','ENABLED',false,NULL)",
+                "INSERT INTO api_operations(id,application_id,endpoint_id,operation_code,variant_key,name,function_requirement,status,primary_menu_id,remarks) \
+                 VALUES($1,$2,$3,$4,$5,$6,'','ENABLED',NULL,$7)",
             )
             .bind(Uuid::now_v7())
             .bind(system_id)
             .bind(endpoint_id)
             .bind(operation_code)
-            .bind(variant_key)
-            .bind(format!("{method} {route}"))
+            .bind(&declaration.variant_key)
+            .bind(&declaration.name)
+            .bind(&declaration.remarks)
             .execute(&mut *tx)
             .await?;
+        }
+        // 升级时补齐自动生成的原始方法/路径名和未初始化备注；显式空备注保留。
+        sqlx::query("UPDATE api_operations SET name=CASE WHEN name=$3 THEN $4 ELSE name END,remarks=COALESCE(remarks,$5),updated_at=clock_timestamp() WHERE application_id=$1 AND operation_code=$2 AND ((name=$3 AND name<>$4) OR remarks IS NULL)")
+            .bind(system_id).bind(operation_code).bind(format!("{method} {route}")).bind(&declaration.name).bind(&declaration.remarks).execute(&mut *tx).await?;
+    }
+
+    // 页面和按钮均由显式调用关系登记；不覆盖管理端保存过的菜单引用。
+    let menus: Vec<(Uuid, String, String, String)> = sqlx::query_as(
+        "SELECT id,COALESCE(path,''),COALESCE(permission,''),type FROM menus WHERE application_id=$1 AND status='ENABLED' AND type IN ('MENU','BUTTON') ORDER BY sort_order,id"
+    ).bind(system_id).fetch_all(&mut *tx).await?;
+    for declaration in &declarations {
+        let code = declaration.operation_code.as_str();
+        let mut desired = Vec::new();
+        for permission in native_button_permissions(code) {
+            if let Some(menu) = menus.iter().find(|m| m.2 == *permission && m.3 == "BUTTON") {
+                if !desired.contains(&menu.0) {
+                    desired.push(menu.0);
+                }
+            }
+        }
+        let menu_path = native_menu_path(code, &declaration.route);
+        for path in menu_path
+            .into_iter()
+            .chain(native_shared_menu_paths(code).iter().copied())
+        {
+            if let Some(menu) = menus.iter().find(|m| m.1 == path && m.3 == "MENU") {
+                if !desired.contains(&menu.0) {
+                    desired.push(menu.0);
+                }
+            }
+        }
+        let operation: Option<(Uuid, i64, Option<Uuid>)> = sqlx::query_as(
+            "SELECT id,config_version,primary_menu_id FROM api_operations WHERE application_id=$1 AND operation_code=$2"
+        ).bind(system_id).bind(code).fetch_optional(&mut *tx).await?;
+        if let Some((operation, version, primary)) = operation {
+            let current: Vec<Uuid> = sqlx::query_scalar(
+                "SELECT menu_id FROM api_menu_operation_refs WHERE operation_id=$1",
+            )
+            .bind(operation)
+            .fetch_all(&mut *tx)
+            .await?;
+            // v1 且引用仍属于声明集合的是初始化资料，可补齐遗漏；管理端编辑会增加版本。
+            // 保留额外自定义引用，不因启动而改变管理员维护结果。
+            if version == 1
+                && current.iter().all(|id| desired.contains(id))
+                && primary.is_none_or(|id| desired.contains(&id))
+            {
+                for menu in &desired {
+                    sqlx::query("INSERT INTO api_menu_operation_refs(application_id,menu_id,operation_id) VALUES($1,$2,$3) ON CONFLICT DO NOTHING")
+                        .bind(system_id).bind(menu).bind(operation).execute(&mut *tx).await?;
+                }
+                if let Some(menu) = desired.first() {
+                    sqlx::query("UPDATE api_operations SET primary_menu_id=$2 WHERE id=$1 AND primary_menu_id IS DISTINCT FROM $2")
+                        .bind(operation).bind(menu).execute(&mut *tx).await?;
+                }
+            }
         }
     }
 
@@ -1415,7 +1268,7 @@ pub async fn synchronize_native(pool: &sqlx::PgPool) -> anyhow::Result<SyncResul
            )",
     )
     .bind(system_id)
-    .bind(json!(declarations))
+    .bind(json!(declaration_rows))
     .execute(&mut *tx)
     .await?;
 
@@ -1431,8 +1284,127 @@ pub async fn synchronize_native(pool: &sqlx::PgPool) -> anyhow::Result<SyncResul
 
     tx.commit().await?;
     Ok(SyncResult {
-        declared: NATIVE_API_DECLARATIONS.len(),
+        declared: declarations.len(),
     })
+}
+
+/// 菜单引用表达真实入口与调用复用关系，不代替处理器的条件权限校验。
+fn native_button_permissions(code: &str) -> &'static [&'static str] {
+    match code {
+        "native-get-api-memberships-id-position-assignments" => &["system:position:assign"],
+        "native-put-api-memberships-id-position-assignments" => {
+            &["system:position:assign", "system:user:write"]
+        }
+        "native-get-api-memberships-id-departments"
+        | "native-put-api-memberships-id-departments" => &["system:user:write"],
+        "native-get-api-memberships-id-roles" | "native-put-api-memberships-id-roles" => {
+            &["system:role:assign"]
+        }
+        // 员工和客户共用端点，处理器按 memberType 选择权限；两个入口引用同一操作。
+        "native-post-api-memberships"
+        | "native-delete-api-memberships-id"
+        | "native-put-api-memberships-id-status"
+        | "native-post-api-memberships-id-second-identity"
+        | "native-post-api-memberships-id-replace-identity" => {
+            &["system:user:write", "system:customer:write"]
+        }
+        "native-user-create"
+        | "native-user-delete"
+        | "native-user-update"
+        | "native-user-status"
+        | "native-user-batch-status" => &["system:account:write"],
+        "native-user-reset-password" => &["system:account:reset-password"],
+        "native-user-account-operation-status" | "native-user-account-operation-recover" => {
+            &["system:account:write", "system:account:reset-password"]
+        }
+        "native-tenant-authorizations" | "native-get-api-tenants-id-authorizations" => {
+            &["system:tenant:auth"]
+        }
+        "native-interface-catalog-update"
+        | "native-interface-catalog-remove"
+        | "native-interface-catalog-register" => &["system:interface:write"],
+        "native-post-api-admin-session-users-id-revoke-all"
+        | "native-post-api-admin-sessions-id-revoke" => &["system:session:revoke"],
+        "native-get-api-identity-clients"
+        | "native-get-api-identity-clients-id"
+        | "native-get-api-identity-applications-id-projection" => &["system:oauth:view"],
+        "native-post-api-identity-clients" => &["system:oauth:register"],
+        "native-post-api-identity-clients-id-credentials" => &["system:oauth:rotate"],
+        "native-post-api-identity-clients-id-credentials-revoke" => &["system:oauth:disable"],
+        // PATCH 按停用或配置字段判断权限，不能强行归为其中一个按钮。
+        "native-patch-api-identity-clients-id" => &["system:oauth:disable", "system:oauth:scopes"],
+        "native-put-api-identity-applications-id-projection" => &["system:oauth:scopes"],
+        "native-get-api-identity-client-operations-id" => &[
+            "system:oauth:register",
+            "system:oauth:rotate",
+            "system:oauth:disable",
+            "system:oauth:scopes",
+        ],
+        "native-get-api-identity-applications-operations-id" => &["system:oauth:scopes"],
+        // 预览、候选、结果查询由 kind/原操作判权，各使用入口共享同一端点。
+        "native-post-api-permission-previews" | "native-get-api-permission-operations-id" => &[
+            "system:user:write",
+            "system:position:assign",
+            "system:role:assign",
+        ],
+        "native-get-api-permission-options" => &[
+            "system:user:write",
+            "system:position:assign",
+            "system:role:assign",
+        ],
+        _ => &[],
+    }
+}
+fn native_shared_menu_paths(code: &str) -> &'static [&'static str] {
+    match code {
+        "native-get-api-monitor-overview" => &["/dashboard"],
+        "native-post-api-permission-previews"
+        | "native-get-api-permission-operations-id"
+        | "native-get-api-permission-options" => &[
+            "/system/users",
+            "/system/authorizations",
+        ],
+        "native-tenant-authorizations"
+        | "native-get-api-tenants-id-authorizations"
+        | "native-organization-authorizations"
+        | "native-get-api-organizations-id-authorizations" => &["/system/authorizations"],
+        _ => &[],
+    }
+}
+
+fn native_menu_path(code: &str, route: &str) -> Option<&'static str> {
+    if code.starts_with("native-customer-member-") || code == "native-customer-user-list" {
+        return Some("/system/customers");
+    }
+    if route.starts_with("/api/memberships") || route.starts_with("/api/users") {
+        return Some("/system/users");
+    }
+    for (prefix, path) in [
+        ("/api/interface-catalog", "/system/api-catalog"),
+        ("/api/applications", "/system/applications"),
+        ("/api/tenants", "/system/tenants"),
+        ("/api/organizations", "/system/organizations"),
+        ("/api/departments", "/system/departments"),
+        ("/api/positions", "/system/positions"),
+        ("/api/roles", "/system/roles"),
+        ("/api/menus", "/system/menus"),
+        ("/api/authorizations", "/system/authorizations"),
+        ("/api/regions", "/system/regions"),
+        ("/api/audit-logs", "/system/audit-logs"),
+        ("/api/admin/session", "/system/sessions"),
+        ("/api/platform/settings", "/system/settings"),
+        ("/api/identity/clients", "/system/oauth/clients"),
+        ("/api/identity/client-operations", "/system/oauth/clients"),
+        ("/api/identity/applications", "/system/oauth/clients"),
+        ("/api/auth/sessions", "/system/sessions"),
+        ("/api/monitor", "/system/monitor"),
+        ("/api/dashboard", "/dashboard"),
+    ] {
+        if route.starts_with(prefix) {
+            return Some(path);
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -1458,6 +1430,102 @@ mod tests {
             && value
                 .bytes()
                 .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+    }
+
+    #[test]
+    fn combined_native_declarations_have_unique_operations_and_endpoint_variants() {
+        let mut codes = HashSet::new();
+        let mut variants = HashSet::new();
+        for declaration in native_declarations() {
+            assert!(
+                codes.insert(declaration.operation_code.clone()),
+                "duplicate operation: {}",
+                declaration.operation_code
+            );
+            assert!(
+                variants.insert((
+                    declaration.method.clone(),
+                    declaration.route.clone(),
+                    declaration.variant_key.clone()
+                )),
+                "duplicate endpoint variant: {} {} {}",
+                declaration.method,
+                declaration.route,
+                declaration.variant_key
+            );
+        }
+    }
+
+    #[test]
+    fn every_native_operation_has_a_readable_name_and_purpose() {
+        let codes: HashSet<_> = metadata::DESCRIPTIONS.iter().map(|d| d.0).collect();
+        assert_eq!(codes.len(), metadata::DESCRIPTIONS.len());
+        assert_eq!(codes.len(), NATIVE_API_DECLARATIONS.len());
+        for (code, _, _, _) in NATIVE_API_DECLARATIONS {
+            let (name, remarks) = metadata::description(code);
+            assert!(!name.is_empty() && name.chars().count() <= 100);
+            assert!(!remarks.is_empty() && remarks.chars().count() <= 1000);
+            assert!(!name.starts_with("GET ") && !name.starts_with("POST "));
+        }
+        assert!(metadata::description("native-post-api-permission-previews")
+            .0
+            .contains("预览"));
+        assert!(metadata::description("native-application-create")
+            .0
+            .contains("创建"));
+        assert!(
+            metadata::description("native-post-api-apps-appcode-authorize")
+                .0
+                .contains("计算")
+        );
+    }
+
+    #[test]
+    fn every_builtin_button_has_a_declared_operation() {
+        let covered: HashSet<_> = NATIVE_API_DECLARATIONS
+            .iter()
+            .flat_map(|d| native_button_permissions(d.0).iter().copied())
+            .collect();
+        for permission in [
+            "system:account:reset-password",
+            "system:account:write",
+            "system:customer:write",
+            "system:interface:write",
+            "system:oauth:disable",
+            "system:oauth:register",
+            "system:oauth:rotate",
+            "system:oauth:scopes",
+            "system:oauth:view",
+            "system:position:assign",
+            "system:role:assign",
+            "system:session:revoke",
+            "system:tenant:auth",
+            "system:user:write",
+        ] {
+            assert!(
+                covered.contains(permission),
+                "按钮缺少真实接口引用: {permission}"
+            );
+        }
+        assert!(
+            native_button_permissions("native-put-api-memberships-id-position-assignments")
+                .contains(&"system:position:assign")
+        );
+        assert_eq!(
+            native_shared_menu_paths("native-get-api-monitor-overview"),
+            &["/dashboard"]
+        );
+    }
+
+    #[test]
+    fn native_catalog_excludes_incomplete_proxy_guards_but_keeps_real_proxy() {
+        let routes: HashSet<_> = native_declarations().into_iter().map(|d| d.route).collect();
+        for route in ["/micro-proxy", "/micro-proxy/", "/micro-proxy/{app_code}", "/micro-proxy/{app_code}/"] {
+            assert!(!routes.contains(route), "防御性 404 不是可用接口: {route}");
+        }
+        for route in ["/micro-proxy/{app_code}/{revision}", "/micro-proxy/{app_code}/{revision}/", "/micro-proxy/{app_code}/{revision}/{*path}"] {
+            assert!(routes.contains(route), "真实代理接口不可缺失: {route}");
+        }
     }
 
     #[test]

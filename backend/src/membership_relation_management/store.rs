@@ -11,12 +11,54 @@ pub(super) struct Member {
     pub identity: i64,
     pub revision: i64,
 }
+/// 目标成员定位 SQL。两个约束都是必填片段而不是可选开关：
+/// `visibility` 是成员可见性谓词，`$2` 是当前身份的管理组织范围（平台根为 NULL）。
+/// 与成员列表 `list` 的 `... AND ($n::uuid[] IS NULL OR m.organization_id=ANY($n))`
+/// 完全同构，越界不再依赖 Rust 侧二次判断。
+pub(super) fn locate_sql(visibility: &str) -> String {
+    format!(
+        "SELECT m.user_id,m.organization_id,o.tenant_id,m.identity_version,m.relationship_version \
+         FROM memberships m JOIN users u ON u.id=m.user_id JOIN organizations o ON o.id=m.organization_id \
+         JOIN tenants t ON t.id=o.tenant_id \
+         WHERE m.id=$1 AND ({visibility}) \
+         AND ($2::uuid[] IS NULL OR m.organization_id=ANY($2)) \
+         AND m.member_type='EMPLOYEE' AND m.status='ENABLED' \
+         AND u.status='ENABLED' AND t.status='ENABLED' \
+         AND (t.expires_at IS NULL OR t.expires_at>clock_timestamp()) AND org_chain_active(o.id) \
+         AND (org_chain_expires_at(o.id) IS NULL OR org_chain_expires_at(o.id)>clock_timestamp())"
+    )
+}
+/// 目标可见性的两个维度，必须成对传递：
+/// `filter` 是成员可见性谓词（SQL 别名固定 m / o），`scope` 是管理组织范围。
+/// 打包成一个参数，避免出现“只传谓词、忘传范围”的半套调用。
+#[derive(Clone, Copy)]
+pub(super) struct TargetVisibility<'a> {
+    pub filter: &'a str,
+    pub scope: Option<&'a Vec<Uuid>>,
+}
+/// 写事务提交前的“仍可见”复核 SQL，与 [`locate_sql`] 共用同一组约束片段；
+/// 单独抽出来是为了让测试能锁定两者口径一致，避免只改定位、忘改复核。
+pub(super) fn visible_sql(visibility: &str) -> String {
+    format!(
+        "SELECT EXISTS(SELECT 1 FROM memberships m JOIN organizations o ON o.id=m.organization_id \
+         WHERE m.id=$1 AND ({visibility}) \
+         AND ($2::uuid[] IS NULL OR m.organization_id=ANY($2)))"
+    )
+}
+/// 目标成员定位，两个约束都内嵌在 SELECT 中而不是先查一次 EXISTS，
+/// 与成员列表、成员详情两个主查询保持同一语义：越界目标与不存在目标
+/// 都在同一次查询里返回 404，不会出现“先判定可见、再读出已被范围排除的行”的窗口。
 pub(super) async fn locate(
     tx: &mut Transaction<'_, Postgres>,
     id: Uuid,
+    visibility: TargetVisibility<'_>,
 ) -> Result<Member, AppError> {
-    let row:Option<(Uuid,Uuid,Uuid,i64,i64)>=sqlx::query_as("SELECT m.user_id,m.organization_id,o.tenant_id,m.identity_version,m.relationship_version FROM memberships m JOIN users u ON u.id=m.user_id JOIN organizations o ON o.id=m.organization_id JOIN tenants t ON t.id=o.tenant_id WHERE m.id=$1 AND m.member_type='EMPLOYEE' AND m.status='ENABLED' AND u.status='ENABLED' AND t.status='ENABLED' AND (t.expires_at IS NULL OR t.expires_at>clock_timestamp()) AND org_chain_active(o.id) AND (org_chain_expires_at(o.id) IS NULL OR org_chain_expires_at(o.id)>clock_timestamp())")
-        .bind(id).fetch_optional(&mut **tx).await?;
+    let sql = locate_sql(visibility.filter);
+    let row: Option<(Uuid, Uuid, Uuid, i64, i64)> = sqlx::query_as(&sql)
+        .bind(id)
+        .bind(visibility.scope)
+        .fetch_optional(&mut **tx)
+        .await?;
     let (user, org, tenant, identity, revision) =
         row.ok_or_else(|| AppError::not_found("有效员工成员不存在"))?;
     Ok(Member {
@@ -197,4 +239,47 @@ pub(super) async fn audit_id(
     detail: &str,
 ) -> Result<i64, AppError> {
     Ok(sqlx::query_scalar("SELECT id FROM audit_logs WHERE user_id=$1 AND action='MEMBERSHIP_RELATION_CHANGE' AND detail=$2 ORDER BY id DESC LIMIT 1").bind(actor).bind(detail).fetch_one(&mut **tx).await?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{locate_sql, visible_sql};
+
+    #[test]
+    fn locate_always_embeds_the_visibility_predicate() {
+        let predicate = "(o.tenant_id='0190'::uuid AND m.member_type='EMPLOYEE')";
+        let sql = locate_sql(predicate);
+        assert!(sql.contains(predicate), "谓词必须原样进入 SQL");
+        assert!(sql.contains("m.id=$1"));
+        assert!(sql.contains("m.member_type='EMPLOYEE'"));
+        // 换成另一个谓词时，旧条件必须消失，证明它不是被追加的固定片段。
+        let other = locate_sql("true");
+        assert!(other.contains("(true)"));
+        assert!(!other.contains("o.tenant_id='0190'::uuid"));
+    }
+
+    /// 管理组织范围走 `$2` 绑定，与成员列表的 `($n::uuid[] IS NULL OR ... ANY($n))`
+    /// 同一写法；不能退化成“只在 Rust 侧比较 id”。
+    #[test]
+    fn locate_always_applies_the_management_organization_scope() {
+        let sql = locate_sql("true");
+        assert!(sql.contains("$2::uuid[] IS NULL OR m.organization_id=ANY($2)"));
+        assert_eq!(
+            sql.matches("$2").count(),
+            2,
+            "范围必须既判空又参与 ANY，缺一不可"
+        );
+    }
+
+    /// 定位与提交前复核必须用同一组约束；否则会出现“读得到、写前复核却放过越界”。
+    #[test]
+    fn visibility_recheck_matches_the_locating_constraints() {
+        let predicate = "(m.member_type='EMPLOYEE')";
+        let scope_clause = "($2::uuid[] IS NULL OR m.organization_id=ANY($2))";
+        for sql in [locate_sql(predicate), visible_sql(predicate)] {
+            assert!(sql.contains(predicate));
+            assert!(sql.contains(scope_clause));
+            assert!(sql.contains("m.id=$1"));
+        }
+    }
 }

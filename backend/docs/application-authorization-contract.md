@@ -2,7 +2,7 @@
 
 本文描述平台向 qiankun 微应用及其业务后端提供的现行授权接口。以 `src/app_capabilities.rs`、`src/app_authorization.rs`、`src/app_token.rs`、`src/routes/app_authorize.rs`、`src/routes/app_members.rs` 和 SDK 3.0.0 公共协议为准。
 
-通知的外部 USER 服务端入口见[私有通知发布与原操作恢复合同](designs/unified-auth/phase-18-private-notification-contract.md)：独立 APP_RESOURCE Basic 服务认证，POST Form 携带原 token 和完整原通知请求；publish 与只读 result 均复验原来源、notification/publish scope、permission、独立数据授权和员工收件人。公开微应用通知入口仍只接受内部 app_session，MACHINE 与 CUSTOMER 不能发布员工提醒。
+通知的外部 USER 服务端入口见[私有通知发布与原操作恢复合同](designs/unified-auth/phase-18-private-notification-contract.md)：独立 APP_RESOURCE Basic 服务认证，POST Form 携带原 token 和完整原通知请求；publish 与只读 result 均复验原来源、notification/publish scope、permission 和员工收件人。公开微应用通知入口仍只接受内部 app_session，MACHINE 与 CUSTOMER 不能发布员工提醒。
 
 ## 身份与调用方
 
@@ -28,7 +28,6 @@ Authorization: Bearer <application-access-token>
 | `user`、`tenant`、`organization` | 当前应用身份，不从客户端提交的 ID 推导 |
 | `roles` | 当前应用有效角色的最小信息 |
 | `permissions` | 有效菜单和按钮导出的操作权限字符串 |
-| `dataGrants` | 当前成员有效岗位公共并集与硬边界、个人收缩求值后，可完整等价表达的旧资源动作范围 |
 | `organizationScopeIds` | 组织硬边界；平台租户根组织返回 `null`，其他上下文返回当前有效组织子树 |
 | `menus` | 当前应用的有效菜单树 |
 
@@ -51,37 +50,26 @@ token=<application-access-token>&resource=ticket&action=read
 请求体只接受 `token`、`resource`、`action`，上限 32 KiB。调用者必须来自 `platform_resource_services`，用途为 `APP_RESOURCE`，绑定目标业务应用、准确 audience 和资源动作 allowlist。其服务凭据不是 OAuth 客户端凭据。内部能力与外部 canonical opaque Access Token 由独立验证器处理，先按能力摘要账本分类；已登记但撤销的能力不会转入外部验证。服务端同时检查：
 
 1. 服务的目标业务应用、路由 `appCode`、准确 audience 和 `platform_resource_bindings` 的 canonical resource/scope 相互匹配。OAuth 调用者应用 ID 与目标业务应用 ID 分开处理。
-2. 资源动作已在服务端 `DATA_GRANT_POLICY.applications[].capabilities` 中登记。
-3. 上下文包含 `${resource}:${action}` 操作权限。
-4. 上下文恰有一项匹配资源、动作、当前用户和租户的数据授权。
-5. 响应前重新验证服务密钥代际、启用状态、用途、资源映射及原始凭据期限。外部 token 还须两次在线验证身份来源，内部能力须新鲜验证原 BFF 与当前成员/应用。
+2. 上下文包含 `${resource}:${action}` 操作权限。
+3. 响应前重新验证服务密钥代际、启用状态、用途、资源映射及原始凭据期限。外部 token 还须两次在线验证身份来源，内部能力须新鲜验证原 BFF 与当前成员/应用。
 
 成功返回 `contractVersion: "resource-authorization/1"`。共同字段为 `issuer`、`tokenUse`、`subjectMode`、`targetApplicationId`、`resource`、`action`、`audience` 和 `expiresAt`。
 
 USER 返回 `principal`（内部 `userId`、`membershipId`、`memberType`、`identityVersion`、`accountVersion`、`tenantId`、`organizationId`）、`context`（仍为公开上下文 `1.0`）及最小 `introspection`。外部 token 另含 `clientId` 与 `sourceApplicationId`，其 `introspection.sub` 保持公开 opaque subject，不能解析为 UUID。内部 `app_session` 的 `introspection.client_id` 是 `app.code` 内部引用，不是 OAuth client；该字段不属于 SDK MicroProps。
 
-MACHINE 返回独立 `delegation`，包含明确登记的源 canonical client／调用方应用、目标业务应用、租户、组织、资源动作、数据范围和代际。它没有 `principal`、`context`、`sub` 或任何虚构用户／成员。未登记唯一有效委托、错原凭据代际或范围越界均拒绝；人员写操作可由资源服务明确拒绝。业务后端仍须将 USER dataGrants 或 MACHINE delegation 落实为自己的 SQL 过滤，并验证具体记录的租户、组织和所有者。
+MACHINE 返回独立 `delegation`，包含明确登记的源 canonical client／调用方应用、目标业务应用、租户、组织、资源动作、范围和代际。它没有 `principal`、`context`、`sub` 或任何虚构用户／成员。未登记唯一有效委托、错原凭据代际或范围越界均拒绝；人员写操作可由资源服务明确拒绝。业务后端仍须将 USER 操作权限与组织硬边界或 MACHINE delegation 落实为自己的 SQL 过滤，并验证具体记录的租户、组织和所有者。
 
 完整私有 issuer、DTO、接口分类和失败关闭规则见 [Phase 15 资源能力合同](designs/unified-auth/phase-15-resource-capability-contract.md)。
 
-## 数据范围
+## 组织硬边界
 
-操作权限决定能否执行动作，独立数据授权决定能影响哪些记录，二者同时满足才允许访问。角色继承不会自动产生独立数据授权。
-
-| 范围 | 业务约束 |
-| --- | --- |
-| `SELF` | 当前用户拥有的记录，仍与租户及组织硬边界相交 |
-| `ORG` | `organizationIds` 中的当前组织 |
-| `ORG_SUBTREE` | `organizationIds` 中的当前有效组织子树 |
-| `TENANT` | 当前租户范围，但不能扩大所选组织的硬边界 |
-
-除平台租户根组织外，即使数据库中配置 `TENANT`，投影也收窄为 `ORG_SUBTREE`。非平台根的 `SELF` 同样携带组织子树作为硬上限。范围名称不是可按大小排序的权限等级，不能根据某范围“更大”推导另一范围已获准。
+操作权限决定能否执行动作，组织硬边界（`organizationScopeIds`）决定能影响哪些组织：平台租户根组织返回 `null`（整租户），其他上下文返回当前有效组织子树。角色继承不会自动扩大硬边界。业务后端应把该边界与操作权限一起落实为自己的 SQL 过滤。
 
 ## 受控成员查询
 
-`GET /api/apps/{appCode}/members` 和 `GET /api/apps/{appCode}/members/{userId}` 使用应用 Bearer 令牌。必须提供 `resource`、`action`、`organizationId`，且该资源动作还要登记在同一应用的 `memberLookups` 中。普通 capability 不自动开放成员目录。
+`GET /api/apps/{appCode}/members` 和 `GET /api/apps/{appCode}/members/{userId}` 使用应用 Bearer 令牌。必须提供 `resource`、`action`、`organizationId`，且上下文包含对应 `${resource}:${action}` 操作权限。普通 permission 不自动开放成员目录。
 
-列表另接受 `page`（1–1000000，默认 1）、`size`（1–50，默认 20）和 `q`（最多 100 字）；单成员校验不接受分页或搜索参数。服务端将数据授权与组织硬边界相交，并检查目标组织、成员和两级应用授权。`SELF` 在成员选择场景仅约束可选组织，不会把被选成员变成业务记录所有者。返回前再次校验授权变化，调用方只能使用接口提供的最小成员信息。
+列表另接受 `page`（1–1000000，默认 1）、`size`（1–50，默认 20）和 `q`（最多 100 字）；单成员校验不接受分页或搜索参数。服务端按组织硬边界约束可选组织，并检查目标组织、成员和两级应用授权。返回前再次校验授权变化，调用方只能使用接口提供的最小成员信息。
 
 成员目录可用于经登记的联系人选择或只读成员查看。门店使用 `store/create`、`store/update` 校验营业联系人，使用 `store-staff/read` 读取平台门店成员；这些查询不会建立或修改组织成员关系。
 
@@ -93,17 +81,17 @@ MACHINE 返回独立 `delegation`，包含明确登记的源 canonical client／
 
 ## 失败处理与验证
 
-业务 API 使用 `{ "code": "...", "message": "..." }`：401 为令牌或客户端无效，403 为操作或数据授权缺失，404 为目标不可见，400 为未登记用途或参数错误，429 附带 `Retry-After`，503 表示未能及时证明新鲜授权。业务后端在这些失败情况下应终止当前操作。
+业务 API 使用 `{ "code": "...", "message": "..." }`：401 为令牌或客户端无效，403 为操作权限缺失，404 为目标不可见，400 为未登记用途或参数错误，429 附带 `Retry-After`，503 表示未能及时证明新鲜授权。业务后端在这些失败情况下应终止当前操作。
 
 授权任务受 `APP_AUTHORIZATION_MAX_CONCURRENT`（默认 32）和 `APP_AUTHORIZATION_TIMEOUT_MS`（默认 5000）限制。令牌内省另有客户端与来源预算，见 [OAuth 签发](oauth-issuance.md)。
 
-回归依据包括 `src/authorization_isolation_tests.rs`、`src/data_grant_tests.rs`、`src/notification_tests.rs`、`src/public_contract_tests.rs` 及 `tests/authorization_policy.rs`。数据库测试会创建和删除隔离数据库，按[开发文档](development.md)配置测试数据库后显式运行 ignored 测试。
+回归依据包括 `src/authorization_isolation_tests.rs`、`src/notification_tests.rs`、`src/public_contract_tests.rs` 及 `tests/authorization_policy.rs`。数据库测试会创建和删除隔离数据库，按[开发文档](development.md)配置测试数据库后显式运行 ignored 测试。
 
 
 ## 唯一授权来源与资源协议限制
 
-角色仅供功能，岗位仅供公共数据；权威来源绑定具体 `(tenantId, organizationId, membershipId)`。个人功能排除、数据disabled/retain/exclude持续生效，无来源时保留限制但不创造权限。权威读取失败拒绝，不使用旧的更大缓存或直接grant。
+角色仅供功能；权威来源绑定具体 `(tenantId, organizationId, membershipId)`。权威读取失败拒绝，不使用旧的更大缓存。
 
-现行 wire 为context1.0、SDK3.0.0、MicroProps2.0；每resource/action最多一条完整等价ORG/ORG_SUBTREE grant。部门集合、SELF语义差异及不能等价的交并/收缩在配置或发布时阻断，能力收紧导致存量不兼容时读取503，不丢条件、不宽化降级。内部管理解释 `platform-effective-authorization/1` 不成为外部条件协议。
+现行 wire 为context1.0、SDK3.0.0、MicroProps2.0。
 
-平台通用仅实际平台租户唯一根且须有操作功能并受该成员排除；租户通用仅资源租户唯一实际根、同租户，首批白名单为空。树裁剪、继承角色、同账号其他根身份不产生通用资格。详见[操作指南](data-grant-user-guide.md)和[候选回退](permission-release.md)。
+平台通用仅实际平台租户唯一根且须有操作功能；租户通用仅资源租户唯一实际根、同租户，首批白名单为空。树裁剪、继承角色、同账号其他根身份不产生通用资格。详见[候选回退](permission-release.md)。

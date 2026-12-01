@@ -6,19 +6,9 @@
 
 组织管理的 `/api/organizations/tree` 需要平台会话和 `system:organization`，包含管理资料，不能用作应用业务目录。本接口使用应用专用 Bearer token，不扩充 SDK 3.0.0 的 MicroProps 2.0，也不把平台管理会话或客户端 secret 交给微应用。
 
-在 `DATA_GRANT_POLICY.applications[]` 增加独立的 `organizationLookups`，默认空、未登记即拒绝。示例片段应放在真实应用策略中：
+目录查询要求上下文包含 `${resource}:${action}` 操作权限（如 `store:read`），并受组织硬边界（`organizationScopeIds`）约束；普通 permission 不自动开放目录。当前只允许 `organizationType=STORE`。
 
-```json
-{
-  "applicationId": "11111111-1111-7111-8111-111111111111",
-  "capabilities": [{"resource":"store","action":"read","scopes":["ORG","ORG_SUBTREE"]}],
-  "organizationLookups": [{"resource":"store","action":"read","organizationType":"STORE"}]
-}
-```
-
-每项必须引用同一应用的 capability，资源动作对不能重复，最多 128 项；当前只允许 `organizationType=STORE`。它与 `memberLookups` 相互独立，开放一种目录不会自动开放另一种目录。策略的 scopes 是明确允许值，不具有隐含大小顺序。
-
-门店应用按实际使用登记 `store/read|create|update`、`store-staff/read`、`store-daily-report/read|create|update`；每个接口必须使用正在执行的资源动作查询，不能用 store/read 的目录证明执行日报写入。这里只登记查询用途，不自动给任何用户增加 permission 或数据授权。
+门店应用按实际使用登记 `store/read|create|update`、`store-staff/read`、`store-daily-report/read|create|update`；每个接口必须使用正在执行的资源动作查询，不能用 store/read 的目录证明执行日报写入。这里只登记查询用途，不自动给任何用户增加 permission。
 
 ## HTTP 契约
 
@@ -68,7 +58,7 @@ resource/action 必填。列表 page 默认 1、范围 1–1000000；size 默认
 
 请求同时要求当前应用 permission、当前用户直接成员关系上的同资源动作 dataGrant、同租户、组织硬边界和已登记的组织目录用途。目标 STORE 及完整祖先链必须启用且未到期，租户与目标组织都必须授权当前应用。
 
-总部可以在自己的组织上下文通过 ORG_SUBTREE 授权读取下属 STORE，无须加入每家门店或切换到门店会话。SELF 的列表发现目标及 ORG 目标仅为当前组织。SELF 单项可解析已知组织在 grant organizationIds 与硬上限交集中的元数据，以保留本人拥有的有效子组织业务记录；这不证明业务 owner，也不允许根据元数据创建子组织营业档案或选择跨组织联系人。业务服务仍需将 tenant、组织上限、dataGrant 和 SELF owner 写入自己的 SQL 条件，新增档案、联系人及成员选择另执行当前组织目标约束。
+总部可以在自己的组织上下文读取下属 STORE（硬边界内），无须加入每家门店或切换到门店会话。默认组织上限是当前组织；平台租户根为整租户。这不证明业务 owner，也不允许根据元数据创建子组织营业档案或选择跨组织联系人。业务服务仍需将 tenant、组织上限写入自己的 SQL 条件，新增档案、联系人及成员选择另执行当前组织目标约束。
 
 平台先组装目录投影，再独立重验应用授权上下文和目录投影。目标改类型、禁用、到期、撤销应用授权或目录元数据变化，不会继续返回原结果。中途变化导致无法证明一致时返回 503；不存在、非 STORE 或越界目标统一 404。
 
@@ -80,7 +70,7 @@ resource/action 必填。列表 page 默认 1、范围 1–1000000；size 默认
 
 ## 验证
 
-`src/app_organizations_tests.rs` 在显式 loopback `TEST_DATABASE_URL` 上创建和删除随机隔离数据库，验证 HQ 子树、跨租户/兄弟隔离、独立用途、SELF、类型/状态/期限与应用授权撤销。`src/app_organizations.rs` 和策略模块另有纯单元测试。测试不读取 `.env`，不使用业务 preview 库作为测试数据表。
+`src/app_organizations.rs` 内的单元测试验证组织硬边界的解析与拒绝语义。测试不读取 `.env`，不使用业务 preview 库作为测试数据表。
 
 ```powershell
 cargo test --locked app_organizations
@@ -88,4 +78,4 @@ cargo test --locked organization_lookups
 cargo test --locked app_organizations_tests -- --ignored
 ```
 
-完整功能授权模型见[应用授权契约](application-authorization-contract.md)，策略管理见[独立数据授权](data-grant-management.md)。
+完整功能授权模型见[应用授权契约](application-authorization-contract.md)。

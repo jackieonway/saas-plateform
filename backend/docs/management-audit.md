@@ -31,16 +31,16 @@ User-Agent 修剪并截断到 500 字符，缺失时为 `unknown`。IP 在进入
 
 事务插入不只检查 SQL 是否报错，还要求 `rows_affected()==1`。数据库触发器以 `RETURN NULL` 静默跳过审计插入也被视为失败，避免成功响应却没有 durable audit row。
 
-关键事务审计覆盖账户安全、密码、成员与角色替换、租户和组织及两级授权、应用和菜单、统一客户端／凭据／密钥管理与内部应用能力、版本发布/激活/回滚、数据授权、通知发布及平台设置等现有调用点。登录成功/失败等使用独立审计入口，不能把它们与关键变更事务混为同一种保证。
+关键事务审计覆盖账户安全、密码、成员与角色替换、租户和组织及两级授权、应用和菜单、统一客户端／凭据／密钥管理与内部应用能力、版本发布/激活/回滚、通知发布及平台设置等现有调用点。登录成功/失败等使用独立审计入口，不能把它们与关键变更事务混为同一种保证。
 
-典型动作有 `CREATE_APPLICATION`、`UPDATE_APPLICATION`、`DELETE_APPLICATION`、`TOKEN_ISSUED`、`DATA_GRANT_CHANGE`、`CONFIGURE_APPLICATION_URL_ENTRY`。新增业务动作时，应明确对应对象、最小安全快照和失败是否需要回滚，而不是拼接不受控请求内容。
+典型动作有 `CREATE_APPLICATION`、`UPDATE_APPLICATION`、`DELETE_APPLICATION`、`TOKEN_ISSUED`、`CONFIGURE_APPLICATION_URL_ENTRY`。新增业务动作时，应明确对应对象、最小安全快照和失败是否需要回滚，而不是拼接不受控请求内容。
 
 完全没有实际变更的操作可返回当前状态而不生成变更审计；不能只按审计行数量判断一个幂等请求是否成功。发布预检、注册和指针切换各有自己的事务边界，不能认为跨 HTTP 请求的整套发布工作流是一个事务。
 
 ## 查询与导出
 
 ```http
-GET /api/audit-logs?page=1&size=20&action=DATA_GRANT_CHANGE
+GET /api/audit-logs?page=1&size=20&action=UPDATE_APPLICATION
 Authorization: Bearer <platform-session-access-token>
 ```
 
@@ -70,7 +70,7 @@ API query 使用以上 snake_case 字段，响应使用 camelCase。无效关联
 
 ## 回归约束
 
-`src/management_audit_tests.rs` 通过抛错和静默跳过两种触发器验证失败回滚，检查 before/after 安全字段、名称快照、事务副作用、会话及 token 撤销、发布和通知幂等。`src/data_grant_tests.rs` 与 `src/release_tests/url_entries.rs` 对各自新增审计边界另有覆盖。`src/routes/audit.rs` 的单元测试验证 CSV 公式处理。
+`src/management_audit_tests.rs` 通过抛错和静默跳过两种触发器验证失败回滚，检查 before/after 安全字段、名称快照、事务副作用、会话及 token 撤销、发布和通知幂等。`src/release_tests/url_entries.rs` 对各自新增审计边界另有覆盖。`src/routes/audit.rs` 的单元测试验证 CSV 公式处理。
 
 数据库回归明确要求 `TEST_DATABASE_URL` 和创建/删除隔离测试数据库权限。验证命令应在平台 backend 目录执行：
 

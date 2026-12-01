@@ -15,8 +15,7 @@ const doubles = {
   '@/stores/auth': 'export const useAuthStore = selector => selector(globalThis.__accountView.store);',
   '@/hooks/use-synced-keyword': 'export const useSyncedKeyword = () => ["", () => {}];',
   '@/hooks/use-page-recovery': 'export const usePageRecovery = () => {};',
-  '@/lib/api': 'export const asArray = value => value; export const asPage = value => value;',
-  './MemberCustomizationsDialog': 'export const MemberCustomizationsDialog = () => null;',
+  '@/lib/api': 'export const asArray = value => value; export const asPage = value => value; export const api = {}; export class ApiError extends Error {}',
   './EmployeeRelationsDialog': 'export const EmployeeRelationsDialog = () => null;',
   './MembershipDirectory': 'export const MembershipDirectory = () => null;',
 }

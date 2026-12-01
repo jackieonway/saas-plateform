@@ -26,8 +26,7 @@ const base = {
 }
 const { PositionSelect } = await compile('../src/components/PositionSelect.tsx', base)
 const { default: PositionsPage } = await compile('../src/pages/system/positions/PositionsPage.tsx', {
-  ...base, '../data-policies/PositionPolicies': 'export const PositionPolicies = () => null;',
-  '../data-policies/usePolicyOperation': 'export const usePolicyScope = () => "test-scope";',
+  ...base,
   '@/hooks/use-auth-data': 'export const usePermissionsQuery = () => ({isSuccess:false});',
   '@/components/EntityTreePicker': `import {createElement} from 'react'; export const EntityTreePicker = props => createElement('div', {'data-scope':JSON.stringify(props.nodes)},props.nodes.map(node => node.name).join(','));`,
 })

@@ -1577,7 +1577,7 @@ function SendNotificationDialog({
             <Megaphone className="size-5 text-primary" />
             发送通知
           </DialogTitle>
-          <DialogDescription>使用所选应用向当前租户发布通知，收件范围由服务端权限与数据授权校验</DialogDescription>
+          <DialogDescription>使用所选应用向当前租户发布通知，收件范围由服务端权限校验</DialogDescription>
         </DialogHeader>
 
         <div className="space-y-4">
